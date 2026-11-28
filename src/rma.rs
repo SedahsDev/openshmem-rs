@@ -176,6 +176,92 @@ impl UcxTransport {
         self.worker.with_worker(operation)
     }
 
+    /// Clone the thread-safe worker handle.
+    ///
+    /// An [`MtWorker`] clone co-owns the underlying UCX worker (it is an
+    /// `Arc`), which is what makes the lifetime-erased requests inside
+    /// [`PutmemRequest`]/[`GetmemRequest`] sound: the worker outlives any
+    /// request that holds a clone.
+    pub(crate) fn clone_worker(&self) -> ucx_sys::worker::MtWorker {
+        self.worker.clone()
+    }
+
+    /// Post an ownership-transferring non-blocking put on `endpoint`.
+    ///
+    /// An empty `data` short-circuits to an already-complete request (no UCX
+    /// operation is posted), mirroring `putmem`'s empty no-op. The returned
+    /// request owns the source buffer until completion; an inline (immediate)
+    /// UCX completion is reported as an already-complete request.
+    pub(crate) fn put_nb(
+        &self,
+        endpoint: &ep::Ep,
+        rkey: &ucx_sys::rma::RemoteKey,
+        data: Vec<u8>,
+        address: u64,
+    ) -> Result<PutmemRequest> {
+        let worker = self.clone_worker();
+        if data.is_empty() {
+            return Ok(PutmemRequest {
+                request: None,
+                worker,
+            });
+        }
+        let params = RequestParamBuilder::new().build();
+        // The owned completion borrows the worker and cannot leave the
+        // `with_worker` closure, so the lifetime is erased inside it (see
+        // `detach_request`); the request then co-owns the worker via `worker`.
+        let request = self.worker.with_worker(|worker| {
+            let completion = endpoint
+                .rma_put(worker, data, address, rkey, &params)
+                .map_err(Error::from)?;
+            Ok::<_, Error>(match completion {
+                Completion::Immediate(_) => None,
+                Completion::Pending(request) => Some(detach_request(request)),
+            })
+        })?;
+        Ok(PutmemRequest { request, worker })
+    }
+
+    /// Post an ownership-transferring non-blocking get on `endpoint`.
+    ///
+    /// A zero `len` short-circuits to an already-complete request holding an
+    /// empty buffer, mirroring `getmem`. An inline (immediate) UCX completion
+    /// stores the received bytes directly.
+    pub(crate) fn get_nb(
+        &self,
+        endpoint: &ep::Ep,
+        rkey: &ucx_sys::rma::RemoteKey,
+        len: usize,
+        address: u64,
+    ) -> Result<GetmemRequest> {
+        let worker = self.clone_worker();
+        if len == 0 {
+            return Ok(GetmemRequest {
+                request: None,
+                data: Some(Vec::new()),
+                worker,
+            });
+        }
+        let params = RequestParamBuilder::new().build();
+        let bytes = vec![0_u8; len];
+        // As `put_nb`: erase the worker borrow inside the closure; the
+        // request co-owns the worker through `worker`.
+        let (request, data) = self.worker.with_worker(|worker| {
+            let completion = endpoint
+                .rma_get(worker, bytes, address, rkey, &params)
+                .map_err(Error::from)?;
+            Ok::<_, Error>(match completion {
+                Completion::Immediate(data) => (None, Some(data)),
+                Completion::Pending(request) => (Some(detach_request(request)), None),
+            })
+        })?;
+        Ok(GetmemRequest {
+            request,
+            data,
+            worker,
+        })
+    }
+
     pub(crate) fn fence(&self) -> Result<()> {
         self.worker.fence().map_err(Error::from)
     }
@@ -238,6 +324,128 @@ mod tests {
             .expect("loopback get");
 
         assert_eq!(destination, source);
+    }
+
+    #[test]
+    fn loopback_nb_put_get_roundtrip_completes_via_polling() {
+        use ucx_sys::rma::RemoteKey;
+
+        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
+        let mut target = vec![0_u8; 4096];
+        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
+            .expect("registered heap");
+        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
+            .expect("pack heap rkey");
+        let endpoint = transport.loopback_endpoint().expect("self endpoint");
+        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
+        let target_addr = target.as_ptr() as u64;
+        let source: Vec<u8> = (0..64u8).collect();
+
+        // Post a put window; it must NOT complete the transfer synchronously
+        // (the caller is expected to poll).
+        let mut put = transport
+            .put_nb(&endpoint, &rkey, source.clone(), target_addr)
+            .expect("post nb put");
+        // test() drives progress itself; poll to completion.
+        let mut polls = 0;
+        while !put.test().expect("poll nb put") {
+            polls += 1;
+            assert!(polls < 10_000, "nb put did not complete");
+        }
+        // test() stays true after completion.
+        assert!(put.test().expect("re-poll completed put"));
+        put.wait().expect("wait on completed put");
+
+        // A concurrent get window reads the bytes back.
+        let mut get = transport
+            .get_nb(&endpoint, &rkey, source.len(), target_addr)
+            .expect("post nb get");
+        let observed = get.wait().expect("nb get completes");
+        assert_eq!(observed, source);
+        assert!(get.test().expect("poll completed get"));
+    }
+
+    #[test]
+    fn nb_requests_short_circuit_empty_transfers() {
+        use ucx_sys::rma::RemoteKey;
+
+        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
+        let mut target = vec![0_u8; 64];
+        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
+            .expect("registered heap");
+        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
+            .expect("pack heap rkey");
+        let endpoint = transport.loopback_endpoint().expect("self endpoint");
+        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
+
+        // Empty payload: already complete, no UCX request posted.
+        let mut put = transport
+            .put_nb(&endpoint, &rkey, Vec::new(), target.as_ptr() as u64)
+            .expect("empty nb put");
+        assert!(put.test().expect("empty put is complete"));
+        put.wait().expect("empty put wait");
+
+        // Zero length: already complete with an empty buffer.
+        let mut get = transport
+            .get_nb(&endpoint, &rkey, 0, target.as_ptr() as u64)
+            .expect("zero-length nb get");
+        assert!(get.test().expect("zero-length get is complete"));
+        assert_eq!(get.wait().expect("zero-length get wait"), Vec::<u8>::new());
+    }
+
+    /// Run under a PMIx DVM: posts several concurrent putmem_nb/getmem_nb
+    /// windows against a peer's symmetric heap — the concurrency the osu
+    /// bandwidth bins measure — and verifies every window completes with the
+    /// right bytes.
+    #[test]
+    #[ignore = "requires a PMIx DVM with at least 2 PEs"]
+    fn dvm_nb_rma_posts_concurrent_windows() {
+        crate::init::init().expect("PMIx init");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        let peer = (pe + 1) % n;
+        const WINDOWS: usize = 8;
+        const WINDOW_BYTES: usize = 256;
+
+        let ptr = crate::symheap::malloc(WINDOWS * WINDOW_BYTES).expect("symmetric window");
+        let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
+            .expect("offset");
+
+        // Post all put windows before completing any of them.
+        let mut puts = (0..WINDOWS)
+            .map(|window| {
+                let payload = vec![window as u8; WINDOW_BYTES];
+                crate::rma::putmem_nb(peer, &payload, offset + window * WINDOW_BYTES)
+                    .expect("post put window")
+            })
+            .collect::<Vec<_>>();
+        for (window, request) in puts.iter_mut().enumerate() {
+            request.wait().expect("put window completes");
+            assert_eq!(
+                crate::rma::getmem(peer, offset + window * WINDOW_BYTES, WINDOW_BYTES).unwrap(),
+                vec![window as u8; WINDOW_BYTES],
+                "put window {window} must land in the peer's heap"
+            );
+        }
+
+        // Post all get windows (reading back the blocks this PE put into the
+        // peer's heap; put completion implies remote visibility, so the
+        // content is deterministic) before completing any of them.
+        let mut gets = (0..WINDOWS)
+            .map(|window| {
+                crate::rma::getmem_nb(peer, offset + window * WINDOW_BYTES, WINDOW_BYTES)
+                    .expect("post get window")
+            })
+            .collect::<Vec<_>>();
+        for (window, request) in gets.iter_mut().enumerate() {
+            let observed = request.wait().expect("get window completes");
+            assert_eq!(
+                observed,
+                vec![window as u8; WINDOW_BYTES],
+                "get window {window} must read back this PE's put"
+            );
+        }
+        crate::init::finalize().expect("PMIx finalize");
     }
 }
 
@@ -358,6 +566,172 @@ pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
         state
             .transport
             .drive_owned(|worker| endpoint.rma_get(worker, bytes, address, rkey, &params))
+    })
+}
+
+/// A posted non-blocking `putmem`, owning its in-flight source buffer.
+///
+/// Posted by [`putmem_nb`]. The request owns the copied source buffer until
+/// UCX is done with it; poll with [`Self::test`] or drive to completion with
+/// [`Self::wait`].
+///
+/// ## Progress guarantee
+///
+/// [`Self::test`] drives one round of worker progress before polling, so a
+/// plain `while !request.test()? {}` loop can never starve the transport
+/// (the SOS `complete_op` model; see the crate-level docs).
+///
+/// ## Dropping in flight
+///
+/// Dropping an incomplete request triggers ucx-rs's request fail-safe: the
+/// request is canceled and the worker progressed for a bounded budget; on
+/// timeout the request and its buffer are leaked rather than freed under
+/// UCX. Completing requests with [`Self::wait`] is the supported pattern.
+#[derive(Debug)]
+pub struct PutmemRequest {
+    /// The in-flight put. `None` once complete (or when posting short
+    /// -circuited: empty payload or inline UCX completion).
+    request: Option<ucx_sys::OwningRequest<'static, Vec<u8>>>,
+    /// Co-owns the UCX worker, keeping it alive for the lifetime-erased
+    /// request (see [`UcxTransport::clone_worker`]).
+    worker: ucx_sys::worker::MtWorker,
+}
+
+impl PutmemRequest {
+    /// Poll once, driving one round of worker progress first.
+    ///
+    /// Returns `true` when the put has completed. Polling is safe to call
+    /// after completion.
+    pub fn test(&mut self) -> Result<bool> {
+        let Some(request) = self.request.take() else {
+            return Ok(true);
+        };
+        let outcome = self.worker.with_worker(|worker| {
+            // Progress guarantee: every poll advances the worker first, so a
+            // poll loop can never starve the transport (SOS complete_op
+            // model; see the crate-level docs).
+            worker.progress();
+            request.try_complete()
+        });
+        match outcome {
+            Ok(Ok(_buffer)) => Ok(true),
+            Ok(Err(failed)) => Err(Error::from(failed.status)),
+            Err(still) => {
+                self.request = Some(still);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Drive progress until the put completes.
+    pub fn wait(&mut self) -> Result<()> {
+        while !self.test()? {}
+        Ok(())
+    }
+}
+
+/// A posted non-blocking `getmem`, owning its in-flight destination buffer.
+///
+/// Posted by [`getmem_nb`]. The request owns the destination buffer until
+/// UCX fills it; [`Self::wait`] hands the bytes back. Poll-only consumers can
+/// use [`Self::test`] and retrieve the data with [`Self::wait`] (which
+/// returns immediately once complete).
+///
+/// Same progress-guarantee and drop-in-flight semantics as
+/// [`PutmemRequest`].
+#[derive(Debug)]
+pub struct GetmemRequest {
+    request: Option<ucx_sys::OwningRequest<'static, Vec<u8>>>,
+    /// The received bytes, present once the request completes.
+    data: Option<Vec<u8>>,
+    worker: ucx_sys::worker::MtWorker,
+}
+
+impl GetmemRequest {
+    /// Poll once, driving one round of worker progress first.
+    ///
+    /// Returns `true` when the get has completed and [`Self::wait`] can hand
+    /// back the bytes. Polling is safe to call after completion.
+    pub fn test(&mut self) -> Result<bool> {
+        let Some(request) = self.request.take() else {
+            return Ok(true);
+        };
+        let outcome = self.worker.with_worker(|worker| {
+            // Progress guarantee: every poll advances the worker first, so a
+            // poll loop can never starve the transport (SOS complete_op
+            // model; see the crate-level docs).
+            worker.progress();
+            request.try_complete()
+        });
+        match outcome {
+            Ok(Ok(buffer)) => {
+                self.data = Some(buffer);
+                Ok(true)
+            }
+            Ok(Err(failed)) => Err(Error::from(failed.status)),
+            Err(still) => {
+                self.request = Some(still);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Drive progress until the get completes, then return the bytes.
+    pub fn wait(&mut self) -> Result<Vec<u8>> {
+        while !self.test()? {}
+        self.data
+            .take()
+            .ok_or(Error::Internal("completed getmem request lost its buffer"))
+    }
+}
+
+/// Erase the worker borrow of an in-flight owned request.
+///
+/// `OwningRequest<'w, D>` stores `&'w Worker` only to enforce "never outlives
+/// its worker" in the type system. A [`PutmemRequest`]/[`GetmemRequest`]
+/// co-owns that worker through an [`MtWorker`] clone (an `Arc`), so the
+/// worker is destroyed only after the request — the borrow the lifetime
+/// encodes cannot be violated. This mirrors the documented
+/// `RemoteKey<'static>` transmute in `bootstrap::PeerConnection::new`.
+fn detach_request<D>(request: ucx_sys::OwningRequest<'_, D>) -> ucx_sys::OwningRequest<'static, D> {
+    // SAFETY: the lifetime parameter is `PhantomData` over the worker borrow;
+    // the owning request co-owns the worker (MtWorker Arc clone), which
+    // outlives the request and its Drop fail-safe.
+    unsafe { std::mem::transmute::<ucx_sys::OwningRequest<'_, D>, _>(request) }
+}
+
+/// Put raw bytes in the destination PE's symmetric heap without blocking.
+///
+/// This is the [`putmem`] window entry point: like the blocking form it
+/// copies the borrowed slice into an owned buffer, but it posts the UCX
+/// operation and returns immediately with a [`PutmemRequest`]. Posting
+/// several requests before completing them is what lets bandwidth-style
+/// callers keep concurrent transfers in flight (the blocking form measures
+/// latency-in-a-loop instead of bandwidth).
+///
+/// An empty `bytes` yields an already-complete request, mirroring `putmem`'s
+/// empty no-op.
+pub fn putmem_nb(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<PutmemRequest> {
+    crate::init::with_state(|state| {
+        let (peer, address) = peer_and_address(state, dst_pe, dst_offset, bytes.len())?;
+        state
+            .transport
+            .put_nb(&peer.endpoint, &peer.rkey, bytes.to_vec(), address)
+    })
+}
+
+/// Get raw bytes from the source PE's symmetric heap without blocking.
+///
+/// This is the [`getmem`] window entry point: the request owns the
+/// destination buffer and [`GetmemRequest::wait`] hands the bytes back once
+/// the transfer completes. A zero `len` yields an already-complete request
+/// holding an empty buffer, mirroring `getmem`.
+pub fn getmem_nb(src_pe: usize, src_offset: usize, len: usize) -> Result<GetmemRequest> {
+    crate::init::with_state(|state| {
+        let (peer, address) = peer_and_address(state, src_pe, src_offset, len)?;
+        state
+            .transport
+            .get_nb(&peer.endpoint, &peer.rkey, len, address)
     })
 }
 
