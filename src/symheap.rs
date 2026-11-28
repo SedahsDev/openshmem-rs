@@ -378,7 +378,13 @@ impl SymHeap {
     /// writing through it after [`crate::init::finalize`] is undefined
     /// behavior. This is the seam for consumers that update their own
     /// symmetric tables locally (gups-style local XORs) instead of paying a
-    /// remote atomic against their own heap.
+    /// remote atomic against `my_pe()`.
+    ///
+    /// Test-only twin of the free [`malloc_local_ptr`], which validates the
+    /// same geometry against the immutable hot snapshot; these unit tests
+    /// construct a `SymHeap` directly (no init), so the geometry check
+    /// lives on here, cfg(test)-gated.
+    #[cfg(test)]
     fn local_ptr(&self, ptr: SymPtr) -> Result<*mut u8> {
         let address = ptr.0;
         if address < self.local_base as usize || address % ALIGNMENT != 0 {
@@ -397,17 +403,28 @@ impl SymHeap {
 ///
 /// Requires [`crate::init::init`] to have completed; returns
 /// [`Error::NotInitialized`] before it does.
+///
+/// Lifecycle call (the heap ALLOCATOR is mutable state — the free list —
+/// and lives in `ShmemState`): `malloc`/`free` are the two hot-path-adjacent
+/// entry points that still take the lifecycle mutex. They are not
+/// per-operation calls (the gups pattern allocates once, outside the timed
+/// loop), and the immutable heap GEOMETRY they allocate within is what the
+/// snapshot publishes (`heap_base`/`capacity` below).
 pub fn malloc(size: usize) -> Result<SymPtr> {
     crate::init::with_state_mut(|state| state.heap.malloc(size))
 }
 
 /// Return this process's symmetric heap base address, mirroring the base of a
 /// `shmem_malloc` region.
+///
+/// Snapshot read (immutable heap geometry): no lifecycle lock.
 pub fn heap_base() -> Result<u64> {
-    crate::init::with_state(|state| Ok(state.heap.local_base()))
+    crate::init::with_hot(|hot| Ok(hot.heap_base))
 }
 
 /// Free a buffer previously returned by [`malloc`], mirroring `shmem_free`.
+///
+/// Lifecycle call, as [`malloc`].
 pub fn free(ptr: SymPtr) -> Result<()> {
     crate::init::with_state_mut(|state| state.heap.free(ptr))
 }
@@ -417,17 +434,33 @@ pub fn free(ptr: SymPtr) -> Result<()> {
 /// Given a pointer from [`malloc`], this validates it against the registered
 /// heap (base, capacity, alignment) and returns the raw local address for
 /// direct reads and writes into this PE's copy of the allocation — the
-/// gups-style pattern of updating one's own table locally instead of paying a
-/// remote atomic against `my_pe()`. In [`AllocMode::Allocate`] this is a
+/// gups-style pattern of updating one's own table locally instead of paying
+/// a remote atomic against `my_pe()`. In [`AllocMode::Allocate`] this is a
 /// pointer into the UCX-allocated shared segment; in [`AllocMode::Private`]
 /// it points into the registered `Vec`.
+///
+/// Snapshot read: the validation uses the immutable heap geometry the
+/// snapshot publishes, so this hot helper takes no lifecycle lock.
 ///
 /// The pointer is valid only while the library state lives (until
 /// [`crate::init::finalize`]); writing through it afterward is undefined
 /// behavior. Creating it is safe — the consumer's writes are the `unsafe`
 /// surface.
 pub fn malloc_local_ptr(ptr: SymPtr) -> Result<*mut u8> {
-    crate::init::with_state(|state| state.heap.local_ptr(ptr))
+    crate::init::with_hot(|hot| {
+        // Same validation as `SymHeap::local_ptr`, against the snapshot's
+        // immutable geometry (base/capacity never change between init and
+        // finalize, so the snapshot copy is exact).
+        let address = ptr.0;
+        if address < hot.heap_base as usize || address % ALIGNMENT != 0 {
+            return Err(Error::Usage("invalid symmetric pointer"));
+        }
+        let offset = address - hot.heap_base as usize;
+        if offset >= hot.heap_capacity {
+            return Err(Error::Usage("symmetric pointer is outside the heap"));
+        }
+        Ok(address as *mut u8)
+    })
 }
 
 /// Thin handle for allocations from a stored symmetric heap.
