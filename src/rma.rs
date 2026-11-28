@@ -64,7 +64,7 @@
 use ucx_sys::context;
 use ucx_sys::context::Context;
 use ucx_sys::ep;
-use ucx_sys::worker::{MtWorker, RemoteWorkerAddress};
+use ucx_sys::worker::{RemoteWorkerAddress, StWorker};
 use ucx_sys::{Completion, RequestParamBuilder};
 
 use crate::error::{Error, Result};
@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Outstanding-nb-request ledger, shared between a [`UcxTransport`] and every
 /// [`PutmemRequest`]/[`GetmemRequest`] it posted.
 ///
-/// Every request co-owns the transport's UCX worker through an `MtWorker`
+/// Every request co-owns the transport's UCX worker through an `StWorker`
 /// `Arc` clone, and the LAST clone to drop runs `ucp_worker_destroy` — which
 /// must never execute against a context that already went through
 /// `ucp_cleanup` (the live-found SEGV: worker destroy queried the freed
@@ -82,9 +82,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// construction and release on drop, so a zero count proves to `finalize`
 /// that no worker clone can outlive the context it tears down.
 ///
-/// The counter is only ever touched through atomics: a request can be
-/// dropped from any thread, while `finalize` polls the count after taking
-/// the transport out of the lifecycle state.
+/// The counter is only ever touched through atomics so `finalize` can poll
+/// it after taking the transport out of the lifecycle state. NOTE (contract
+/// change, Single mode): the atomics are a teardown-ordering mechanism,
+/// NOT a license for cross-thread request access — requests are posted,
+/// tested and dropped on the PE's one owning thread (see
+/// [`PutmemRequest`]'s single-thread contract).
 #[derive(Debug, Default)]
 pub(crate) struct OutstandingRequests {
     count: AtomicUsize,
@@ -119,19 +122,45 @@ pub struct TransportCapabilities {
     pub loopback: bool,
 }
 
-/// An owned UCX context and thread-safe worker for one OpenSHMEM PE.
+/// An owned UCX context and single-thread worker for one OpenSHMEM PE.
+///
+/// ## The single-thread contract (breaking, supersedes the #45/#47 reviews)
+///
+/// The worker is created and wrapped as a ucx-rs `StWorker`: UCX granted
+/// `ThreadMode::Single`, so the worker has NO internal locking and the
+/// binding adds none — [`Self::with_worker`] is a plain reference handout,
+/// zero locks per call. Soundness rests entirely on SHMEM's
+/// `SHMEM_THREAD_SINGLE` semantics: **every** interaction with this
+/// transport — posts, gets, quiet/quiet_pe, held-request `test`/`wait`/drop,
+/// `finalize`, and collectives progress — happens on ONE thread per PE,
+/// externally serialized by the caller. Concurrent access from another
+/// thread is undefined behavior. The #45-review invariant that held
+/// `PutmemRequest`/`GetmemRequest` may be tested/dropped from another
+/// thread (licensed by the `Serialized`-mode worker mutex) is SUPERSEDED:
+/// under Single mode there is no mutex, and cross-thread request access is
+/// UB.
 ///
 /// ## Field drop order is load-bearing
 ///
-/// Fields drop in declaration order: the `worker` (an `MtWorker`, so only if
+/// Fields drop in declaration order: the `worker` (an `StWorker`, so only if
 /// it holds the LAST `Arc` clone) drops before the `context`. Teardown
 /// therefore runs `ucp_worker_destroy` before `ucp_cleanup` — the order UCX
 /// requires — and only after [`crate::init::finalize`] has verified through
 /// the `OutstandingRequests` ledger that no request still holds a worker
 /// clone. Do not reorder these fields.
+///
+/// This type is `!Send + !Sync` (see the impl-site comment below): a
+/// transport embeds a master-thread-only `StWorker`, and safe code must
+/// not be able to move it to another thread.
+///
+/// ```compile_fail
+/// use openshmem::rma::UcxTransport;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<UcxTransport>();
+/// ```
 #[derive(Debug)]
 pub struct UcxTransport {
-    worker: MtWorker,
+    worker: StWorker,
     #[allow(dead_code)]
     context: Context,
     packed_address: Vec<u8>,
@@ -141,14 +170,23 @@ pub struct UcxTransport {
     outstanding: Arc<OutstandingRequests>,
 }
 
-// SAFETY: `UcxTransport` is `Sync` because every field is `Send`/`Sync` by
-// construction (`MtWorker` and `Context` carry their own audited
-// `unsafe impl Send + Sync` in ucx-rs), and the only shared mutable state
-// reached post-init is the UCX worker, which the `Serialized`-mode worker
-// mutex guards. `Sync` is required because the immutable `HotContext`
-// snapshot shares this transport behind an `Arc` for lock-free hot-path
-// reads (see `crate::init`).
-unsafe impl Sync for UcxTransport {}
+// Deliberately NO `unsafe impl Send`/`Sync` here. This type is PUBLIC with
+// a safe constructor and safe `&self` methods, and its `StWorker` field is
+// master-thread-only (Single mode: create, use, and drop on the worker's
+// creating thread). An `unsafe impl Send` would let safe code move a
+// transport to another thread and drop it there — a Single violation all
+// by itself — and an `unsafe impl Sync` would license concurrent calls to
+// safe `&self` methods from two threads. That is exactly the hole the
+// ucx-rs #235 review closed on `StWorker`; a public wrapper must not
+// re-open it one type up. The transport stays `!Send + !Sync`.
+//
+// Nothing actually needs these impls: `HotContext`'s snapshot and the
+// `STATE` static publish through `AtomicPtr`/`OnceLock` whose own
+// bounds do not consult this type's fields (the `ShmemState: Send`
+// assertion in `crate::init` is unconditional), and every use happens
+// on the PE's single thread under the crate's SHMEM_THREAD_SINGLE
+// contract. Held nb requests (`PutmemRequest`/`GetmemRequest`) embed
+// the `StWorker` clone directly and correctly stay `!Send`.
 
 impl UcxTransport {
     /// Borrow the UCX context for registration and key packing.
@@ -161,8 +199,9 @@ impl UcxTransport {
     ///
     /// Context creation is the capability gate: UCX returns an error when no
     /// usable transport satisfies the requested feature set. The worker is
-    /// serialized by its binding-level mutex so this handle can be retained in
-    /// the process-global lifecycle state.
+    /// created `ThreadMode::Single` and wrapped in ucx-rs's `StWorker` (a
+    /// lock-free handle that verifies the granted mode); all access is then
+    /// governed by the single-thread contract on [`UcxTransport`].
     ///
     /// `Amo64` is required for the `atomic_*`/`atomic_fetch` surface: UCX 1.20
     /// rejects `ucp_atomic_*` calls issued on a context that was not created
@@ -184,12 +223,17 @@ impl UcxTransport {
         let mut context = Context::new(&config, &params).map_err(Error::from)?;
         drop(config);
 
+        // ThreadMode::Single: UCX grants it (the context-level
+        // `mt_workers_shared(1)` scaling matches), the worker runs with no
+        // internal locking, and StWorker::new verifies the GRANTED mode —
+        // if UCX ever hands back anything else, construction fails here
+        // instead of the hot path racing a lock that no longer exists.
         let worker_params = ucx_sys::worker::ParamsBuilder::new()
-            .thread_mode(ucx_sys::ThreadMode::Serialized)
+            .thread_mode(ucx_sys::ThreadMode::Single)
             .build();
         let worker = context.worker_create(&worker_params).map_err(Error::from)?;
         let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
-        let worker = MtWorker::new(worker).map_err(Error::from)?;
+        let worker = StWorker::new(worker).map_err(Error::from)?;
         Ok(Self {
             context,
             worker,
@@ -222,7 +266,7 @@ impl UcxTransport {
     ///
     /// [`crate::init::finalize`] waits for this count to reach zero before
     /// dropping the transport (worker, then context), guaranteeing no
-    /// request's `MtWorker` clone outlives the UCX context.
+    /// request's `StWorker` clone outlives the UCX context.
     pub(crate) fn outstanding_requests(&self) -> Arc<OutstandingRequests> {
         Arc::clone(&self.outstanding)
     }
@@ -242,14 +286,15 @@ impl UcxTransport {
     }
 
     /// Post an ownership-transferring UCX operation and drive it to completion
-    /// while holding the worker serialization lock.
+    /// on the owning thread.
     ///
     /// Current ucx-rs has no single-request wait: an operation hands back a
     /// [`Completion`] whose pending arm owns the data, and the caller
     /// progresses the worker and polls `try_complete`. The closure receives
-    /// the locked [`ucx_sys::worker::Worker`] (its borrow is what keeps the
-    /// owning request from outliving the worker), so posting and completion
-    /// happen inside one `with_worker` critical section. The loop is
+    /// the [`ucx_sys::worker::Worker`] directly (no lock is taken — the
+    /// single-thread contract on [`UcxTransport`] is what makes the whole
+    /// drive loop sound), so posting and completion happen inside one
+    /// `with_worker` closure. The loop is
     /// unbounded, like the previous `wait_request` retry wrapper: RMA
     /// completion is guaranteed once the peer endpoint is healthy.
     pub(crate) fn drive_owned<D>(
@@ -261,7 +306,7 @@ impl UcxTransport {
             ucx_sys::Status,
         >,
     ) -> Result<D> {
-        self.worker.with_worker(|worker| {
+        self.worker.with(|worker| {
             let mut request = match post(worker).map_err(Error::from)? {
                 Completion::Immediate(data) => return Ok(data),
                 Completion::Pending(request) => request,
@@ -277,23 +322,31 @@ impl UcxTransport {
         })
     }
 
-    /// Borrow the underlying worker while holding its serialization lock.
+    /// Run `operation` against the underlying worker — **no lock**.
+    ///
+    /// This is a plain reference handout through the `StWorker`: the hot
+    /// path takes zero locks per call. Sound under the single-thread
+    /// contract documented on [`UcxTransport`] (the caller — this crate's
+    /// API surface — is externally serialized per PE); calling it from any
+    /// thread other than the PE's owning thread is undefined behavior.
     pub(crate) fn with_worker<F, T>(&self, operation: F) -> T
     where
         F: FnOnce(&ucx_sys::worker::Worker) -> T,
     {
-        self.worker.with_worker(operation)
+        self.worker.with(operation)
     }
 
-    /// Clone the thread-safe worker handle.
+    /// Clone the single-thread worker handle.
     ///
-    /// An [`MtWorker`] clone co-owns the underlying UCX worker (it is an
+    /// An [`StWorker`] clone co-owns the underlying UCX worker (it is an
     /// `Arc`), so the raw request handles held by
     /// [`PutmemRequest`]/[`GetmemRequest`] keep referring to a live worker
     /// allocation for as long as the requests exist. The handles themselves
-    /// are only ever used inside `with_worker` closures on that clone, under
-    /// the worker's serialization lock.
-    pub(crate) fn clone_worker(&self) -> ucx_sys::worker::MtWorker {
+    /// are only ever used inside `with_worker` closures on that clone, on
+    /// the PE's one owning thread (the single-thread contract — there is no
+    /// lock, so cross-thread request access is UB; see
+    /// [`PutmemRequest`]'s contract note).
+    pub(crate) fn clone_worker(&self) -> ucx_sys::worker::StWorker {
         self.worker.clone()
     }
 
@@ -316,16 +369,18 @@ impl UcxTransport {
             return Ok(PutmemRequest::new(None, Vec::new(), worker, outstanding));
         }
         let params = RequestParamBuilder::new().build();
-        // Post inside the worker lock and keep only the RAW request handle.
+        // Post on the owning thread and keep only the RAW request handle.
         // ucx-rs's `OwningRequest` stores the `&Worker` reborrow of the
-        // `with_worker` guard, so it cannot leave this closure soundly (its
+        // `with_worker` closure, so it cannot leave this closure soundly (its
         // own compile_fail doctest pins exactly that escape); a request that
         // must survive between polls holds the plain handle instead, and
         // every later touch (poll, progress, cancel, free) runs inside
-        // `with_worker` again — see `PutmemRequest`. The closure's `_worker`
-        // binding exists to run under the lock, not to be used.
-        let request = self.worker.with_worker(|_worker| {
-            // SAFETY: this closure runs under the worker lock; `data` is
+        // `with_worker` again on the same owning thread — see
+        // `PutmemRequest`. The closure's `_worker`
+        // binding exists for the single-thread contract, not to be used.
+        let request = self.worker.with(|_worker| {
+            // SAFETY: this closure runs on the PE's owning thread
+            // (single-thread contract); `data` is
             // owned below at a stable heap address for as long as the request
             // may be in flight, and `endpoint`/`rkey` belong to this worker.
             unsafe { post_raw_put(endpoint, &data, address, rkey, &params) }
@@ -358,11 +413,11 @@ impl UcxTransport {
         }
         let params = RequestParamBuilder::new().build();
         let mut bytes = vec![0_u8; len];
-        // As `put_nb`: post under the lock, keep only the raw handle.
-        let request = self.worker.with_worker(|_worker| {
-            // SAFETY: as the put path — the lock is held, `bytes` is owned
-            // below at a stable heap address for the life of the request,
-            // and `endpoint`/`rkey` belong to this worker.
+        // As `put_nb`: post on the owning thread, keep only the raw handle.
+        let request = self.worker.with(|_worker| {
+            // SAFETY: as the put path — the owning thread runs this closure,
+            // `bytes` is owned below at a stable heap address for the life of
+            // the request, and `endpoint`/`rkey` belong to this worker.
             unsafe { post_raw_get(endpoint, &mut bytes, address, rkey, &params) }
         })?;
         let (buffer, data) = if request.is_some() {
@@ -394,6 +449,30 @@ mod tests {
         assert!(transport.capabilities().rma);
         assert!(transport.capabilities().loopback);
         assert!(!transport.packed_address().is_empty());
+    }
+
+    /// The transport must run its worker in `ThreadMode::Single` after init
+    /// (queried through the `StWorker`, which also verified it at
+    /// construction): the entire zero-lock hot path — `with_worker` as a
+    /// plain reference handout, no binding mutex, no UCX internal mutex —
+    /// is only sound under the granted Single mode plus the crate's
+    /// single-thread contract. If UCX ever hands back a different mode,
+    /// this fails next to `UcxTransport::new`'s own `StWorker::new`
+    /// refusal instead of the hot path silently racing a lock that no
+    /// longer exists.
+    #[test]
+    fn transport_runs_the_worker_in_single_thread_mode() {
+        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
+        let mode = transport
+            .with_worker(|worker| {
+                worker
+                    .query(ucx_sys::worker::WorkerAttrFields::THREAD_MODE)
+                    .map_err(Error::from)
+            })
+            .expect("thread-mode query")
+            .thread_mode
+            .expect("THREAD_MODE was requested in the query mask");
+        assert_eq!(mode, ucx_sys::ThreadMode::Single);
     }
 
     #[test]
@@ -510,7 +589,7 @@ mod tests {
         assert_eq!(get.wait().expect("zero-length get wait"), Vec::<u8>::new());
     }
     /// Dropping an in-flight request must run the cancel + bounded-progress
-    /// fail-safe entirely under the worker lock and still free the request
+    /// fail-safe entirely on the owning thread and still free the request
     /// (not leak it) when the operation completes. This is the path a panic
     /// during `wait()` unwinds into.
     ///
@@ -520,7 +599,7 @@ mod tests {
     /// `NO_IMM_CMPL` post with the contiguous-bytes datatype workaround
     /// ucx-rs's owned API derives for `NO_IMM_CMPL` posts.
     #[test]
-    fn dropping_an_in_flight_nb_put_runs_the_locked_fail_safe() {
+    fn dropping_an_in_flight_nb_put_runs_the_thread_local_fail_safe() {
         use ucx_sys::rma::RemoteKey;
 
         let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
@@ -538,14 +617,14 @@ mod tests {
             .datatype(ucx_sys::dt::dt_make_contig(1))
             .build();
 
-        // Post under the lock through the same raw entry point `put_nb`
+        // Post on the owning thread through the same raw entry point `put_nb`
         // uses, with the forced-deferred parameters, and hold the request in
         // flight inside a `PutmemRequest`.
         let request = transport
             .with_worker(|_worker| {
-                // SAFETY: the lock is held, `source` is owned below at a
-                // stable heap address, and the endpoint/rkey belong to this
-                // worker.
+                // SAFETY: this runs on the owning thread (single-thread
+                // contract), `source` is owned below at a stable heap
+                // address, and the endpoint/rkey belong to this worker.
                 unsafe { post_raw_put(&endpoint, &source, target_addr, &rkey, &params) }
             })
             .expect("post deferred nb put");
@@ -571,10 +650,10 @@ mod tests {
     }
 
     /// The get-side twin of the in-flight drop test: dropping an in-flight
-    /// `GetmemRequest` must run the fail-safe under the lock and leave the
+    /// `GetmemRequest` must run the fail-safe on the owning thread and leave the
     /// worker usable afterwards.
     #[test]
-    fn dropping_an_in_flight_nb_get_runs_the_locked_fail_safe() {
+    fn dropping_an_in_flight_nb_get_runs_the_thread_local_fail_safe() {
         use ucx_sys::rma::RemoteKey;
 
         let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
@@ -602,9 +681,9 @@ mod tests {
         let mut buffer = vec![0_u8; seed.len()];
         let request = transport
             .with_worker(|_worker| {
-                // SAFETY: the lock is held, `buffer` is owned below at a
-                // stable heap address, and the endpoint/rkey belong to this
-                // worker.
+                // SAFETY: this runs on the owning thread (single-thread
+                // contract), `buffer` is owned below at a stable heap
+                // address, and the endpoint/rkey belong to this worker.
                 unsafe { post_raw_get(&endpoint, &mut buffer, target_addr, &rkey, &params) }
             })
             .expect("post deferred nb get");
@@ -685,7 +764,7 @@ mod tests {
             );
         }
         // finalize() requires every nb request to be dropped first: a live
-        // request co-owns the UCX worker through its `MtWorker` clone, and
+        // request co-owns the UCX worker through its `StWorker` clone, and
         // finalize tears the transport (worker, then context) down. Dropping
         // these AFTER finalize was the live-found SEGV: the last clone ran
         // `ucp_worker_destroy` against the freed context
@@ -747,7 +826,7 @@ mod tests {
 
     /// #42 second fix round: a completed nb request dropped before
     /// `finalize` must not SEGV. Every request co-owns the UCX worker via an
-    /// `MtWorker` clone; `finalize` waits for the teardown ledger to drain
+    /// `StWorker` clone; `finalize` waits for the teardown ledger to drain
     /// and then destroys worker before context, so a request dropped ahead
     /// of it can no longer run `ucp_worker_destroy` on a freed context (the
     /// live-found SEGV in `uct_mm_iface_query`). Single-rank loopback is
@@ -772,7 +851,7 @@ mod tests {
 
     /// #42 second fix round: `finalize` refuses to tear down while an nb
     /// request is still held, with a clear error and nothing destroyed —
-    /// instead of racing the request's later `MtWorker` drop against the
+    /// instead of racing the request's later `StWorker` drop against the
     /// freed UCX context. After the request is dropped, finalize succeeds.
     #[test]
     #[ignore = "requires a PMIx DVM (single-rank loopback is fine)"]
@@ -1331,14 +1410,14 @@ pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
 ///
 /// Stored as the **last** field of a non-blocking request (declared after
 /// `worker`), so the drop order is: the in-flight fail-safe (in
-/// `Drop::drop`, while the worker is alive), then the request's `MtWorker`
+/// `Drop::drop`, while the worker is alive), then the request's `StWorker`
 /// clone is destroyed, and only then does the slot release. A zero ledger
 /// count therefore guarantees that no request worker clone can outlive the
 /// UCX context — the invariant `crate::init::finalize`'s drain relies on.
 /// (Releasing inside `Drop::drop` instead would publish count == 0 while
-/// the clone is still in the field: a concurrent finalize would tear the
-/// context down and the field drop would then run `ucp_worker_destroy` on
-/// freed memory.)
+/// the clone is still in the field: a finalize on the owning thread would
+/// tear the context down and the field drop would then run
+/// `ucp_worker_destroy` on freed memory.)
 #[derive(Debug)]
 struct LedgerSlot(Arc<OutstandingRequests>);
 
@@ -1356,20 +1435,25 @@ impl Drop for LedgerSlot {
 ///   with no stored worker reference),
 /// * the owned source buffer,
 /// * a co-owning handle to the UCX worker
-///   ([`ucx_sys::worker::MtWorker`], an `Arc`), and
+///   ([`ucx_sys::worker::StWorker`], an `Arc`), and
 /// * a clone of the transport's `OutstandingRequests` teardown ledger,
 ///   released in `Drop` so [`crate::init::finalize`] can prove no worker
 ///   clone outlives the UCX context it destroys.
 ///
-/// The handle is only ever touched inside `with_worker` closures, under the
-/// worker's serialization lock: no borrow of the worker outlives the lock
-/// guard, and the worker allocation itself outlives the request through the
-/// shared [`MtWorker`] handle. This is the invariant that makes the request
-/// safe to store across polls — an earlier design transmuted ucx-rs's
-/// `OwningRequest<'_, D>` (which stores the guard's `&Worker` reborrow) to
-/// `'static` and then used it outside the lock; the raw-handle design needs
-/// no lifetime escape at all. Poll with [`Self::test`] or drive to
-/// completion with [`Self::wait`].
+/// ## Single-thread contract (BREAKING — supersedes the #45 review)
+///
+/// The handle is only ever touched inside `with_worker` closures **on the
+/// PE's one owning thread**: the worker runs UCX `ThreadMode::Single`
+/// behind a lock-free `StWorker`, so there is no mutex anywhere on this
+/// path. Testing or dropping this request from another thread is
+/// **undefined behavior** — under Single mode UCX itself has no internal
+/// locking. The pre-Single review invariant that a held request could be
+/// tested/dropped from any thread (sound only because the
+/// `Serialized`-mode worker mutex serialized every touch) no longer holds
+/// and is explicitly superseded by this note: post, poll, complete and drop
+/// the request on the thread that created it. The worker allocation itself
+/// outlives the request through the shared [`StWorker`] handle. Poll with
+/// [`Self::test`] or drive to completion with [`Self::wait`].
 ///
 /// ## Progress guarantee
 ///
@@ -1379,8 +1463,8 @@ impl Drop for LedgerSlot {
 ///
 /// ## Dropping in flight
 ///
-/// Dropping an incomplete request runs ucx-rs's own request fail-safe while
-/// holding the worker lock: the request is canceled and the worker
+/// Dropping an incomplete request runs ucx-rs's own request fail-safe on
+/// the owning thread: the request is canceled and the worker
 /// progressed for a bounded budget; on timeout the request and its buffer
 /// are leaked rather than freed under UCX. Completing requests with
 /// [`Self::wait`] is the supported pattern.
@@ -1388,12 +1472,12 @@ impl Drop for LedgerSlot {
 pub struct PutmemRequest {
     /// The in-flight put. `None` once complete (or when the post
     /// short-circuited: empty payload or inline UCX completion). Only
-    /// touched inside `with_worker`.
+    /// touched inside `with_worker` on the owning thread.
     request: Option<ucx_sys::Request>,
     /// The source bytes, read by UCX until the request completes.
     buffer: Vec<u8>,
     /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: ucx_sys::worker::MtWorker,
+    worker: ucx_sys::worker::StWorker,
     /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field
     /// drop (declaration order), so a zero count means every request
     /// worker clone is gone (see [`LedgerSlot`]). Never read directly —
@@ -1410,7 +1494,7 @@ impl PutmemRequest {
     pub(crate) fn new(
         request: Option<ucx_sys::Request>,
         buffer: Vec<u8>,
-        worker: ucx_sys::worker::MtWorker,
+        worker: ucx_sys::worker::StWorker,
         outstanding: Arc<OutstandingRequests>,
     ) -> Self {
         outstanding.register();
@@ -1425,15 +1509,17 @@ impl PutmemRequest {
     /// Poll once, driving one round of worker progress first.
     ///
     /// Returns `true` when the put has completed. Polling is safe to call
-    /// after completion.
+    /// after completion — from the owning thread (see the type-level
+    /// single-thread contract).
     pub fn test(&mut self) -> Result<bool> {
         let Some(request) = self.request.take() else {
             return Ok(true);
         };
-        // SAFETY of the handle touch: this closure runs with the worker lock
-        // held (`with_worker`); the request was posted on this worker, whose
+        // SAFETY of the handle touch: this closure runs on the PE's owning
+        // thread (the single-thread contract — no lock exists or is
+        // needed); the request was posted on this worker, whose
         // allocation this request co-owns.
-        let (still, outcome) = self.worker.with_worker(|worker| {
+        let (still, outcome) = self.worker.with(|worker| {
             // Progress guarantee: every poll advances the worker first, so a
             // poll loop can never starve the transport (SOS complete_op
             // model; see the crate-level docs).
@@ -1453,20 +1539,22 @@ impl PutmemRequest {
 
 impl Drop for PutmemRequest {
     /// Fail-safe for an in-flight put: run ucx-rs's `OwningRequest::drop`
-    /// semantics (cancel, bounded progress, leak on timeout) **while holding
-    /// the worker lock**. This is the path a panic during [`Self::wait`]
-    /// unwinds into.
+    /// semantics (cancel, bounded progress, leak on timeout) on the owning
+    /// thread — no lock exists to hold (the single-thread contract is what
+    /// makes the cancel/progress loop sound). This is the path a panic
+    /// during [`Self::wait`] unwinds into.
     fn drop(&mut self) {
         // The ledger slot is NOT released here: it lives in the
         // `outstanding` field, whose own Drop runs after `worker`'s field
         // drop (declaration order). Releasing here would publish count == 0
-        // while this request's worker clone is still alive, and a concurrent
-        // finalize would tear the context down before the clone dies.
+        // while this request's worker clone is still alive, and a
+        // finalize on the owning thread could tear
+        // the context down before the clone dies.
         let Some(request) = self.request.take() else {
             return;
         };
         let buffer = std::mem::take(&mut self.buffer);
-        self.worker.with_worker(|worker| {
+        self.worker.with(|worker| {
             // Hand the live handle and the buffer to a fresh `OwningRequest`
             // bound to THIS closure's worker borrow, then let its Drop
             // fail-safe run: ucp_request_cancel + up to
@@ -1498,10 +1586,14 @@ impl Drop for PutmemRequest {
 ///
 /// Same raw-handle/`with_worker` discipline, progress-guarantee, and
 /// drop-in-flight fail-safe as [`PutmemRequest`]: the request handle is
-/// only touched under the worker lock, inside `with_worker`.
+/// only touched inside `with_worker` closures **on the PE's one owning
+/// thread** — under the Single-mode worker there is no lock, so
+/// cross-thread `test`/`wait`/drop is undefined behavior (see
+/// [`PutmemRequest`]'s single-thread contract, which this type shares).
 #[derive(Debug)]
 pub struct GetmemRequest {
-    /// The in-flight get. Only touched inside `with_worker`.
+    /// The in-flight get. Only touched inside `with_worker` on the owning
+    /// thread.
     request: Option<ucx_sys::Request>,
     /// The in-flight destination buffer (UCX writes into it); moved to
     /// `data` on completion.
@@ -1509,7 +1601,7 @@ pub struct GetmemRequest {
     /// The received bytes, present once the request completes.
     data: Option<Vec<u8>>,
     /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: ucx_sys::worker::MtWorker,
+    worker: ucx_sys::worker::StWorker,
     /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field
     /// drop (declaration order), so a zero count means every request
     /// worker clone is gone (see [`LedgerSlot`]). Never read directly —
@@ -1527,7 +1619,7 @@ impl GetmemRequest {
         request: Option<ucx_sys::Request>,
         buffer: Option<Vec<u8>>,
         data: Option<Vec<u8>>,
-        worker: ucx_sys::worker::MtWorker,
+        worker: ucx_sys::worker::StWorker,
         outstanding: Arc<OutstandingRequests>,
     ) -> Self {
         outstanding.register();
@@ -1543,14 +1635,18 @@ impl GetmemRequest {
     /// Poll once, driving one round of worker progress first.
     ///
     /// Returns `true` when the get has completed and [`Self::wait`] can hand
-    /// back the bytes. Polling is safe to call after completion.
+    /// back the bytes. Polling is safe to call after completion — from the
+    /// owning thread (the single-thread contract shared with
+    /// [`PutmemRequest`]).
     pub fn test(&mut self) -> Result<bool> {
         let Some(request) = self.request.take() else {
             return Ok(true);
         };
         // SAFETY of the handle touch: as in `PutmemRequest::test` — the
-        // worker lock is held and the worker outlives this request.
-        let (still, outcome) = self.worker.with_worker(|worker| {
+        // closure runs on the PE's owning thread (no lock exists; the
+        // single-thread contract is the safety story) and the worker
+        // outlives this request.
+        let (still, outcome) = self.worker.with(|worker| {
             // Progress guarantee: every poll advances the worker first, so a
             // poll loop can never starve the transport (SOS complete_op
             // model; see the crate-level docs).
@@ -1585,9 +1681,9 @@ impl GetmemRequest {
 }
 
 impl Drop for GetmemRequest {
-    /// Fail-safe for an in-flight get: as `PutmemRequest::drop`, under the
-    /// worker lock — cancel, bounded progress, leak request and buffer on
-    /// timeout.
+    /// Fail-safe for an in-flight get: as `PutmemRequest::drop`, on the
+    /// owning thread (no lock — the single-thread contract) — cancel,
+    /// bounded progress, leak request and buffer on timeout.
     fn drop(&mut self) {
         // Ledger slot releases via its own field Drop, after the worker
         // clone dies — as `PutmemRequest::drop` (see `LedgerSlot`).
@@ -1597,7 +1693,7 @@ impl Drop for GetmemRequest {
         let Some(buffer) = self.buffer.take() else {
             return;
         };
-        self.worker.with_worker(|worker| {
+        self.worker.with(|worker| {
             // SAFETY: as in `PutmemRequest::drop` — `handle` is the
             // `ucp_get_nbx` return value, posted on this worker and never
             // freed, and it accesses only `buffer`'s stable heap storage,
@@ -1614,13 +1710,14 @@ impl Drop for GetmemRequest {
 /// Post a non-blocking put that reports completion through a **raw request
 /// handle** rather than ucx-rs's owned request type.
 ///
-/// The worker serialization lock must already be held by the caller (post
-/// from inside a `with_worker` closure). The returned handle is `None` when
-/// UCX completed the operation inline.
+/// The caller must be on the PE's owning thread (post from inside a
+/// `with_worker` closure — under the Single-mode worker there is no lock;
+/// the single-thread contract is the safety story). The returned handle is
+/// `None` when UCX completed the operation inline.
 ///
 /// This uses ucx-rs's deprecated raw-pointer entry point deliberately: the
 /// owned API's `OwningRequest` stores the `&Worker` reborrow of the
-/// `with_worker` guard and cannot leave the closure it was created in, while
+/// `with_worker` closure and cannot leave the closure it was created in, while
 /// a request that must survive between polls needs a handle-only
 /// representation. With the empty `RequestParam` used by
 /// [`PutmemRequest`]/[`GetmemRequest`] (field mask 0), the raw call passes
@@ -1632,7 +1729,7 @@ impl Drop for GetmemRequest {
 ///
 /// `buffer` must stay at a stable address and remain owned by the caller
 /// until the request completes (the caller keeps the `Vec` alive), and
-/// `endpoint`/`rkey` must belong to the locked worker.
+/// `endpoint`/`rkey` must belong to this worker.
 #[allow(deprecated)]
 unsafe fn post_raw_put(
     endpoint: &ep::Ep,
@@ -1662,7 +1759,8 @@ unsafe fn post_raw_put(
 /// Post a non-blocking get that reports completion through a **raw request
 /// handle**; see [`post_raw_put`] for why, and for the safety contract
 /// (`buffer` must stay at a stable address and remain owned by the caller
-/// until completion). The worker lock must be held.
+/// until completion). The caller must be on the PE's owning thread (the
+/// single-thread contract — no lock exists).
 #[allow(deprecated)]
 unsafe fn post_raw_get(
     endpoint: &ep::Ep,
@@ -1689,8 +1787,9 @@ unsafe fn post_raw_get(
     })
 }
 
-/// Poll a raw request handle once; the worker lock must be held (this is
-/// only called inside `with_worker`).
+/// Poll a raw request handle once; the caller must be on the PE's owning
+/// thread — the single-thread contract is the safety story (there is no
+/// lock; this is only called inside `with_worker`).
 ///
 /// On completion (success or error) UCX is done with the request's buffer,
 /// so the request handle is freed and `None` is handed back with the
@@ -2366,9 +2465,12 @@ macro_rules! atomic_op_post {
         /// machinery runs above UCX.
         ///
         /// **Do not call from a UCX callback.** The call re-enters
-        /// `ucp_worker_progress` inside libucp (and this wrapper takes
-        /// the worker serialization lock first, so a callback re-entry
-        /// deadlocks before it even reaches UCX).
+        /// `ucp_worker_progress` inside libucp, and UCX forbids driving a
+        /// worker's progress from a callback already running in that
+        /// worker's progress context (the crate-level callback rules).
+        /// Under the Single-mode worker there is no binding lock to
+        /// deadlock on — the rule is now UCX's own re-entrancy contract,
+        /// not a mutex side effect.
         ///
         /// `Err` covers both immediate rejection (unsupported
         /// operation, invalid key, ...) and the LOCAL completion status
@@ -2474,13 +2576,14 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// It is not a completion operation: use [`quiet`] when remote data must be
 /// complete before proceeding.
 ///
-/// Snapshot read + one worker lock: no lifecycle state is taken.
+/// Snapshot read + the fence call: no lock is taken anywhere (the
+/// single-thread contract replaces the old worker mutex).
 pub fn fence() -> Result<()> {
     crate::init::with_hot(|hot| hot.transport.fence())
 }
 
-/// Flush one endpoint to remote completion inside the caller's `with_worker`
-/// hold (the worker lock is required by every UCX call, and the flush is
+/// Flush one endpoint to remote completion on the caller's `with_worker`
+/// thread (no lock exists under the Single-mode worker; the flush is
 /// what `quiet`/`quiet_pe` complete posted AMOs with — the flush contract
 /// covers all outstanding operations at origin and target).
 fn flush_endpoint(
@@ -2519,8 +2622,9 @@ fn flush_endpoint(
 /// drain: `ucp_atomic_post` holds no request handle, so the flush IS the
 /// whole completion story.
 ///
-/// Lock cost: the endpoint flushes run inside ONE `with_worker` hold;
-/// state resolution is a lock-free snapshot read.
+/// Lock cost: ZERO — one lock-free snapshot read, then the endpoint flushes
+/// run through the `StWorker`'s plain reference handout (the Single-mode
+/// worker has no mutex, and the binding adds none).
 pub fn quiet() -> Result<()> {
     crate::init::with_hot(|hot| {
         let params = RequestParamBuilder::new().build();
@@ -2542,7 +2646,8 @@ pub fn quiet() -> Result<()> {
 /// returns. The flush is per-endpoint and waits only on that endpoint's
 /// outstanding set, so it cannot block on work destined for another PE.
 ///
-/// Lock cost: as [`quiet`] — one snapshot read, one `with_worker` hold.
+/// Lock cost: as [`quiet`] — one snapshot read, zero locks (the
+/// Single-mode worker has no mutex).
 pub fn quiet_pe(pe: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
         let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;

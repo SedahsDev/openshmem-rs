@@ -33,21 +33,29 @@
 //!
 //! ## Lock inventory (post-init)
 //!
-//! After [`init::init`], the per-operation path takes exactly ONE lock: the
-//! UCX worker serialization mutex (once per call, required by UCX
-//! `Serialized` thread mode). State resolution is a lock-free read of the
+//! After [`init::init`], the per-operation path takes **ZERO locks**: the
+//! UCX worker runs `ThreadMode::Single` behind ucx-rs's lock-free
+//! `StWorker` (no UCX internal mutex — the reason the mode was requested —
+//! and no binding mutex), and state resolution is a lock-free read of the
 //! immutable snapshot published at init (see the `init` module docs); peer
 //! lookup is one dense-array index. The lifecycle mutex guards only
 //! `init`/`finalize` and the heap-mutating allocation calls; posted AMOs
 //! are `ucp_atomic_post` calls with no shared state of their own, while
 //! the nb-request teardown ledger is a lock-free atomic counter.
 //!
-//! ## Threading contract
+//! ## Threading contract (SHMEM_THREAD_SINGLE semantics)
 //!
-//! SHMEM's model applies: calls from user threads are assumed externally
-//! serialized per PE. The remaining locks exist for UCX's `Serialized` mode
-//! and for request-drop safety (`PutmemRequest`'s worker clone), not general
-//! thread safety. Hot-path snapshot reads are safe under this contract
+//! SHMEM's model applies, and under the Single-mode worker it is now
+//! LOAD-BEARING: **every library interaction — posts, gets, quiet, held
+//! non-blocking request `test`/`wait`/drop, finalize, collectives — must
+//! happen on ONE thread per PE**, externally serialized by the caller.
+//! There is no worker mutex anywhere to make cross-thread access safe:
+//! concurrent access (including testing or dropping a held
+//! `PutmemRequest`/`GetmemRequest` from another thread, which earlier
+//! reviews licensed via the `Serialized`-mode mutex) is undefined
+//! behavior. The handles remain `Send` so a PE's whole session can be
+//! handed to another thread, not used from two at once. Hot-path
+//! snapshot reads are safe under this contract
 //! because publication happens-before `init` returns and the snapshot is
 //! never freed (deliberately leaked at finalize — see `init::finalize`).
 //!

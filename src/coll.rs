@@ -1593,7 +1593,7 @@ mod tests {
         assert_eq!(collected.len(), n);
         assert_eq!(collected, (0..n).map(|pe| pe as u8 + 1).collect::<Vec<_>>());
         // finalize() requires nb requests to be dropped first — for the
-        // nb-RMA types this is a hard ownership rule (MtWorker clones);
+        // nb-RMA types this is a hard ownership rule (StWorker clones);
         // CollectiveRequest itself holds only an Rc team/context, but we
         // drop it before finalize anyway for deterministic teardown order
         // (see `finalize`'s documentation for the real contract).

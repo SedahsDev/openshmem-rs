@@ -20,9 +20,10 @@
 //! call (RMA, AMO, `quiet`, collectives, `my_pe`/`n_pes`, the read-only
 //! symheap helpers) therefore resolves through [`HotContext`] — a snapshot
 //! published once at the end of [`init`] and read through a single
-//! `AtomicPtr` load — and takes **no lifecycle lock at all**. The only lock a
-//! post-init RMA/AMO call takes is the UCX worker serialization mutex
-//! (required by UCX `Serialized` thread mode), exactly once per call.
+//! `AtomicPtr` load — and takes **no lifecycle lock at all**. The worker
+//! runs `ThreadMode::Single` behind a lock-free `StWorker`, so a hot call
+//! takes **zero locks of any kind** (neither the binding mutex the
+//! `Serialized` mode used to require nor UCX's own internal one).
 //!
 //! The `STATE` mutex below is lifecycle-only: [`init`], [`finalize`], and the
 //! heap-mutating symheap entry points (`malloc`/`free`) take it; nothing on
@@ -31,13 +32,15 @@
 //! the lifecycle mutex (#43): a collective wait now drives the worker
 //! through the snapshot's transport, and no hot-path code holds `STATE`.
 //!
-//! ## Threading contract
+//! ## Threading contract (SHMEM_THREAD_SINGLE semantics — breaking)
 //!
-//! The API remains SHMEM's model: calls from user threads are assumed
-//! externally serialized per PE. The remaining locks (the worker mutex, and
-//! the request-drop discipline documented on `PutmemRequest`) exist for
-//! UCX's `Serialized` mode and request-drop safety, not general thread
-//! safety. The snapshot's lock-free reads are safe under this contract
+//! The worker's Single mode makes the external-serialization contract
+//! LOAD-BEARING: every interaction with the transport — hot calls, quiet,
+//! held-request `test`/`wait`/drop, finalize — happens on ONE thread per
+//! PE. There is no worker mutex to license anything else: cross-thread
+//! request access, which the pre-Single (#45-review) invariant allowed,
+//! is now undefined behavior (see `PutmemRequest`'s contract note). The
+//! snapshot's lock-free reads are safe under this contract
 //! because publication happens-before [`init`] returns, and the snapshot
 //! allocation is never freed (see [`finalize`]'s leak note).
 
@@ -60,7 +63,7 @@ pub(crate) struct ShmemState {
     // field drops before the context field: `ucp_worker_destroy` runs
     // before `ucp_cleanup`). `finalize` only drops this state once the
     // transport's outstanding-request ledger has drained, so no request's
-    // `MtWorker` clone can outlive the context.
+    // `StWorker` clone can outlive the context.
     //
     // The peers, transport, and collectives runtime are `Arc`-shared with
     // the [`HotContext`] snapshot (the same live UCX objects, not copies):
@@ -86,6 +89,22 @@ pub(crate) struct ShmemState {
     #[allow(dead_code)]
     peer_rkeys: crate::symheap::PeerRkeys,
 }
+
+// SAFETY: the ONLY reason this impl exists is the process-global `STATE`
+// static: `OnceLock<Mutex<Option<ShmemState>>>` requires
+// `Mutex<ShmemState>: Sync`, which requires `ShmemState: Send`. The impl
+// is unconditional (it does not consult field bounds — the transport and
+// peers inside are deliberately `!Send`/`!Sync` UCX-backed types), and it
+// is sound ONLY because `ShmemState` is `pub(crate)` — nothing public
+// returns it, and no safe path exists to move it to another thread. A
+// move would already violate the crate's SHMEM_THREAD_SINGLE contract
+// (Single-mode UCX objects are master-thread-only, including the last
+// drop). This impl is the consumer-boundary assertion for that contract;
+// it is NOT a license to touch the PE's state from another thread, and
+// there is deliberately no `Sync` impl — none of the statics in this
+// crate require it. If a multi-threaded surface is ever added, this impl
+// and the Single-mode request must be re-audited.
+unsafe impl Send for ShmemState {}
 
 /// Everything the post-init API surface needs, immutable until `finalize`.
 ///
@@ -304,6 +323,12 @@ pub fn init() -> Result<()> {
     };
 
     let crate::bootstrap::Bootstrap { peer_rkeys, peers } = bootstrap;
+    // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
+    // not for sharing across threads: `UcxTransport` is deliberately
+    // `!Send + !Sync` (master-thread-only Single-mode worker inside), and
+    // every clone lives on this PE's single thread per the
+    // SHMEM_THREAD_SINGLE contract.
+    #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
     *state = Some(ShmemState {
         peers,
@@ -413,7 +438,7 @@ pub fn n_pes() -> Result<usize> {
 /// ## Teardown ordering (nb-RMA requests)
 ///
 /// Every [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] co-owns
-/// the UCX worker through an `MtWorker` `Arc` clone, and the LAST clone to
+/// the UCX worker through an `StWorker` `Arc` clone, and the LAST clone to
 /// drop runs `ucp_worker_destroy`. The UCX context is destroyed when this
 /// function drops the transport — after its worker, which is only sound once
 /// no request clone can outlive the context: a worker destroy after
@@ -426,10 +451,12 @@ pub fn n_pes() -> Result<usize> {
 /// it). Before tearing
 /// anything down, `finalize` waits (bounded, see
 /// `FINALIZE_REQUEST_DRAIN_TIMEOUT`) for the transport's outstanding-request
-/// ledger to drain — a request dropped concurrently by another thread is
-/// waited for, not raced. If requests are still held when the wait expires
-/// (a single-threaded caller holding a request can never observe the count
-/// fall), `finalize` returns [`Error::Usage`] without having destroyed
+/// ledger to drain — under the Single-mode worker this is a same-thread
+/// usage barrier, not a cross-thread race guard: requests are dropped on
+/// the PE's owning thread (see `PutmemRequest`'s contract note), so a
+/// single-threaded caller holding a request can never observe the count
+/// fall while finalize blocks. If requests are still held when the wait
+/// expires, `finalize` returns [`Error::Usage`] without having destroyed
 /// anything, and can be retried once the requests are dropped. Only at a
 /// zero count does teardown proceed.
 pub fn finalize() -> Result<()> {
@@ -474,8 +501,9 @@ pub fn finalize() -> Result<()> {
     // remotely, an implicit quiet exactly as SHMEM's finalize performs.
     // Teardown barrier: no nb request's worker clone may outlive the UCX
     // context this function is about to destroy. The ledger is polled
-    // through an `Arc` so a request dropped on another thread is observed
-    // here without needing the lifecycle lock the holder cannot take.
+    // through an `Arc`; under the Single-mode worker requests are dropped
+    // on the PE's owning thread (the single-thread contract), so this is
+    // a same-thread usage barrier rather than a cross-thread wait.
     let outstanding = shmem_state.transport.outstanding_requests();
     let deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
     while outstanding.count() > 0 {
@@ -484,7 +512,7 @@ pub fn finalize() -> Result<()> {
             // (the state it mirrors is intact — the #42 contract that a
             // refused finalize leaves a fully working library), put the
             // state back untouched, and report the contract violation
-            // instead of racing the held requests' `MtWorker` drops
+            // instead of racing the held requests' `StWorker` drops
             // against the freed UCX context.
             if let Some(hot) = hot.take() {
                 restore_hot(hot);

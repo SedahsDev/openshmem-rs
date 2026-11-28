@@ -6,6 +6,17 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Some hosted runners expose a Mellanox/RDMA device whose verbs calls fail
+  # (`ibv_create_srq() failed: Operation not supported`), making every UCX
+  # worker creation fail with UCS_ERR_IO_ERROR — a runner-dependent flake
+  # that kills whole test jobs at random (observed twice on this PR: each
+  # duplicate CI run had one job land on a bad runner while the same commit
+  # passed the same job elsewhere). `UCX_TLS=^ib` (ucx-rs's guard, against
+  # its UCX 1.20 build) did NOT stop the ib iface creation under Ubuntu
+  # 24.04's libucx 1.16, so select the transports POSITIVELY: the CI tests
+  # are loopback/self-only (DVM tests are ignored without a PMIx server),
+  # so self,sm,tcp is everything they can use.
+  UCX_TLS: "self,sm,tcp"
   # OpenPMIx 5.0.7 — pmix-rs main requires PMIx >= 5 and Ubuntu 24.04's
   # libpmix-dev is 4.x, so every job that compiles the pmix path builds
   # OpenPMIx from source (mirrors pmix-rs's own ci.yml, cached).
@@ -29,7 +40,9 @@ jobs:
 
       # Path dependencies: each sibling repo's DEFAULT branch (plain clone,
       # no --branch), so CI tracks the same moving HEAD the crate is developed
-      # against locally.
+      # against locally. ucx-rs's master at or after 12a03227 contains
+      # `worker::StWorker` (PR #235, merged), which this crate's
+      # single-thread transport wraps.
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
@@ -108,6 +121,7 @@ jobs:
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
+          # ucx-rs master at or after 12a03227 provides StWorker (#235).
           git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
           git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
 
