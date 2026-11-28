@@ -380,8 +380,8 @@ pub fn n_pes() -> Result<usize> {
 /// `finalize` FIRST takes [`HOT`] out (every hot call while it is out
 /// reports [`Error::NotInitialized`]) and then runs the fence-ordered
 /// teardown below through the lifecycle state. The taken snapshot is
-/// **restored** on the nothing-torn-down refusal paths (the held-request
-/// and AMO-drain timeouts put the state back, and the #42 contract that a
+/// **restored** on the nothing-torn-down refusal paths (the
+/// held-request timeout puts the state back, and the #42 contract that a
 /// refused `finalize` leaves a fully working library is preserved), and
 /// **leaked** once teardown is committed (see [`leak_hot`]). The leak is
 /// what allows lock-free hot reads: the snapshot's `Arc` clones

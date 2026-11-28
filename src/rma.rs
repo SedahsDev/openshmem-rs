@@ -974,15 +974,22 @@ mod tests {
     /// Run under a PMIx DVM with at least 3 AMO-capable PEs. Exercises
     /// `quiet_pe`'s scoping with MIXED-PE posted work: PE0 posts a burst
     /// to PE1 and then ONE post to PE2, then `quiet_pe(2)` must complete
-    /// the PE2 work — WITHOUT waiting on PE1's in-flight burst. With the
-    /// flush-driven design the scoping is structural: the flush is
-    /// per-endpoint and waits only on that endpoint's outstanding set,
-    /// and there is no shared ledger whose front could couple PEs (the
-    /// cross-PE deadlock the #45 front-only drain exhibited). What the
-    /// test asserts is the scoped VALUE contract: after `quiet_pe(2)`
-    /// PE2's slot already holds the posted add (remote completion), and
-    /// PE1's burst lands at the later full `quiet` — proving the two
-    /// PEs' completions are independent.
+    /// the PE2 work. What this test ASSERTS is the scoped value contract:
+    /// a get of PE2's slot returns the posted add immediately after
+    /// `quiet_pe(2)`, and both PEs' slots hold their exact expected
+    /// values after the later full `quiet`.
+    ///
+    /// What it does NOT assert: that PE1's burst was still incomplete
+    /// when `quiet_pe(2)` returned. On this host's sm transport every post
+    /// completes inline inside `ucp_atomic_post`, and any flush wait
+    /// progresses the whole worker (retiring other endpoints' ops as a
+    /// side effect), so incompleteness is not observable here. The
+    /// non-coupling property is STRUCTURAL — `ucp_ep_flush_nbx` waits on
+    /// that one endpoint's outstanding set and there is no shared queue
+    /// to couple PEs (the #45 front-only-drain failure mode). A coupling
+    /// regression manifests as `quiet_pe(2)` hanging on PE1's in-flight
+    /// work; on an inline-completing transport that hang detector is
+    /// vacuous, and this test then proves only the value contract above.
     #[test]
     #[ignore = "requires a PMIx DVM with at least 3 AMO-capable PEs"]
     fn dvm_quiet_pe_completes_only_its_target() {
@@ -2358,10 +2365,17 @@ macro_rules! atomic_op_post {
         /// [`atomic_add`], no per-operation REQUEST wait or completion
         /// machinery runs above UCX.
         ///
-        /// `Err` reports immediate rejection (unsupported operation,
-        /// invalid key, ...), not a completion failure — completion is
-        /// where SHMEM reports AMO errors, and here completion is
-        /// already inside the call.
+        /// **Do not call from a UCX callback.** The call re-enters
+        /// `ucp_worker_progress` inside libucp (and this wrapper takes
+        /// the worker serialization lock first, so a callback re-entry
+        /// deadlocks before it even reaches UCX).
+        ///
+        /// `Err` covers both immediate rejection (unsupported
+        /// operation, invalid key, ...) and the LOCAL completion status
+        /// libucp's internal wait returns — a locally-failed post is
+        /// reported here. `Ok` means locally complete, NOT remotely
+        /// visible; remote errors surface at the next
+        /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe) flush.
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
             crate::init::with_hot(|hot| {
                 let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
