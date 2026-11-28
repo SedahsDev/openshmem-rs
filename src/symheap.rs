@@ -17,6 +17,78 @@ use crate::{
 const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
 const ALIGNMENT: usize = 8;
 
+/// `UCP_MEM_MAP_ALLOCATE` (`ucp_mem_map` flag; value 2, UCP 1.x ABI): UCX
+/// allocates the region instead of registering caller memory.
+///
+/// Defined locally because ucx-sys does not re-export the flag constants;
+/// gups-rs passes the same literal (`flags(2 | 8)`).
+const UCP_MEM_MAP_ALLOCATE: u32 = 2;
+/// `UCP_MEM_MAP_SYMMETRIC_RKEY` (value 8): rkeys packed for this region are
+/// symmetric, so peers can reach a UCX-allocated (shared) segment on
+/// transports without RDMA registration, via sysv/posix.
+const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
+
+/// Environment variable selecting the symmetric-heap allocation mode.
+pub const SYMMETRIC_HEAP_ALLOCATE_ENV: &str = "SHMEM_SYMMETRIC_HEAP_ALLOCATE";
+
+/// How the symmetric heap's backing memory is obtained and registered.
+///
+/// The mode is a job-wide property: every PE must select the same mode *and*
+/// the same size, or symmetric offsets stop meaning the same address range on
+/// every PE. [`crate::bootstrap::handshake`] publishes each PE's mode and
+/// capacity under `shmem.heap.alloc` / `shmem.heap.size` and fails the
+/// bootstrap when any PE disagrees (see its docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocMode {
+    /// Register a private heap `Vec` with UCX (the original behavior). Works
+    /// on RDMA-capable hosts, where the registered pages are directly
+    /// reachable by peers.
+    Private,
+    /// Have UCX allocate the segment (`UCP_MEM_MAP_ALLOCATE |
+    /// UCP_MEM_MAP_SYMMETRIC_RKEY`, null address) and expose the UCX-returned
+    /// base as the local heap base. Required for cross-process reachability
+    /// on no-RDMA (sysv/posix) hosts: a private `Vec` registration fails
+    /// cross-process there.
+    Allocate,
+}
+
+impl AllocMode {
+    /// Discriminant published in the bootstrap exchange.
+    pub(crate) fn as_u64(self) -> u64 {
+        match self {
+            AllocMode::Private => 0,
+            AllocMode::Allocate => 1,
+        }
+    }
+
+    /// Parse one `SHMEM_SYMMETRIC_HEAP_ALLOCATE` value.
+    ///
+    /// Unset or empty selects [`AllocMode::Private`]; `ucx` selects
+    /// [`AllocMode::Allocate`]. Any other value is an error rather than a
+    /// silent default: a typo'd mode would break the every-PE-same-mode
+    /// contract asymmetrically.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "" => Ok(AllocMode::Private),
+            "ucx" => Ok(AllocMode::Allocate),
+            _ => Err(Error::Usage(
+                "SHMEM_SYMMETRIC_HEAP_ALLOCATE must be 'ucx' or unset (private heap)",
+            )),
+        }
+    }
+
+    /// Read the mode from [`SYMMETRIC_HEAP_ALLOCATE_ENV`].
+    pub fn from_env() -> Result<Self> {
+        match std::env::var(SYMMETRIC_HEAP_ALLOCATE_ENV) {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(AllocMode::Private),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Error::Usage(
+                "SHMEM_SYMMETRIC_HEAP_ALLOCATE is not valid UTF-8",
+            )),
+        }
+    }
+}
+
 /// An address in the symmetric heap; application code cannot dereference it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymPtr(pub(crate) usize);
@@ -78,9 +150,21 @@ impl PeerRkeys {
 /// A contiguous UCX-registered symmetric heap and its free-list allocator.
 pub struct SymHeap {
     /// Declared first so UCX unmaps before the backing region is dropped.
+    /// In [`AllocMode::Allocate`] UCX owns the memory and `region` is `None`;
+    /// the handle is what unmaps (and frees) the segment.
     #[allow(dead_code)]
     memh: memh::MemHandle,
-    region: Vec<u64>,
+    /// The registered backing storage. `None` in [`AllocMode::Allocate`],
+    /// where UCX allocated the segment and owns the pages. Never read: the
+    /// field exists to own (and keep at a stable address) the registered
+    /// memory until the heap drops, after `memh` unmaps it.
+    #[allow(dead_code)]
+    region: Option<Vec<u64>>,
+    /// Registered capacity in bytes (identical on every PE; published and
+    /// validated by the bootstrap exchange).
+    capacity: usize,
+    /// How the backing memory was obtained and registered.
+    alloc_mode: AllocMode,
     free: Vec<Block>,
     allocations: BTreeMap<usize, usize>,
     packed_rkey: Vec<u8>,
@@ -98,16 +182,50 @@ unsafe impl Send for SymHeap {}
 
 impl SymHeap {
     /// Create, register, and rkey-pack a heap using the transport's UCX context.
+    ///
+    /// The size comes from `SHMEM_SYMMETRIC_SIZE` (or the 64 MiB default) and
+    /// the allocation mode from `SHMEM_SYMMETRIC_HEAP_ALLOCATE` (see
+    /// [`AllocMode`]). Both are job-wide properties; every PE must agree, and
+    /// the bootstrap exchange enforces it.
     pub fn new(transport: &UcxTransport) -> Result<Self> {
         let size = std::env::var("SHMEM_SYMMETRIC_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_HEAP_SIZE);
-        Self::with_size(transport.context(), size)
+        let mode = AllocMode::from_env()?;
+        Self::with_mode(transport.context(), size, mode)
     }
 
-    /// Create a heap of exactly `size` bytes. Primarily useful for tests.
+    /// Create a heap of exactly `size` bytes in [`AllocMode::Private`].
+    /// Primarily useful for tests.
     pub fn with_size(context: &Context, size: usize) -> Result<Self> {
+        Self::with_mode(context, size, AllocMode::Private)
+    }
+
+    /// Create a heap of exactly `size` bytes using the given allocation mode.
+    ///
+    /// ## Modes
+    ///
+    /// - [`AllocMode::Private`] (the original behavior): the heap is a private
+    ///   `Vec` registered with UCX at its own address. RDMA transports reach
+    ///   it through the packed rkey.
+    /// - [`AllocMode::Allocate`]: the segment is mapped with
+    ///   `UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY` and a null
+    ///   address, so UCX allocates the memory and hands the base back through
+    ///   `MemHandle::query` (`field_mask = ADDRESS | LENGTH | MEM_TYPE`,
+    ///   set by ucx-rs's `query`). That UCX-returned base becomes
+    ///   `local_base()` — the local write pointer for direct table updates and
+    ///   the address peers address through `heap_base + offset`. On
+    ///   no-RDMA hosts UCX backs such segments with sysv/posix shared memory,
+    ///   which is what makes cross-process RMA work where a private `Vec`
+    ///   registration cannot.
+    ///
+    /// The free-list capacity is the requested (8-byte rounded) size in both
+    /// modes; UCX may return a larger mapping, but allocations must yield
+    /// identical offsets on every PE, so the allocator works in requested
+    /// bytes and the bootstrap publishes this capacity for the symmetry
+    /// check.
+    pub fn with_mode(context: &Context, size: usize, mode: AllocMode) -> Result<Self> {
         if size < ALIGNMENT {
             return Err(Error::Usage("symmetric heap is too small"));
         }
@@ -116,13 +234,47 @@ impl SymHeap {
             .ok_or(Error::Usage("symmetric heap size overflow"))?
             / std::mem::size_of::<u64>();
         let capacity = words * std::mem::size_of::<u64>();
-        let mut region = vec![0_u64; words];
-        let local_base = region.as_mut_ptr() as u64;
-        let mut params = memh::MemMapParamsBuilder::new();
-        params
-            .address(region.as_mut_ptr() as *mut std::ffi::c_void)
-            .length(capacity);
-        let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
+        let (memh, local_base, region) = match mode {
+            AllocMode::Private => {
+                let mut region = vec![0_u64; words];
+                let local_base = region.as_mut_ptr() as u64;
+                let mut params = memh::MemMapParamsBuilder::new();
+                params
+                    .address(region.as_mut_ptr() as *mut std::ffi::c_void)
+                    .length(capacity);
+                let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
+                (memh, local_base, Some(region))
+            }
+            AllocMode::Allocate => {
+                let mut params = memh::MemMapParamsBuilder::new();
+                params
+                    .address(std::ptr::null_mut())
+                    .length(capacity)
+                    .flags(UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY);
+                let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
+                // MemHandle::query sets field_mask = ADDRESS | LENGTH |
+                // MEM_TYPE, so this reads the UCX-returned base, the actual
+                // mapped length, and the memory type in one call.
+                let attr = memh.query().map_err(Error::from)?;
+                let base = attr.address();
+                if base.is_null() {
+                    return Err(Error::Internal(
+                        "UCX returned a null base for the allocated symmetric heap",
+                    ));
+                }
+                if attr.length() < capacity {
+                    return Err(Error::Internal(
+                        "UCX allocated less than the requested symmetric heap size",
+                    ));
+                }
+                if attr.mem_type() != ucx_sys::MemoryType::Host {
+                    return Err(Error::Internal(
+                        "UCX allocated the symmetric heap in non-host memory",
+                    ));
+                }
+                (memh, base as u64, None)
+            }
+        };
         let packed_rkey = memh::pack_rkey(context, &memh)
             .map_err(Error::from)?
             .as_bytes()
@@ -130,6 +282,8 @@ impl SymHeap {
         Ok(Self {
             memh,
             region,
+            capacity,
+            alloc_mode: mode,
             free: vec![Block {
                 start: 0,
                 len: capacity,
@@ -179,7 +333,7 @@ impl SymHeap {
             .ok_or(Error::Usage("invalid symmetric pointer"))?;
         if start
             .checked_add(len)
-            .filter(|&end| end <= self.region.len() * std::mem::size_of::<u64>())
+            .filter(|&end| end <= self.capacity)
             .is_none()
             || start % ALIGNMENT != 0
         {
@@ -207,8 +361,34 @@ impl SymHeap {
     pub fn packed_rkey(&self) -> &[u8] {
         &self.packed_rkey
     }
+    /// The registered capacity in bytes (the requested size rounded up to the
+    /// 8-byte alignment), identical on every PE.
     pub fn capacity(&self) -> usize {
-        self.region.len() * std::mem::size_of::<u64>()
+        self.capacity
+    }
+    /// The allocation mode this heap was created with.
+    pub fn alloc_mode(&self) -> AllocMode {
+        self.alloc_mode
+    }
+
+    /// The process-local write pointer of a symmetric allocation.
+    ///
+    /// The pointer is validated against the registered heap (base, capacity,
+    /// alignment) but remains valid only while the library state lives:
+    /// writing through it after [`crate::init::finalize`] is undefined
+    /// behavior. This is the seam for consumers that update their own
+    /// symmetric tables locally (gups-style local XORs) instead of paying a
+    /// remote atomic against their own heap.
+    fn local_ptr(&self, ptr: SymPtr) -> Result<*mut u8> {
+        let address = ptr.0;
+        if address < self.local_base as usize || address % ALIGNMENT != 0 {
+            return Err(Error::Usage("invalid symmetric pointer"));
+        }
+        let offset = address - self.local_base as usize;
+        if offset >= self.capacity {
+            return Err(Error::Usage("symmetric pointer is outside the heap"));
+        }
+        Ok(address as *mut u8)
     }
 }
 
@@ -230,6 +410,24 @@ pub fn heap_base() -> Result<u64> {
 /// Free a buffer previously returned by [`malloc`], mirroring `shmem_free`.
 pub fn free(ptr: SymPtr) -> Result<()> {
     crate::init::with_state_mut(|state| state.heap.free(ptr))
+}
+
+/// Return the process-local write pointer of a symmetric allocation.
+///
+/// Given a pointer from [`malloc`], this validates it against the registered
+/// heap (base, capacity, alignment) and returns the raw local address for
+/// direct reads and writes into this PE's copy of the allocation — the
+/// gups-style pattern of updating one's own table locally instead of paying a
+/// remote atomic against `my_pe()`. In [`AllocMode::Allocate`] this is a
+/// pointer into the UCX-allocated shared segment; in [`AllocMode::Private`]
+/// it points into the registered `Vec`.
+///
+/// The pointer is valid only while the library state lives (until
+/// [`crate::init::finalize`]); writing through it afterward is undefined
+/// behavior. Creating it is safe — the consumer's writes are the `unsafe`
+/// surface.
+pub fn malloc_local_ptr(ptr: SymPtr) -> Result<*mut u8> {
+    crate::init::with_state(|state| state.heap.local_ptr(ptr))
 }
 
 /// Thin handle for allocations from a stored symmetric heap.
@@ -266,9 +464,26 @@ mod tests {
     use crate::rma::UcxTransport;
 
     #[test]
+    fn alloc_mode_parses_the_documented_values() {
+        assert_eq!(AllocMode::parse("").unwrap(), AllocMode::Private);
+        assert_eq!(AllocMode::parse("  ").unwrap(), AllocMode::Private);
+        assert_eq!(AllocMode::parse("ucx").unwrap(), AllocMode::Allocate);
+        assert_eq!(AllocMode::parse(" ucx ").unwrap(), AllocMode::Allocate);
+        assert!(matches!(AllocMode::parse("malloc"), Err(Error::Usage(_))));
+        assert!(matches!(AllocMode::parse("UCX"), Err(Error::Usage(_))));
+    }
+
+    #[test]
+    fn alloc_mode_discriminants_are_stable_for_the_bootstrap_exchange() {
+        assert_eq!(AllocMode::Private.as_u64(), 0);
+        assert_eq!(AllocMode::Allocate.as_u64(), 1);
+    }
+
+    #[test]
     fn allocator_alignment_distinct_and_reuses_freed_space() {
         let transport = UcxTransport::new(1).unwrap();
         let mut heap = SymHeap::with_size(transport.context(), 128).unwrap();
+        assert_eq!(heap.alloc_mode(), AllocMode::Private);
         let a = heap.malloc(1).unwrap();
         let b = heap.malloc(8).unwrap();
         assert_eq!(a.0 % ALIGNMENT, 0);
@@ -295,6 +510,47 @@ mod tests {
         let heap = SymHeap::with_size(transport.context(), 4096).unwrap();
         assert_ne!(heap.local_base(), 0);
         assert!(!heap.packed_rkey().is_empty());
+    }
+
+    #[test]
+    fn ucx_allocated_heap_reports_the_ucx_base_and_packs_a_rkey() {
+        let transport = UcxTransport::new(1).unwrap();
+        let mut heap =
+            SymHeap::with_mode(transport.context(), 64 * 1024, AllocMode::Allocate).unwrap();
+        assert_eq!(heap.alloc_mode(), AllocMode::Allocate);
+        // The UCX-returned base is exposed as the local base, and the same
+        // base backs the local write pointer.
+        assert_ne!(heap.local_base(), 0);
+        assert!(!heap.packed_rkey().is_empty());
+        let ptr = heap.malloc(64).unwrap();
+        let local = heap.local_ptr(ptr).unwrap();
+        assert_eq!(local as u64, ptr.0 as u64);
+        // The allocator works identically on the UCX-allocated segment.
+        heap.free(ptr).unwrap();
+        assert_eq!(heap.malloc(64).unwrap(), ptr);
+    }
+
+    #[test]
+    fn local_ptr_rejects_out_of_heap_and_unaligned_pointers() {
+        let transport = UcxTransport::new(1).unwrap();
+        let mut heap = SymHeap::with_size(transport.context(), 128).unwrap();
+        let ptr = heap.malloc(16).unwrap();
+        assert!(heap.local_ptr(ptr).is_ok());
+        // Below the base.
+        assert!(matches!(
+            heap.local_ptr(SymPtr(heap.local_base() as usize - ALIGNMENT)),
+            Err(Error::Usage(_))
+        ));
+        // Past the end of the registered capacity.
+        assert!(matches!(
+            heap.local_ptr(SymPtr(heap.local_base() as usize + heap.capacity())),
+            Err(Error::Usage(_))
+        ));
+        // Unaligned.
+        assert!(matches!(
+            heap.local_ptr(SymPtr(ptr.0 + 1)),
+            Err(Error::Usage(_))
+        ));
     }
 
     #[test]

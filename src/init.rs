@@ -218,4 +218,33 @@ mod tests {
         assert!(n_pes().expect("size") >= 1);
         finalize().expect("PMIx finalize");
     }
+
+    /// Run under a PMIx DVM with `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx` exported
+    /// to every PE (for example,
+    /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx prterun -n 2 --output ... cargo test -- --ignored dvm_ucx_allocated`):
+    /// the job must boot on UCX-allocated (symmetric-rkey) heap segments and
+    /// serve cross-PE put/get through them. This is the no-RDMA-host path a
+    /// private `Vec` registration cannot provide.
+    #[test]
+    #[ignore = "requires a PMIx DVM with SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx"]
+    fn dvm_ucx_allocated_heap_boots_and_serves_rma() {
+        crate::init::init().expect("PMIx init on a UCX-allocated symmetric heap");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        let ptr = crate::symheap::malloc(8).expect("symmetric allocation");
+        // Local write pointer into the UCX-allocated segment (gups-style
+        // direct local update).
+        let local = crate::symheap::malloc_local_ptr(ptr).expect("local pointer");
+        unsafe { (local as *mut u64).write(pe as u64) };
+        // Cross-PE roundtrip through the allocated segments: put my marker
+        // into the peer's slot, complete it, read it back.
+        let peer = (pe + 1) % n;
+        let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
+            .expect("offset");
+        crate::rma::put(peer, &[peer as u64], offset).expect("cross-PE put");
+        crate::rma::quiet().expect("quiet");
+        let observed = crate::rma::get::<u64>(peer, offset, 1).expect("cross-PE get");
+        assert_eq!(observed, vec![peer as u64]);
+        crate::init::finalize().expect("PMIx finalize");
+    }
 }
