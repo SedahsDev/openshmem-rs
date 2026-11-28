@@ -69,6 +69,16 @@ struct OobRequest {
 /// so [`req_test`] only ever reports that stored status. Do not turn this
 /// into an async/polling shape without reworking [`req_test`] — it cannot
 /// drive progress.
+///
+/// Once past argument validation this callback ALWAYS publishes a request
+/// and returns `UCC_OK`, even when the PMIx round failed: UCC only calls
+/// `req_test`/`req_free` when the allgather callback returns `UCC_OK`
+/// (`ucc_core_addr_exchange` in ucc_context.c and the ctx-rank exchange in
+/// ucc_team.c both bail out before `req_free` on a non-OK start status), so
+/// returning an error with a published request would leak the box. The
+/// terminal status — success or failure — is stored in the request; UCC
+/// polls it via `req_test`, and both call sites DO follow a negative
+/// `req_test` status with `req_free`, so the box is always reclaimed.
 unsafe extern "C" fn allgather(
     src: *mut c_void,
     dst: *mut c_void,
@@ -77,6 +87,7 @@ unsafe extern "C" fn allgather(
     request: *mut *mut c_void,
 ) -> i32 {
     if src.is_null() || dst.is_null() || info.is_null() || request.is_null() || len == 0 {
+        // No request is published on this path, so there is nothing to leak.
         return ucc_raw(UccStatus::Known(UccError::ErrInvalidParam));
     }
     let state = &*(info as *const OobState);
@@ -98,7 +109,11 @@ unsafe extern "C" fn allgather(
             // Unique per-round keys already keep a stale cached value from
             // being read; the refresh-cache option additionally forces PMIx
             // to consult the server rather than any client-side cache.
-            let value = get_value_refresh_cache(&proc, key.as_bytes()).ok()?;
+            // The key bytes must be NUL-terminated: pmix-rs's `get_value`
+            // builds the C key with `CStr::from_bytes_with_nul` and rejects
+            // the call with `ErrBadParam` otherwise, failing every round
+            // before `PMIx_Get` is ever reached.
+            let value = get_value_refresh_cache(&proc, key.as_bytes_with_nul()).ok()?;
             let peer_bytes = value.bytes_copy();
             if peer_bytes.len() != len {
                 return None;
@@ -112,8 +127,13 @@ unsafe extern "C" fn allgather(
         Some(ucc_raw(UccStatus::Known(UccError::Ok)))
     })()
     .unwrap_or(ucc_raw(UccStatus::Known(UccError::ErrInvalidParam)));
+    // Leak policy (#41): publish the request unconditionally and report
+    // `UCC_OK` as the start status; the terminal `result` rides in the
+    // request and is reported by `req_test`, which UCC always follows with
+    // `req_free` (see the callback-level doc above). Never return an error
+    // with a published request — UCC would skip `req_free` and leak the box.
     *request = Box::into_raw(Box::new(OobRequest { status: result })).cast();
-    result
+    ucc_raw(UccStatus::Known(UccError::Ok))
 }
 unsafe extern "C" fn req_test(request: *mut c_void) -> i32 {
     if request.is_null() {
@@ -197,16 +217,22 @@ fn wait(context: &UccContext, mut op: UccCollective) -> Result<()> {
         }
     }
 }
+
+type CopyBack = fn(&[u8], *mut u8, usize) -> Result<()>;
+type Destination = (*mut u8, usize, CopyBack);
+
 /// A posted collective request. The request keeps operation buffers alive until
 /// completion and may be polled with [`Self::test`] or completed with [`Self::wait`].
 ///
 /// `op` is the posted operation with its buffer borrow erased by [`detach_op`];
-/// the buffers it points into are the ones held in `buffers`, which is declared
-/// after `op` so the operation is always finalized (or leaked by ucc-rs's
-/// in-flight policy) before the buffers drop.
-type CopyBack = fn(&[u8], *mut u8, usize) -> Result<()>;
-type Destination = (*mut u8, usize, CopyBack);
-
+/// the buffers it points into are the ones held in `buffers`. Field order
+/// (`op` first, `buffers` after) only gives the required sequencing for a
+/// TERMINAL request: ucc-rs's `UccCollective::drop` finalizes a terminal
+/// request, and only then do the buffers drop. For a request dropped while
+/// still in flight, ucc-rs leaks the raw UCC request — which keeps pointing
+/// into `buffers` — so the buffers must be leaked too instead of freed;
+/// [`Drop for CollectiveRequest`] does exactly that. Field order alone does
+/// NOT preserve the invariant in that case.
 pub struct CollectiveRequest<'a> {
     op: Option<UccCollective<'static>>,
     context: UccContext,
@@ -222,9 +248,12 @@ pub struct CollectiveRequest<'a> {
 /// (`PhantomData`); the raw UCC request holds plain pointers into them, and
 /// UCC requires the buffers to stay live until the request is finalized.
 /// `CollectiveRequest` stores those same buffers in `buffers` — declared after
-/// `op` so they outlive it — and keeps them until completion. The invariant
-/// the lifetime encodes is therefore preserved structurally; a
-/// self-referential struct simply cannot express it as a lifetime.
+/// `op` so they outlive it — and keeps them until completion (or, if the
+/// request is dropped in flight, deliberately leaks them; see
+/// [`Drop for CollectiveRequest`]). The invariant the lifetime encodes is
+/// therefore preserved structurally for terminal requests and by the drop
+/// policy for in-flight ones; a self-referential struct simply cannot express
+/// it as a lifetime.
 fn detach_op(op: UccCollective<'_>) -> UccCollective<'static> {
     // SAFETY: `UccCollective`'s lifetime parameter is `PhantomData` over the
     // buffer borrow; the stored handle is a raw UCC request. See the method
@@ -297,6 +326,46 @@ impl<'a> CollectiveRequest<'a> {
             .chunks_exact(T::SIZE)
             .map(T::decode)
             .collect()
+    }
+}
+
+impl Drop for CollectiveRequest<'_> {
+    /// A request dropped while its collective is still in flight must not
+    /// leave a dangling UCC request behind.
+    ///
+    /// Dropping `op` while the operation is still running leaks the raw UCC
+    /// request — ucc-rs's `UccCollective::drop` refuses to finalize a running
+    /// request because that would free state the TL transports still use.
+    /// The leaked request keeps plain pointers into `buffers`, and the UCC
+    /// context it was posted on outlives this request (it is cloned into
+    /// `context` here and also owned by the process-global `Runtime`), so a
+    /// later `progress()` can still complete the leaked request — writing
+    /// into whatever `buffers` points at. Freeing the buffers on this path
+    /// would hand UCC freed memory; leaking them keeps the leaked request
+    /// sound. This leaks memory by design and is the documented cost of
+    /// abandoning an in-flight collective.
+    ///
+    /// Deliberately NOT done here: copying the result back to the user
+    /// pointer in `destination` (the request is being abandoned, and the
+    /// write may never happen) and freeing the buffers (the hazard above).
+    ///
+    /// Terminal requests keep the ordinary field drop order: `op` drops
+    /// first and ucc-rs finalizes a terminal request there (`completed` or
+    /// a non-INPROGRESS raw status), before `buffers` drops.
+    fn drop(&mut self) {
+        let in_flight = match self.op.as_ref() {
+            // Ok(false) = UCC_INPROGRESS / UCC_OPERATION_INITIALIZED: still
+            // running, so ucc-rs will leak the request when `op` drops below.
+            // Ok(true) or Err(..) = terminal; ucc-rs finalizes it on drop and
+            // the ordinary field order below is sound.
+            Some(op) => matches!(op.test(), Ok(false)),
+            None => false,
+        };
+        if in_flight {
+            // Leak the buffers (the Vec allocation included) so the leaked
+            // UCC request cannot point at freed memory.
+            std::mem::forget(std::mem::take(&mut self.buffers));
+        }
     }
 }
 
@@ -612,6 +681,18 @@ mod tests {
         let error = map_ucc(ucc::UccStatus::Unknown(-777));
         assert!(matches!(error, Error::Ucc(ucc::UccStatus::Unknown(-777))));
     }
+
+    /// The OOB allgather GET key must be NUL-terminated: pmix-rs's
+    /// `get_value` builds the C key with `CStr::from_bytes_with_nul` and
+    /// returns `ErrBadParam` for bytes without one (#41) — the round must
+    /// pass exactly what `as_bytes_with_nul` produces.
+    #[test]
+    fn oob_get_key_is_nul_terminated_for_pmix() {
+        let key = oob_key(0);
+        let bytes = key.as_bytes_with_nul();
+        assert_eq!(bytes.last(), Some(&0));
+        assert!(std::ffi::CStr::from_bytes_with_nul(bytes).is_ok());
+    }
     #[test]
     #[ignore = "requires DVM + UCC"]
     fn execution_requires_dvm() {
@@ -635,6 +716,31 @@ mod tests {
         let collected = collect_request.result::<u8>().unwrap();
         assert_eq!(collected.len(), n);
         assert_eq!(collected, (0..n).map(|pe| pe as u8 + 1).collect::<Vec<_>>());
+        crate::init::finalize().unwrap();
+    }
+
+    /// #41: dropping a `collect_nb` request without waiting abandons the
+    /// collective — ucc-rs leaks the still-running UCC request, so
+    /// `CollectiveRequest::drop` must leak the request's buffers instead of
+    /// freeing them. A subsequent collective drives `progress()` on the same
+    /// UCC context, which may complete the abandoned request into those
+    /// buffers; if they had been freed this writes into freed memory. The
+    /// second collective completing without memory corruption (crash under
+    /// debug/ASan) is the pass condition.
+    #[test]
+    #[ignore = "requires DVM + UCC"]
+    fn dropped_in_flight_request_does_not_dangle() {
+        crate::init::init().unwrap();
+        let rank = crate::init::my_pe().unwrap() as u8;
+        // Post and immediately drop: the request's UCC collective is almost
+        // certainly still in flight when `Drop` runs.
+        let _ = collect_nb(&[rank + 1]);
+        // Drive the context past the abandoned request with a fresh
+        // collective.
+        let mut follow_up = collect_nb(&[rank + 2]).unwrap();
+        follow_up.wait().unwrap();
+        let collected = follow_up.result::<u8>().unwrap();
+        assert_eq!(collected.len(), crate::init::n_pes().unwrap());
         crate::init::finalize().unwrap();
     }
 }
