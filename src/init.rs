@@ -3,7 +3,10 @@
 //! A process must call [`init`] before [`my_pe`] or [`n_pes`], and should call
 //! [`finalize`] exactly once when it is done. The latter is safe to call more
 //! than once. This module explicitly calls `PmixClient::disconnect`: dropping a
-//! `pmix-rs` client does not finalize the PMIx session.
+//! `pmix-rs` client does not finalize the PMIx session. Non-blocking RMA
+//! requests ([`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`])
+//! co-own the UCX worker and must be dropped or completed before
+//! [`finalize`]; see its documentation for the bounded-wait teardown barrier.
 //!
 //! PMIx's FFI is serialized by the mutex protecting the process-global state.
 //! A successful initialization stores the PMIx client and cached rank and job
@@ -19,8 +22,14 @@ use crate::rma::UcxTransport;
 use crate::symheap::SymHeap;
 
 pub(crate) struct ShmemState {
-    // Fields are dropped in declaration order. Drop peer UCX handles first,
-    // then the heap, and finally the transport that owns their worker/context.
+    // Fields are dropped in declaration order — the ordering `finalize`
+    // relies on for sound teardown. Drop peer UCX handles first, then the
+    // heap (its UCX-allocated segments and keys need the live context), and
+    // finally the transport that owns their worker/context (the worker
+    // field drops before the context field: `ucp_worker_destroy` runs
+    // before `ucp_cleanup`). `finalize` only drops this state once the
+    // transport's outstanding-request ledger has drained, so no request's
+    // `MtWorker` clone can outlive the context.
     #[allow(dead_code)]
     pub(crate) peers: std::collections::BTreeMap<u32, PeerConnection>,
     pub(crate) heap: SymHeap,
@@ -29,13 +38,25 @@ pub(crate) struct ShmemState {
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<crate::coll::Runtime>,
     client: PmixClient,
-    rank: u32,
-    size: usize,
+    /// This PE's rank. `pub(crate)`: coll entry points run inside
+    /// `with_state` and cannot call the free `my_pe()` (the state mutex is
+    /// not reentrant).
+    pub(crate) rank: u32,
+    /// Job size; see `rank` for why this is `pub(crate)`.
+    pub(crate) size: usize,
     #[allow(dead_code)]
     peer_rkeys: crate::symheap::PeerRkeys,
 }
 
 static STATE: OnceLock<Mutex<Option<ShmemState>>> = OnceLock::new();
+
+/// How long [`finalize`] waits for outstanding non-blocking RMA requests to
+/// be dropped before refusing to tear down with [`Error::Usage`] (nothing
+/// is destroyed on the refusal; see [`finalize`]'s documentation).
+const FINALIZE_REQUEST_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Poll interval for the [`finalize`] outstanding-request drain.
+const FINALIZE_REQUEST_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn state() -> &'static Mutex<Option<ShmemState>> {
     STATE.get_or_init(|| Mutex::new(None))
@@ -79,20 +100,13 @@ pub fn init() -> Result<()> {
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
-    let transport = match UcxTransport::new(1) {
-        Ok(transport) => transport,
-        Err(error) => {
-            let _ = client.disconnect(None);
-            return Err(error);
-        }
-    };
-    let heap = match SymHeap::new(&transport) {
-        Ok(heap) => heap,
-        Err(error) => {
-            let _ = client.disconnect(None);
-            return Err(error);
-        }
-    };
+    // The job size is read before the transport is created so the UCX context
+    // can be sized for the job: `estimated_num_eps` is a sizing hint UCX uses
+    // for resource planning, and it is fed `n_pes - 1` (the number of peers
+    // this PE will create endpoints for; clamped to >= 1 for single-PE jobs
+    // where the hint would otherwise be 0 and no more informative than 1).
+    // This was previously hardcoded to 1, which under-provisioned the
+    // endpoint estimate on multi-PE jobs.
     let size = (|| {
         let wildcard = client.proc_with_nspace(RANK_WILDCARD).ok()?;
         get_value(&wildcard, pmix::JOB_SIZE, None)
@@ -109,6 +123,21 @@ pub fn init() -> Result<()> {
         return Err(Error::Internal(
             "PMIx job size unavailable and PMIX_SIZE is not set to a valid value",
         ));
+    };
+    let estimated_num_eps = size.saturating_sub(1).max(1);
+    let transport = match UcxTransport::new(estimated_num_eps) {
+        Ok(transport) => transport,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+    let heap = match SymHeap::new(&transport) {
+        Ok(heap) => heap,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
     };
 
     let bootstrap = match handshake(&client, &transport, &heap, size) {
@@ -175,13 +204,59 @@ pub fn n_pes() -> Result<usize> {
 ///
 /// Finalization is idempotent. The stored client is explicitly disconnected
 /// before the state is cleared because `pmix-rs` does not finalize on `Drop`.
+///
+/// ## Teardown ordering (nb-RMA requests)
+///
+/// Every [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] co-owns
+/// the UCX worker through an `MtWorker` `Arc` clone, and the LAST clone to
+/// drop runs `ucp_worker_destroy`. The UCX context is destroyed when this
+/// function drops the transport — after its worker, which is only sound once
+/// no request clone can outlive the context: a worker destroy after
+/// `ucp_cleanup` reads the freed context (the live-found SEGV in
+/// `uct_mm_iface_query`).
+///
+/// The contract is therefore explicit: **all non-blocking RMA requests must
+/// be dropped before `finalize` is called** (a completed-but-still-held
+/// request still owns its worker clone — `wait()`/`test()` do not release
+/// it). Before tearing
+/// anything down, `finalize` waits (bounded, see
+/// `FINALIZE_REQUEST_DRAIN_TIMEOUT`) for the transport's outstanding-request
+/// ledger to drain — a request dropped concurrently by another thread is
+/// waited for, not raced. If requests are still held when the wait expires
+/// (a single-threaded caller holding a request can never observe the count
+/// fall), `finalize` returns [`Error::Usage`] without having destroyed
+/// anything, and can be retried once the requests are dropped. Only at a
+/// zero count does teardown proceed: the state drops its fields in
+/// declaration order (peer endpoints, heap, then the transport's worker
+/// followed by its context), so `ucp_worker_destroy` always runs before
+/// `ucp_cleanup`.
 pub fn finalize() -> Result<()> {
     let mut state = lock_state()?;
-    if let Some(shmem_state) = state.take() {
-        shmem_state.client.disconnect(None).map_err(|status| {
-            Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
-        })?;
+    let Some(shmem_state) = state.take() else {
+        return Ok(());
+    };
+    // Teardown barrier: no nb request's worker clone may outlive the UCX
+    // context this function is about to destroy. The ledger is polled
+    // through an `Arc` so a request dropped on another thread is observed
+    // here without needing the lifecycle lock the holder cannot take.
+    let outstanding = shmem_state.transport.outstanding_requests();
+    let deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
+    while outstanding.count() > 0 {
+        if std::time::Instant::now() >= deadline {
+            // Nothing has been torn down yet: put the state back untouched
+            // and report the contract violation instead of racing the held
+            // requests' `MtWorker` drops against the freed context.
+            *state = Some(shmem_state);
+            return Err(Error::Usage(
+                "finalize() called while non-blocking RMA requests are still held; \
+                 drop them first",
+            ));
+        }
+        std::thread::sleep(FINALIZE_REQUEST_DRAIN_POLL);
     }
+    shmem_state.client.disconnect(None).map_err(|status| {
+        Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
+    })?;
     Ok(())
 }
 
@@ -209,5 +284,34 @@ mod tests {
         assert!(my_pe().expect("rank") < n_pes().expect("size") as u32);
         assert!(n_pes().expect("size") >= 1);
         finalize().expect("PMIx finalize");
+    }
+
+    /// Run under a PMIx DVM with `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx` exported
+    /// to every PE (for example,
+    /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx prterun -n 2 --output ... cargo test -- --ignored dvm_ucx_allocated`):
+    /// the job must boot on UCX-allocated (symmetric-rkey) heap segments and
+    /// serve cross-PE put/get through them. This is the no-RDMA-host path a
+    /// private `Vec` registration cannot provide.
+    #[test]
+    #[ignore = "requires a PMIx DVM with SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx"]
+    fn dvm_ucx_allocated_heap_boots_and_serves_rma() {
+        crate::init::init().expect("PMIx init on a UCX-allocated symmetric heap");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        let ptr = crate::symheap::malloc(8).expect("symmetric allocation");
+        // Local write pointer into the UCX-allocated segment (gups-style
+        // direct local update).
+        let local = crate::symheap::malloc_local_ptr(ptr).expect("local pointer");
+        unsafe { (local as *mut u64).write(pe as u64) };
+        // Cross-PE roundtrip through the allocated segments: put my marker
+        // into the peer's slot, complete it, read it back.
+        let peer = (pe + 1) % n;
+        let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
+            .expect("offset");
+        crate::rma::put(peer, &[peer as u64], offset).expect("cross-PE put");
+        crate::rma::quiet().expect("quiet");
+        let observed = crate::rma::get::<u64>(peer, offset, 1).expect("cross-PE get");
+        assert_eq!(observed, vec![peer as u64]);
+        crate::init::finalize().expect("PMIx finalize");
     }
 }

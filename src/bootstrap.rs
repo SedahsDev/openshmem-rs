@@ -14,10 +14,16 @@ use crate::{
 pub static WORKER_ADDR_KEY: &CStr = c"shmem.worker.addr";
 pub static HEAP_RKEY_KEY: &CStr = c"shmem.heap.rkey";
 pub static HEAP_BASE_KEY: &CStr = c"shmem.heap.base";
+/// This PE's symmetric-heap allocation mode (0 = private, 1 = UCX-allocated).
+pub static HEAP_ALLOC_KEY: &CStr = c"shmem.heap.alloc";
+/// This PE's symmetric-heap capacity in bytes.
+pub static HEAP_SIZE_KEY: &CStr = c"shmem.heap.size";
 
 const WORKER_ADDR_GET_KEY: &[u8] = b"shmem.worker.addr\0";
 const HEAP_RKEY_GET_KEY: &[u8] = b"shmem.heap.rkey\0";
 const HEAP_BASE_GET_KEY: &[u8] = b"shmem.heap.base\0";
+const HEAP_ALLOC_GET_KEY: &[u8] = b"shmem.heap.alloc\0";
+const HEAP_SIZE_GET_KEY: &[u8] = b"shmem.heap.size\0";
 
 pub struct PeerConnection {
     /// Destroyed FIRST: ucx-rs's `RemoteKey::drop` (ucx-rs
@@ -113,7 +119,32 @@ fn put_bytes(key: &CStr, bytes: &[u8]) -> Result<()> {
     put_value(PmixScope::Global.to_raw(), key, &mut value).map_err(pmix_error)
 }
 
+fn put_u64(key: &CStr, value: u64) -> Result<()> {
+    let mut value = PmixValueBuilder::new()
+        .uint64(value)
+        .build()
+        .map_err(|_| Error::Usage("failed to build bootstrap uint64 value"))?;
+    put_value(PmixScope::Global.to_raw(), key, &mut value).map_err(pmix_error)
+}
+
+fn get_u64(peer_proc: &pmix::Proc, get_key: &[u8]) -> Result<u64> {
+    Ok(get_value(peer_proc, get_key, None)
+        .map_err(Error::from)?
+        .uint64())
+}
+
 /// Publish metadata, fence, then create an endpoint and unpacked rkey per PE.
+///
+/// # Symmetry validation
+///
+/// Every PE publishes its symmetric-heap allocation mode (`shmem.heap.alloc`)
+/// and capacity (`shmem.heap.size`) alongside the address/rkey/base triple,
+/// and each PE verifies every peer published the same values before an
+/// endpoint is created. A job that disagrees on
+/// `SHMEM_SYMMETRIC_HEAP_ALLOCATE` or `SHMEM_SYMMETRIC_SIZE` fails
+/// initialization instead of producing a silently misaligned heap: symmetric
+/// offsets only denote the same range on every PE when the mode and size
+/// match everywhere.
 pub fn handshake(
     client: &PmixClient,
     transport: &UcxTransport,
@@ -130,6 +161,8 @@ pub fn handshake(
         .build()
         .map_err(|_| Error::Usage("failed to build heap base value"))?;
     put_value(PmixScope::Global.to_raw(), HEAP_BASE_KEY, &mut base).map_err(pmix_error)?;
+    put_u64(HEAP_ALLOC_KEY, heap.alloc_mode().as_u64())?;
+    put_u64(HEAP_SIZE_KEY, heap.capacity() as u64)?;
     pmix::commit().map_err(pmix_error)?;
     let wildcard = client
         .proc_with_nspace(pmix::RANK_WILDCARD)
@@ -154,6 +187,17 @@ pub fn handshake(
                 "peer published incomplete bootstrap metadata",
             ));
         }
+        // The mode/size symmetry check runs before the endpoint is created so
+        // a misconfigured job fails fast, at the first disagreeing PE.
+        let peer_alloc = get_u64(&peer_proc, HEAP_ALLOC_GET_KEY)?;
+        let peer_heap_size = get_u64(&peer_proc, HEAP_SIZE_GET_KEY)?;
+        if peer_alloc != heap.alloc_mode().as_u64() || peer_heap_size != heap.capacity() as u64 {
+            return Err(Error::Internal(
+                "peer PE bootstrapped a mismatched symmetric heap: every PE \
+                 must run with the same SHMEM_SYMMETRIC_SIZE and \
+                 SHMEM_SYMMETRIC_HEAP_ALLOCATE",
+            ));
+        }
         let remote_address = RemoteWorkerAddress::new(address);
         let endpoint = transport.create_endpoint(&remote_address)?;
         peer_rkeys.insert(pe, heap_base, rkey_bytes.clone());
@@ -172,6 +216,8 @@ mod tests {
             (WORKER_ADDR_KEY, WORKER_ADDR_GET_KEY),
             (HEAP_RKEY_KEY, HEAP_RKEY_GET_KEY),
             (HEAP_BASE_KEY, HEAP_BASE_GET_KEY),
+            (HEAP_ALLOC_KEY, HEAP_ALLOC_GET_KEY),
+            (HEAP_SIZE_KEY, HEAP_SIZE_GET_KEY),
         ] {
             assert!(!put.to_bytes().contains(&0));
             assert_eq!(get.last(), Some(&0));

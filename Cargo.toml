@@ -14,5 +14,10 @@ ucc = { path = "../ucc-rs", optional = true }
 [features]
 default = []
 collectives = ["dep:ucc"]
+# Device-memory seam: a local `MemoryType` enum for future `*_ptr`
+# transfer entry points. Nothing consumes it yet — the gate keeps the
+# default build surface unchanged while letting device-aware consumers
+# (osu's cuda-runtime provider) compile against this crate alone.
+device = []
 
 [dev-dependencies]
