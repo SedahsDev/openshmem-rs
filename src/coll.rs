@@ -252,6 +252,33 @@ fn scatter_counts(block: usize, ranks: usize) -> Result<(u64, u64)> {
     Ok((total, block as u64))
 }
 
+/// The uniform-block geometry of a scatter of `block`-element blocks over
+/// `ranks` PEs, expressed the way UCC's `UCC_COLL_TYPE_SCATTERV` takes it:
+/// per-rank counts `[block; ranks]` and displacements `0, block, 2*block, ...`
+/// (block `pe` starts at `displacements[pe]`).
+///
+/// UCC 1.9.0's tl/ucp collective switch implements no `UCC_COLL_TYPE_SCATTER`
+/// (`ucc_tl_ucp_coll_init` has no case for it, so a Scatter post always fails
+/// with `UCC_ERR_NOT_SUPPORTED`), and the `UCC_COLL_TYPE_SCATTERV` it does
+/// implement cannot be posted through ucc-rs's `CollectiveBuilder`: the
+/// algorithm drives off `src.info_v` — per-rank counts/displacements pointer
+/// arrays (`ucc_tl_ucp_scatterv_linear.c`) — for which the builder has no
+/// setters, and its plain `src.info` write aliases `info_v.counts` with the
+/// scalar count and `info_v.displacements` with
+/// `datatype | mem_type << 32` (`ucc_coll_args_t` stores both in one union),
+/// which the root dereferences. [`scatter`] therefore expresses this same
+/// geometry over a Broadcast today; when ucc-rs gains counts/displacements
+/// builder support, the pinned geometry here is exactly what a native
+/// ScatterV post would take.
+fn scatter_blocks(block: usize, ranks: usize) -> Result<(Vec<u64>, Vec<u64>)> {
+    // `scatter_counts`'s checked multiply is the overflow gate for the total
+    // (and therefore for every displacement: `pe * block < ranks * block`).
+    scatter_counts(block, ranks)?;
+    let counts = vec![block as u64; ranks];
+    let displacements = (0..ranks as u64).map(|pe| pe * block as u64).collect();
+    Ok((counts, displacements))
+}
+
 /// [`gather_counts`]' alltoall counterpart: both counts are the total.
 fn alltoall_counts(total: usize) -> (u64, u64) {
     (total as u64, total as u64)
@@ -306,6 +333,12 @@ pub struct CollectiveRequest<'a> {
     buffers: Vec<Vec<u8>>,
     destination: Option<Destination>,
     result_index: Option<usize>,
+    /// Byte range within `buffers[result_index]` that [`Self::result`]
+    /// decodes — `None` decodes the whole buffer. Used by rooted ops whose
+    /// UCC-level result is larger than this PE's share of it (scatter's
+    /// broadcast carries every PE's block; only this PE's own uniform block
+    /// is the result).
+    result_range: Option<std::ops::Range<usize>>,
     _borrow: std::marker::PhantomData<&'a mut [u8]>,
 }
 
@@ -336,12 +369,25 @@ impl<'a> CollectiveRequest<'a> {
         destination: Option<Destination>,
         result_index: Option<usize>,
     ) -> Self {
+        Self::ranged(context, op, buffers, destination, result_index, None)
+    }
+
+    /// [`Self::new`] with an explicit [`Self::result`] byte range.
+    fn ranged(
+        context: UccContext,
+        op: UccCollective<'static>,
+        buffers: Vec<Vec<u8>>,
+        destination: Option<Destination>,
+        result_index: Option<usize>,
+        result_range: Option<std::ops::Range<usize>>,
+    ) -> Self {
         Self {
             op: Some(op),
             context,
             buffers,
             destination,
             result_index,
+            result_range,
             _borrow: std::marker::PhantomData,
         }
     }
@@ -389,10 +435,19 @@ impl<'a> CollectiveRequest<'a> {
         let index = self
             .result_index
             .ok_or(Error::Usage("request has no collected result"))?;
-        self.buffers[index]
-            .chunks_exact(T::SIZE)
-            .map(T::decode)
-            .collect()
+        let buffer = self
+            .buffers
+            .get(index)
+            .ok_or(Error::Internal("collected result buffer is missing"))?;
+        let bytes = match &self.result_range {
+            // Ops whose result is this PE's share of a larger UCC-level
+            // buffer (scatter) decode only their own uniform block.
+            Some(range) => buffer.get(range.clone()).ok_or(Error::Internal(
+                "collective result range is outside its buffer",
+            ))?,
+            None => buffer.as_slice(),
+        };
+        bytes.chunks_exact(T::SIZE).map(T::decode).collect()
     }
 }
 
@@ -644,9 +699,24 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
 /// On the root PE, `values` must hold exactly `team_size * count` elements
 /// (block `pe * count..(pe + 1) * count` goes to PE `pe`). Non-root PEs ignore
 /// `values` (an empty slice is fine) and receive their own `count`-element
-/// block. UCC's scatter geometry is driven by the `src` count on every PE
-/// (`ucc_tl_ucp_scatter_knomial.c` reads `src.info.count` for the segment
-/// math), so non-roots post the total count with a source they never read.
+/// block.
+///
+/// ## Expressed as a Broadcast with uniform blocks
+///
+/// UCC 1.9.0's tl/ucp implements no `UCC_COLL_TYPE_SCATTER` (its collective
+/// switch returns `UCC_ERR_NOT_SUPPORTED` for the type), so this operation is
+/// expressed with the uniform-block geometry `scatter_blocks` documents —
+/// per-rank counts `[count; team_size]`, displacements
+/// `0, count, 2*count, ...` — carried over a **Broadcast** of the root's
+/// total buffer: every PE receives all `team_size * count` elements and
+/// returns its own block `my_pe * count..(my_pe + 1) * count`. The observable
+/// contract is identical to a native scatter; the cost is that each PE
+/// receives the whole buffer instead of only its block. tl/ucp's
+/// `UCC_COLL_TYPE_SCATTERV` would deliver exactly the block traffic, but it
+/// cannot be posted through ucc-rs's `CollectiveBuilder` (see
+/// `scatter_blocks` for the union-layout analysis); once ucc-rs gains
+/// counts/displacements setters, the pinned geometry is what a native
+/// ScatterV post takes.
 pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>> {
     if count == 0 {
         return Err(Error::Usage("scatter count must be nonzero"));
@@ -657,30 +727,47 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
-        let (src_count, dst_count) = scatter_counts(count, ranks)?;
+        let (total, _) = scatter_counts(count, ranks)?;
+        let (_, displacements) = scatter_blocks(count, ranks)?;
         let is_root = state.rank as usize == root;
-        if is_root && values.len() as u64 != src_count {
+        if is_root && values.len() as u64 != total {
             return Err(Error::Usage(
                 "scatter source must hold exactly team-size x count elements",
             ));
         }
-        let send = if is_root { encode(values)? } else { Vec::new() };
-        let block_bytes = count
-            .checked_mul(T::SIZE)
+        let total_bytes = count
+            .checked_mul(ranks)
+            .and_then(|total| total.checked_mul(T::SIZE))
             .ok_or(Error::Usage("scatter buffer overflow"))?;
-        let mut recv = vec![0u8; block_bytes];
-        let op = CollectiveBuilder::new(UccCollectiveType::Scatter)
-            .with_src(&send)
-            .with_dst(&mut recv)
-            .with_count(src_count)
-            .with_dst_count(dst_count)
+        // Root posts its whole buffer as the broadcast source; every other
+        // PE posts equal scratch the broadcast fills. IN_PLACE makes src and
+        // dst the same buffer on every rank, exactly like `broadcast`.
+        let mut buffer = if is_root {
+            encode(values)?
+        } else {
+            vec![0u8; total_bytes]
+        };
+        let op = CollectiveBuilder::new(UccCollectiveType::Broadcast)
+            .with_inplace(&mut buffer)
+            .with_count(total)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
         wait(&runtime.context, op)?;
-        recv.chunks_exact(T::SIZE).map(T::decode).collect()
+        // This PE's uniform block, sliced per the ScatterV displacements.
+        let start = usize::try_from(displacements[state.rank as usize])
+            .map_err(|_| Error::Usage("scatter buffer overflow"))?
+            .checked_mul(T::SIZE)
+            .ok_or(Error::Usage("scatter buffer overflow"))?;
+        let block_bytes = count
+            .checked_mul(T::SIZE)
+            .ok_or(Error::Usage("scatter buffer overflow"))?;
+        buffer[start..start + block_bytes]
+            .chunks_exact(T::SIZE)
+            .map(T::decode)
+            .collect()
     })
 }
 
@@ -1017,7 +1104,10 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
 ///
 /// The request's [`CollectiveRequest::result`] holds this PE's block once
 /// complete. As [`scatter`]: on the root, `values` must hold exactly
-/// `team_size * count` elements; non-roots ignore it.
+/// `team_size * count` elements; non-roots ignore it. The operation is
+/// expressed as a Broadcast of the root's total buffer with uniform blocks
+/// (see [`scatter`] for why tl/ucp's ScatterV cannot be posted through
+/// ucc-rs's builder); the request's result range is this PE's own block.
 pub fn scatter_nb<T: Pod>(
     root: usize,
     count: usize,
@@ -1032,34 +1122,47 @@ pub fn scatter_nb<T: Pod>(
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
-        let (src_count, dst_count) = scatter_counts(count, ranks)?;
+        let (total, _) = scatter_counts(count, ranks)?;
+        let (_, displacements) = scatter_blocks(count, ranks)?;
         let is_root = state.rank as usize == root;
-        if is_root && values.len() as u64 != src_count {
+        if is_root && values.len() as u64 != total {
             return Err(Error::Usage(
                 "scatter source must hold exactly team-size x count elements",
             ));
         }
-        let send = if is_root { encode(values)? } else { Vec::new() };
-        let block_bytes = count
-            .checked_mul(T::SIZE)
+        let total_bytes = count
+            .checked_mul(ranks)
+            .and_then(|total| total.checked_mul(T::SIZE))
             .ok_or(Error::Usage("scatter buffer overflow"))?;
-        let mut recv = vec![0u8; block_bytes];
-        let op = CollectiveBuilder::new(UccCollectiveType::Scatter)
-            .with_src(&send)
-            .with_dst(&mut recv)
-            .with_count(src_count)
-            .with_dst_count(dst_count)
+        let mut buffer = if is_root {
+            encode(values)?
+        } else {
+            vec![0u8; total_bytes]
+        };
+        let op = CollectiveBuilder::new(UccCollectiveType::Broadcast)
+            .with_inplace(&mut buffer)
+            .with_count(total)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        Ok(CollectiveRequest::new(
+        // The broadcast buffer holds every PE's block; this PE's result is
+        // its own uniform block per the ScatterV displacements.
+        let start = usize::try_from(displacements[state.rank as usize])
+            .map_err(|_| Error::Usage("scatter buffer overflow"))?
+            .checked_mul(T::SIZE)
+            .ok_or(Error::Usage("scatter buffer overflow"))?;
+        let block_bytes = count
+            .checked_mul(T::SIZE)
+            .ok_or(Error::Usage("scatter buffer overflow"))?;
+        Ok(CollectiveRequest::ranged(
             runtime.context.clone(),
             detach_op(op),
-            vec![send, recv],
+            vec![buffer],
             None,
-            Some(1),
+            Some(0),
+            Some(start..start + block_bytes),
         ))
     })
 }
@@ -1289,10 +1392,14 @@ mod tests {
     /// ops are carried by the un-masked `root` field, which ucc-rs sets
     /// directly. This test pins the count contract of each new op (see each
     /// op's doc comment for the UCC algorithm source): gather
-    /// src=contribution/dst=total, scatter src=total/dst=block, alltoall
+    /// src=contribution/dst=total, scatter total=team-size×block, alltoall
     /// src=dst=total, reduce-scatter src=total/dst=block, reduce
-    /// src=dst=count — and that each op wires a distinct UCC collective type
-    /// (a mis-wired op would collide).
+    /// src=dst=count — and that the non-broadcast ops wire a distinct UCC
+    /// collective type (a mis-wired op would collide). Scatter is the
+    /// deliberate exception: UCC 1.9.0's tl/ucp switch has no
+    /// `UCC_COLL_TYPE_SCATTER`, and its ScatterV cannot be posted through
+    /// ucc-rs's builder, so `scatter` maps onto Broadcast (see
+    /// `scatter_uniform_blocks_pin_the_scatterv_geometry`).
     #[test]
     fn new_collective_count_contracts_are_pinned_to_distinct_ucc_types() {
         // The documented count contracts, pinned against the same
@@ -1303,7 +1410,8 @@ mod tests {
         // source the call sites use — are what a mis-wired count breaks):
         //   gather: src = per-rank contribution, dst = total.
         assert_eq!(gather_counts(4, 3).unwrap(), (4, 12));
-        //   scatter: src = total, dst = per-rank block.
+        //   scatter: total = per-rank block x team size (the blocking and
+        // non-blocking scatters post a Broadcast carrying the total).
         assert_eq!(scatter_counts(4, 3).unwrap(), (12, 4));
         //   alltoall: src = dst = total.
         assert_eq!(alltoall_counts(12), (12, 12));
@@ -1323,7 +1431,6 @@ mod tests {
                 UccCollectiveType::Gather,
                 "gather: src=contribution, dst=total",
             ),
-            (UccCollectiveType::Scatter, "scatter: src=total, dst=block"),
             (
                 UccCollectiveType::Alltoall,
                 "alltoall: src=total, dst=total",
@@ -1347,9 +1454,66 @@ mod tests {
                 );
             }
         }
+        // Scatter is NOT in the list above: `scatter`/`scatter_nb` post
+        // `UccCollectiveType::Broadcast` (tl/ucp has no COLL_TYPE_SCATTER,
+        // and its ScatterV is not postable through ucc-rs's builder), so
+        // they deliberately share a collective type with `broadcast`; the
+        // geometry they slice out of it is pinned separately by
+        // `scatter_uniform_blocks_pin_the_scatterv_geometry`.
         // ReduceScatterV and the *v families are deliberately absent:
         // per-rank counts/displacements need ucc-rs builder support first
         // (upstream follow-up, tracked in the PR body).
+    }
+
+    /// `scatter_blocks` pins the uniform geometry a scatter of `block`
+    /// elements per PE corresponds to, the way UCC's `SCATTERV` takes it:
+    /// counts `[block; ranks]` and displacements `0, block, 2*block, ...`.
+    /// `scatter`/`scatter_nb` derive their byte ranges from these
+    /// displacements, so a mis-wired geometry fails this unit test instead
+    /// of silently slicing the wrong PE's block.
+    #[test]
+    fn scatter_uniform_blocks_pin_the_scatterv_geometry() {
+        // A single PE scatters to itself: one block at displacement 0.
+        assert_eq!(
+            scatter_blocks(4, 1).unwrap(),
+            (vec![4], vec![0]),
+            "one rank: one count and a zero displacement"
+        );
+        // Three PEs, four elements each: uniform counts, stride-4 blocks.
+        assert_eq!(
+            scatter_blocks(4, 3).unwrap(),
+            (vec![4, 4, 4], vec![0, 4, 8]),
+            "three ranks: counts [4;3], displacements 0/4/8"
+        );
+        // Five PEs, two elements each.
+        assert_eq!(
+            scatter_blocks(2, 5).unwrap(),
+            (vec![2; 5], (0..5).map(|pe| pe * 2).collect::<Vec<_>>()),
+            "five ranks: uniform counts and stride-block displacements"
+        );
+        // The blocks tile the root's total buffer exactly: the last block
+        // ends where the total ends and every displacement matches its
+        // position in rank order.
+        let (counts, displacements) = scatter_blocks(3, 4).unwrap();
+        let total: u64 = counts.iter().copied().sum();
+        assert_eq!(total, 12, "counts sum to the root's total");
+        assert_eq!(
+            displacements.last().copied().unwrap() + counts.last().copied().unwrap(),
+            total,
+            "the last block ends at the total"
+        );
+        for pe in 1..displacements.len() {
+            assert_eq!(
+                displacements[pe],
+                displacements[pe - 1] + counts[pe - 1],
+                "blocks are contiguous in rank order"
+            );
+        }
+        // A total that overflows u64 is rejected before any builder call.
+        assert!(matches!(
+            scatter_blocks(usize::MAX, 2),
+            Err(Error::Usage(_))
+        ));
     }
 
     #[test]
