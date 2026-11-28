@@ -7,6 +7,8 @@
 //! requests ([`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`])
 //! co-own the UCX worker and must be dropped or completed before
 //! [`finalize`]; see its documentation for the bounded-wait teardown barrier.
+//! Posted AMOs ([`crate::rma::atomic_add_post`] and friends) need no such
+//! care: [`finalize`] completes them itself, as SHMEM's finalize does.
 //!
 //! PMIx's FFI is serialized by the mutex protecting the process-global state.
 //! A successful initialization stores the PMIx client and cached rank and job
@@ -236,6 +238,21 @@ pub fn finalize() -> Result<()> {
     let Some(shmem_state) = state.take() else {
         return Ok(());
     };
+    // Posted AMOs complete here — an implicit quiet, as SHMEM's finalize
+    // performs. This must run BEFORE the outstanding-request wait below:
+    // every posted-AMO ledger entry holds a teardown slot, so an undrained
+    // ledger would hold the count above zero and look exactly like a held
+    // nb request. Bounded like that wait; nothing is torn down on timeout.
+    let amo_deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
+    if let Err(error) = shmem_state
+        .transport
+        .drain_amo_ledger(None, Some(amo_deadline))
+    {
+        // Nothing has been torn down: put the state back untouched and
+        // report, exactly like the held-request refusal below.
+        *state = Some(shmem_state);
+        return Err(error);
+    }
     // Teardown barrier: no nb request's worker clone may outlive the UCX
     // context this function is about to destroy. The ledger is polled
     // through an `Arc` so a request dropped on another thread is observed

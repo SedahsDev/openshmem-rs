@@ -8,7 +8,10 @@ license = "MIT"
 
 [dependencies]
 pmix = { path = "../pmix-rs" }
-ucx-sys = { path = "../ucx-rs" }
+# Sibling SedahsDev bindings; master @ d03d4c58 carries the PR #234 AMO post
+# family whose honest local-completion semantics motivated this crate's
+# request-ledger post design (see `atomic_add_post` in `src/rma.rs`).
+ucx-sys = { path = "/home/bzf/projects/ucx-rs" }
 ucc = { path = "../ucc-rs", optional = true }
 
 [features]
