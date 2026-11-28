@@ -305,11 +305,29 @@ fn reduce_counts(count: usize) -> (u64, u64) {
 /// replaces the crate's old raw `(*request).status` polling, which treated
 /// mid-flight `UCC_INPROGRESS` as an error and `UCC_ERR_NO_MESSAGE` as
 /// in-progress.
-fn wait(context: &UccContext, mut op: UccCollective) -> Result<()> {
+fn wait(
+    state: &crate::init::ShmemState,
+    context: &UccContext,
+    mut op: UccCollective,
+) -> Result<()> {
     loop {
         match op.test().map_err(map_ucc)? {
             true => return op.finalize().map_err(map_ucc),
-            false => context.progress(),
+            false => {
+                context.progress();
+                // SHMEM progress guarantee: a PE blocked inside a library
+                // call must still advance the transport for its peers.
+                // UCC's own progress only pumps the UCX worker when tl/ucp
+                // has work; an idle collective (e.g. a barrier waiting for
+                // a non-participating PE) would otherwise leave incoming RMA
+                // completions unprocessed — and a peer's `quiet_pe` flush
+                // targeting this PE deadlocks. Found live by the gups-rs
+                // port's rooted-SUM verification. NOTE: this runs on the
+                // CALLER's state reference (the with_state closure is held
+                // for the whole call) — re-entering with_state here would
+                // self-deadlock on the lifecycle mutex.
+                state.transport.with_worker(|worker| worker.progress());
+            }
         }
     }
 }
@@ -407,6 +425,14 @@ impl<'a> CollectiveRequest<'a> {
         // UCC_ERR_NO_MESSAGE) is an error.
         if !op.test().map_err(map_ucc)? {
             self.context.progress();
+            // SHMEM progress guarantee (see `wait`): a polling caller's
+            // test() must also advance the raw transport. This runs in user
+            // code (outside any with_state closure), so entering the
+            // lifecycle lock here is safe.
+            let _ = crate::init::with_state(|state| {
+                state.transport.with_worker(|worker| worker.progress());
+                Ok(())
+            });
             return Ok(false);
         }
         let mut op = self.op.take().expect("checked above");
@@ -542,7 +568,7 @@ pub fn barrier() -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)
+        wait(state, &runtime.context, op)
     })
 }
 /// Broadcast a typed buffer from `root`.
@@ -567,7 +593,7 @@ pub fn broadcast<T: Pod>(root: usize, values: &mut [T]) -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)
+        wait(state, &runtime.context, op)
     })?;
     decode(&bytes, values)
 }
@@ -606,7 +632,7 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)?;
+        wait(state, &runtime.context, op)?;
         recv.chunks_exact(send.len())
             .map(|chunk| chunk.chunks_exact(T::SIZE).map(T::decode).collect())
             .collect::<Result<Vec<Vec<T>>>>()
@@ -638,7 +664,7 @@ pub fn reduce<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         operation.post().map_err(map_ucc)?;
-        wait(&runtime.context, operation)
+        wait(state, &runtime.context, operation)
     })?;
     decode(&bytes, values)
 }
@@ -687,7 +713,7 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)?;
+        wait(state, &runtime.context, op)?;
         if is_root {
             recv.chunks_exact(T::SIZE).map(T::decode).collect()
         } else {
@@ -757,7 +783,7 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)?;
+        wait(state, &runtime.context, op)?;
         // This PE's uniform block, sliced per the ScatterV displacements.
         let start = usize::try_from(displacements[state.rank as usize])
             .map_err(|_| Error::Usage("scatter buffer overflow"))?
@@ -809,7 +835,7 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)?;
+        wait(state, &runtime.context, op)?;
         if is_root {
             decode(&recv, values)?;
         }
@@ -848,7 +874,7 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)?;
+        wait(state, &runtime.context, op)?;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -901,7 +927,7 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&runtime.context, op)?;
+        wait(state, &runtime.context, op)?;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -1596,6 +1622,45 @@ mod tests {
         // `finalize`'s documentation).
         drop(follow_up);
         crate::init::finalize().unwrap();
+    }
+
+    /// SHMEM progress guarantee: a PE blocked in a collective must still
+    /// advance the transport for its peers. PE 1 posts an AMO into PE 0's
+    /// symmetric heap and flushes (`quiet_pe`); PE 0 sits in `coll::barrier`
+    /// the whole time. Without raw-UCX progress inside the collective wait
+    /// loop, PE 0's barrier starves PE 1's flush and the pair deadlocks —
+    /// exactly the gups-rs rooted-SUM verification hang.
+    ///
+    /// #[ignore] — requires a PMIx launcher, e.g.
+    /// `prterun -np 2 <test binary> -- --ignored dvm_barrier_progresses_peer_flush`.
+    #[test]
+    #[ignore]
+    fn dvm_barrier_progresses_peer_flush() {
+        crate::init::init().unwrap();
+        let rank = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap() as usize;
+        if n < 2 {
+            return; // single-rank: nothing to prove
+        }
+        // Symmetric slot: every PE mallocs the same shape so offsets agree.
+        let slot = crate::symheap::malloc(8).unwrap();
+        let offset = slot
+            .offset_from(crate::symheap::heap_base().unwrap())
+            .unwrap();
+        // Ensure the slot is published and zeroed before the AMO window.
+        barrier().unwrap();
+        if rank == 1 {
+            crate::rma::atomic_add::<u64>(0, offset, 7).unwrap();
+            crate::rma::quiet_pe(0).unwrap();
+        }
+        // PE 0 (and every other PE) sits in the collective while PE 1
+        // flushes — this is the line that used to deadlock.
+        barrier().unwrap();
+        if rank == 0 {
+            let local =
+                unsafe { (crate::symheap::malloc_local_ptr(slot).unwrap() as *const u64).read() };
+            assert_eq!(local, 7, "peer AMO must land while this PE was in barrier");
+        }
     }
 
     /// Run this test under a PMIx DVM (for example, `prterun -n 2 ...`).
