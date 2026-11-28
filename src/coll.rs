@@ -1295,6 +1295,29 @@ mod tests {
     /// (a mis-wired op would collide).
     #[test]
     fn new_collective_count_contracts_are_pinned_to_distinct_ucc_types() {
+        // The documented count contracts, pinned against the same
+        // `*_counts` helpers every builder call site derives its
+        // `with_count`/`with_dst_count` arguments from (ucc-rs's
+        // `ucc_coll_args` are built inside `CollectiveBuilder::init` and are
+        // not inspectable from this crate, so the helpers — the single
+        // source the call sites use — are what a mis-wired count breaks):
+        //   gather: src = per-rank contribution, dst = total.
+        assert_eq!(gather_counts(4, 3).unwrap(), (4, 12));
+        //   scatter: src = total, dst = per-rank block.
+        assert_eq!(scatter_counts(4, 3).unwrap(), (12, 4));
+        //   alltoall: src = dst = total.
+        assert_eq!(alltoall_counts(12), (12, 12));
+        //   reduce-scatter: src = total, dst = per-rank block.
+        assert_eq!(reduce_scatter_counts(12, 4), (12, 4));
+        //   rooted reduce: src = dst = count.
+        assert_eq!(reduce_counts(7), (7, 7));
+        // A total that overflows u64 is rejected before any builder call.
+        assert!(matches!(gather_counts(usize::MAX, 2), Err(Error::Usage(_))));
+        assert!(matches!(
+            scatter_counts(usize::MAX, 2),
+            Err(Error::Usage(_))
+        ));
+
         let ops = [
             (
                 UccCollectiveType::Gather,

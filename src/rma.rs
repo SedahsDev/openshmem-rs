@@ -411,6 +411,126 @@ mod tests {
         assert!(get.test().expect("zero-length get is complete"));
         assert_eq!(get.wait().expect("zero-length get wait"), Vec::<u8>::new());
     }
+    /// Dropping an in-flight request must run the cancel + bounded-progress
+    /// fail-safe entirely under the worker lock and still free the request
+    /// (not leak it) when the operation completes. This is the path a panic
+    /// during `wait()` unwinds into.
+    ///
+    /// `put_nb` posts with default parameters, which let UCX complete a
+    /// small loopback put inline — so the in-flight state is forced the same
+    /// way the deferred-completion test above forces it: a raw
+    /// `NO_IMM_CMPL` post with the contiguous-bytes datatype workaround
+    /// ucx-rs's owned API derives for `NO_IMM_CMPL` posts.
+    #[test]
+    fn dropping_an_in_flight_nb_put_runs_the_locked_fail_safe() {
+        use ucx_sys::rma::RemoteKey;
+
+        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
+        let mut target = vec![0_u8; 4096];
+        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
+            .expect("registered heap");
+        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
+            .expect("pack heap rkey");
+        let endpoint = transport.loopback_endpoint().expect("self endpoint");
+        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
+        let target_addr = target.as_ptr() as u64;
+        let source: Vec<u8> = (0..64u8).collect();
+        let params = RequestParamBuilder::new()
+            .no_imm_cmpl()
+            .datatype(ucx_sys::dt::dt_make_contig(1))
+            .build();
+
+        // Post under the lock through the same raw entry point `put_nb`
+        // uses, with the forced-deferred parameters, and hold the request in
+        // flight inside a `PutmemRequest`.
+        let request = transport
+            .with_worker(|_worker| {
+                // SAFETY: the lock is held, `source` is owned below at a
+                // stable heap address, and the endpoint/rkey belong to this
+                // worker.
+                unsafe { post_raw_put(&endpoint, &source, target_addr, &rkey, &params) }
+            })
+            .expect("post deferred nb put");
+        assert!(request.is_some(), "NO_IMM_CMPL put must still be in flight");
+        let put = PutmemRequest {
+            request,
+            buffer: source.clone(),
+            worker: transport.clone_worker(),
+        };
+
+        // Drop in flight: the fail-safe cancels and drives the worker until
+        // the request completes (RMA requests ignore cancel and complete
+        // normally), then frees the request and drops the buffer.
+        drop(put);
+
+        // The request was really freed (not leaked): the endpoint still
+        // flushes cleanly and the dropped put's bytes are visible locally.
+        transport
+            .drive_owned(|worker| endpoint.flush(worker, &RequestParamBuilder::new().build()))
+            .expect("endpoint flush after in-flight drop");
+        assert_eq!(&target[..source.len()], &source[..]);
+    }
+
+    /// The get-side twin of the in-flight drop test: dropping an in-flight
+    /// `GetmemRequest` must run the fail-safe under the lock and leave the
+    /// worker usable afterwards.
+    #[test]
+    fn dropping_an_in_flight_nb_get_runs_the_locked_fail_safe() {
+        use ucx_sys::rma::RemoteKey;
+
+        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
+        let mut target = vec![0_u8; 4096];
+        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
+            .expect("registered heap");
+        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
+            .expect("pack heap rkey");
+        let endpoint = transport.loopback_endpoint().expect("self endpoint");
+        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
+        let target_addr = target.as_ptr() as u64;
+        // Seed the target so the in-flight get has real data to read.
+        let seed: Vec<u8> = (0..64u8).collect();
+        let put_params = RequestParamBuilder::new().build();
+        transport
+            .drive_owned(|worker| {
+                endpoint.rma_put(worker, seed.clone(), target_addr, &rkey, &put_params)
+            })
+            .expect("seed put");
+        let params = RequestParamBuilder::new()
+            .no_imm_cmpl()
+            .datatype(ucx_sys::dt::dt_make_contig(1))
+            .build();
+
+        let mut buffer = vec![0_u8; seed.len()];
+        let request = transport
+            .with_worker(|_worker| {
+                // SAFETY: the lock is held, `buffer` is owned below at a
+                // stable heap address, and the endpoint/rkey belong to this
+                // worker.
+                unsafe { post_raw_get(&endpoint, &mut buffer, target_addr, &rkey, &params) }
+            })
+            .expect("post deferred nb get");
+        assert!(request.is_some(), "NO_IMM_CMPL get must still be in flight");
+        let get = GetmemRequest {
+            request,
+            buffer: Some(buffer),
+            data: None,
+            worker: transport.clone_worker(),
+        };
+
+        drop(get);
+
+        // The fail-safe completed and freed the request; the worker and
+        // endpoint are still usable for new operations.
+        transport
+            .drive_owned(|worker| endpoint.flush(worker, &RequestParamBuilder::new().build()))
+            .expect("endpoint flush after in-flight drop");
+        let observed = transport
+            .get_nb(&endpoint, &rkey, seed.len(), target_addr)
+            .expect("fresh nb get after drop")
+            .wait()
+            .expect("nb get completes");
+        assert_eq!(observed, seed);
+    }
 
     /// Run under a PMIx DVM: posts several concurrent putmem_nb/getmem_nb
     /// windows against a peer's symmetric heap — the concurrency the osu
