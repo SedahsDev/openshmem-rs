@@ -8,7 +8,9 @@
 //! co-own the UCX worker and must be dropped or completed before
 //! [`finalize`]; see its documentation for the bounded-wait teardown barrier.
 //! Posted AMOs ([`crate::rma::atomic_add_post`] and friends) need no such
-//! care: [`finalize`] completes them itself, as SHMEM's finalize does.
+//! care: they carry no request handle, and [`finalize`]'s endpoint-close
+//! sequence flushes them remotely — an implicit quiet, as SHMEM's finalize
+//! performs.
 //!
 //! ## Post-init lock freedom: the hot snapshot
 //!
@@ -390,8 +392,9 @@ pub fn n_pes() -> Result<usize> {
 /// What that means for teardown, resolved explicitly:
 ///
 /// - Every teardown step driven by explicit FFI calls runs UNCHANGED, in the
-///   #44 order: posted-AMO ledger drain → held-request barrier → UCC
-///   runtime dropped (state's clone) → graceful endpoint close + flush →
+///   #44 order: held-request barrier → UCC
+///   runtime dropped (state's clone) → graceful endpoint close + flush (an
+///   implicit quiet for any outstanding posted AMO) →
 ///   PMIx fence → heap unmap (the leaked transport keeps its UCX context
 ///   alive, which the heap's deregistration needs) → PMIx disconnect.
 /// - The Drop-driven destructions (ucp_worker_destroy, ucp_cleanup, UCC
@@ -464,25 +467,11 @@ pub fn finalize() -> Result<()> {
     let Some(shmem_state) = state.take() else {
         return Ok(());
     };
-    // Posted AMOs complete here — an implicit quiet, as SHMEM's finalize
-    // performs. This must run BEFORE the outstanding-request wait below:
-    // every posted-AMO ledger entry holds a teardown slot, so an undrained
-    // ledger would hold the count above zero and look exactly like a held
-    // nb request. Bounded like that wait; nothing is torn down on timeout.
-    let amo_deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
-    if let Err(error) = shmem_state
-        .transport
-        .drain_amo_ledger(None, Some(amo_deadline))
-    {
-        // Nothing has been torn down: put the state back untouched, publish
-        // the snapshot again (its endpoints and transport are fully live),
-        // and report, exactly like the held-request refusal below.
-        if let Some(hot) = hot.take() {
-            restore_hot(hot);
-        }
-        *state = Some(shmem_state);
-        return Err(error);
-    }
+    // Posted AMOs need no pre-teardown step: with the flush-driven design
+    // they are `ucp_atomic_post` calls (no request handle, nothing to
+    // drain), and the graceful endpoint-close sequence below flushes every
+    // endpoint before disconnecting — completing any outstanding post
+    // remotely, an implicit quiet exactly as SHMEM's finalize performs.
     // Teardown barrier: no nb request's worker clone may outlive the UCX
     // context this function is about to destroy. The ledger is polled
     // through an `Arc` so a request dropped on another thread is observed

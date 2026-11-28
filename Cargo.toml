@@ -13,9 +13,9 @@ pmix = { path = "../pmix-rs" }
 # the path must stay RELATIVE — an absolute home path breaks the
 # resolve step on every CI runner.
 #
-# The posted-AMO ledger in src/rma.rs assumes ucx-rs master at or after
-# d03d4c58 (PR #234, the honest post-semantics AMO post family this
-# design is built on). A path dependency CANNOT enforce a revision —
+# The flush-driven `atomic_*_post` family in src/rma.rs uses ucx-rs's
+# `amo_*_post` methods (`ucp_atomic_post`, PR #234), which exist at or
+# after d03d4c58. A path dependency CANNOT enforce a revision —
 # this is a stated assumption, not a pin; a real rev pin would be a
 # git dependency plus a workflow change.
 ucx-sys = { path = "../ucx-rs" }

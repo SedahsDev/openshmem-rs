@@ -38,9 +38,9 @@
 //! `Serialized` thread mode). State resolution is a lock-free read of the
 //! immutable snapshot published at init (see the `init` module docs); peer
 //! lookup is one dense-array index. The lifecycle mutex guards only
-//! `init`/`finalize` and the heap-mutating allocation calls; the posted-AMO
-//! ledger is serialized by the worker lock itself (no mutex of its own),
-//! while the nb-request teardown ledger is a lock-free atomic counter.
+//! `init`/`finalize` and the heap-mutating allocation calls; posted AMOs
+//! are `ucp_atomic_post` calls with no shared state of their own, while
+//! the nb-request teardown ledger is a lock-free atomic counter.
 //!
 //! ## Threading contract
 //!

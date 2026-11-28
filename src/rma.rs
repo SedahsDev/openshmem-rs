@@ -29,16 +29,27 @@
 //! and the per-operation spin it costs is real (it is the gap behind this
 //! crate's GUPS shootout loss; see the `atomic_*_post` family).
 //!
-//! The `atomic_*_post` family has the SHMEM semantics: the operation is
-//! posted to UCX and the call returns immediately without driving the
-//! request. Each posted request is registered in the transport's posted-AMO
-//! ledger, which every subsequent post polls (so it stays bounded) and which
-//! `quiet`/`quiet_pe`/`finalize` drain to completion. Remote visibility of
-//! posted AMOs is guaranteed at `quiet`/`quiet_pe`, exactly as SHMEM
-//! specifies. Note that ucx-rs's `ucp_atomic_post`-based `amo_*_post`
-//! family (ucx-rs PR #234) does NOT provide this: since UCX 1.13,
-//! `ucp_atomic_post` internally waits for local completion, so the true
-//! zero-wait surface is the request-returning AMO plus this ledger.
+//! The `atomic_*_post` family has the SHMEM semantics through UCX's own
+//! completion model: `atomic_add_post` and friends wrap ucx-rs's
+//! `amo_*_post` family (ucx-rs PR #234), which calls `ucp_atomic_post`.
+//! The operand travels BY VALUE — UCX copies it before returning, so there
+//! are no operand buffers to keep alive — and no request handle exists at
+//! all. Since UCX 1.13 the call internally waits for the operation's LOCAL
+//! completion (a `ucp_rma_wait` progress loop inside libucp), which is
+//! exactly OSHMEM's own per-op mechanism. Remote visibility is guaranteed
+//! at `quiet`/`quiet_pe`: the `ucp_ep_flush_nbx` (+ wait) those perform
+//! completes every outstanding operation **both at the origin and at the
+//! target** — the documented UCX flush contract — so after quiet returns,
+//! every posted AMO is remotely complete. There is nothing to track, poll,
+//! or drain: no request ledger, no high-water bound, and `finalize` needs
+//! no implicit posted-AMO quiet beyond the flush its endpoint-close
+//! sequence already performs.
+//!
+//! `atomic_swap_post`/`atomic_cswap_post` are the exception: fetch opcodes
+//! are not expressible with `ucp_atomic_post`, so they fold onto the strict
+//! waiting family (`atomic_swap`/`atomic_cswap` — complete-in-call, stricter
+//! than the post contract) rather than keeping operand/reply-slot tracking
+//! machinery alive for two rare operations outside the GUPS hot path.
 //!
 //! Loopback/self transport cannot run UCX atomics; its atomic path uses the
 //! active-message interface without an atomic-message handler. Atomic
@@ -78,18 +89,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct OutstandingRequests {
     count: AtomicUsize,
 }
-
-/// Posted-AMO ledger high-water mark: once this many posted AMOs are
-/// outstanding, the next post blocks draining them instead of queueing.
-///
-/// This is the bounded-memory half of the post design (the GUPS pattern
-/// posts millions of AMOs before a quiet): the ledger is a queue whose
-/// front is polled cheaply on every post (a request-status check, no
-/// progress), and whose full drain — one worker progress round per pass,
-/// repeated until empty — runs when it fills. That is OSHMEM's own shape:
-/// a fixed-capacity atomic queue that applies backpressure instead of
-/// growing per operation.
-pub(crate) const AMO_LEDGER_HIGH_WATER: usize = 1024;
 
 impl OutstandingRequests {
     /// Count one live request.
@@ -132,26 +131,6 @@ pub struct TransportCapabilities {
 /// clone. Do not reorder these fields.
 #[derive(Debug)]
 pub struct UcxTransport {
-    /// Posted-AMO ledger; see [`atomic_add_post`](crate::rma::atomic_add_post).
-    ///
-    /// **Declared first so it drops first**: an in-flight entry's `Drop`
-    /// fail-safe drives the shared UCX worker, and the field-drop order
-    /// guarantee below (worker, then context) must not run while an entry
-    /// still needs the context alive. `finalize` drains the ledger to
-    /// completion before any teardown, so this ordering is a fail-safe, not
-    /// the main path.
-    ///
-    /// **No mutex**: unlike the nb-RMA request handles, a posted-AMO
-    /// ledger entry is never user-held — every access (post register,
-    /// front-poll, drain, and the entries' own `Drop` fail-safes) happens
-    /// inside a `with_worker` closure, so the UCX worker serialization
-    /// lock IS the ledger's lock. That is why the field is a `RefCell`
-    /// rather than a `Mutex`: the borrow discipline is enforced by the
-    /// worker lock (one borrow at a time, always inside `with_worker`),
-    /// and a `RefCell` makes an accidental out-of-lock borrow a panic
-    /// instead of silent shared state. The hot path therefore takes ONE
-    /// lock per AMO (the worker's), not two.
-    posted_amos: std::cell::RefCell<std::collections::VecDeque<AmoPostRequest>>,
     worker: MtWorker,
     #[allow(dead_code)]
     context: Context,
@@ -162,16 +141,13 @@ pub struct UcxTransport {
     outstanding: Arc<OutstandingRequests>,
 }
 
-// SAFETY: `UcxTransport` is `Sync` for one reason — its `posted_amos`
-// `RefCell` is `!Sync` by type, but every borrow of it happens inside a
-// `with_worker` closure, and the UCX worker mutex serializes those closures
-// (the worker is created in `Serialized` thread mode). Two threads can only
-// reach the ledger by first taking the same worker lock, so the dynamic
-// borrow can never overlap. The remaining fields are `Send`/`Sync` by
+// SAFETY: `UcxTransport` is `Sync` because every field is `Send`/`Sync` by
 // construction (`MtWorker` and `Context` carry their own audited
-// `unsafe impl Send + Sync` in ucx-rs). `Sync` is required because the
-// immutable `HotContext` snapshot shares this transport behind an `Arc`
-// for lock-free hot-path reads (see `crate::init`).
+// `unsafe impl Send + Sync` in ucx-rs), and the only shared mutable state
+// reached post-init is the UCX worker, which the `Serialized`-mode worker
+// mutex guards. `Sync` is required because the immutable `HotContext`
+// snapshot shares this transport behind an `Arc` for lock-free hot-path
+// reads (see `crate::init`).
 unsafe impl Sync for UcxTransport {}
 
 impl UcxTransport {
@@ -215,7 +191,6 @@ impl UcxTransport {
         let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
         let worker = MtWorker::new(worker).map_err(Error::from)?;
         Ok(Self {
-            posted_amos: std::cell::RefCell::new(std::collections::VecDeque::new()),
             context,
             worker,
             capabilities: TransportCapabilities {
@@ -406,331 +381,6 @@ impl UcxTransport {
 
     pub(crate) fn fence(&self) -> Result<()> {
         self.worker.fence().map_err(Error::from)
-    }
-
-    // ── Posted-AMO ledger ──
-    //
-    // SHMEM completes AMOs at quiet, not at the operation. `amo_nb` posts the
-    // request-returning UCX AMO and registers the raw request in this ledger
-    // instead of driving it. The ledger is bounded the same way OSHMEM bounds
-    // its atomic queues: every post front-polls the queue (a cheap
-    // request-status check per completed head, no progress), and a post that
-    // finds the queue at [`AMO_LEDGER_HIGH_WATER`] drains it — one worker
-    // progress round per pass until it empties — before queueing more
-    // (backpressure, not growth). `drain_amo_ledger` is the full drain used
-    // by that backpressure path and by `quiet`/`quiet_pe`/`finalize`. This is
-    // the same raw-handle + `with_worker` discipline as `put_nb`/`get_nb`.
-    //
-    // The ledger has NO mutex of its own: no entry is ever user-held, so
-    // every borrow happens inside a `with_worker` closure and the worker
-    // serialization lock serializes all of them (see the field docs above).
-    // `amo_nb` and the drains consequently take the worker lock ONCE per
-    // call — the whole ledger operation, post included, runs inside it.
-
-    /// Front-poll the posted-AMO ledger: free every request that has
-    /// completed, draining from the front while the head keeps completing.
-    ///
-    /// The caller holds the WORKER lock (the ledger has no separate mutex —
-    /// all its access is serialized by the worker lock): the status checks
-    /// go through `poll_raw` (`ucp_request_check_status`/
-    /// `ucp_request_free`), which may only touch the raw handle under the
-    /// same lock `PutmemRequest::test`/`Drop` use — `AmoPostRequest`'s
-    /// `unsafe impl Send` relies on that discipline.
-    ///
-    /// This is deliberately NOT a full pass with worker progress: measured
-    /// on the 2-PE DVM, a progress round per post cost more than the
-    /// per-operation spin this ledger exists to remove (the strict family
-    /// completes inline and pays no progress at all). Requests complete in
-    /// roughly posting order, so front-polling keeps the amortized cost at
-    /// one status check per post; whatever is still in flight waits for the
-    /// high-water drain, a `quiet`, or a `finalize` — all of which drive
-    /// progress. A failed posted AMO surfaces here and aborts the batch of
-    /// already-freed entries; the error is reported to the posting caller.
-    fn front_poll_amo_ledger(
-        ledger: &mut std::collections::VecDeque<AmoPostRequest>,
-    ) -> Result<()> {
-        while let Some(front) = ledger.front_mut() {
-            match front.poll_locked() {
-                Ok(true) => {
-                    ledger.pop_front();
-                }
-                Ok(false) => break,
-                Err(error) => {
-                    ledger.pop_front();
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Drive posted AMOs to local completion, freeing their requests.
-    ///
-    /// With `only_pe`, blocks only on entries posted to that PE (a
-    /// `quiet_pe` flushed that endpoint, so its requests are complete once
-    /// observed). The scoped pass is a MASKED sweep, not a front drain:
-    /// after the progress round it polls every entry once, freeing
-    /// completed entries wherever they sit and keeping the loop alive
-    /// only while an entry for the target PE is still in flight. A
-    /// still-pending post to another PE ahead of a completed post to the
-    /// target must not make `quiet_pe(X)` wait on it (the front-only
-    /// drain coupled them: A posts to B then C, and `quiet_pe(C)` spun
-    /// on B's head). Foreign completions are freed opportunistically;
-    /// foreign heads never gate the return. The sweep is O(ledger) per
-    /// round, but it runs only at `quiet_pe` — a completion point, not
-    /// the per-post fast path. With `deadline`, exceeding it while
-    /// entries remain returns [`Error::Usage`] with nothing freed beyond
-    /// what completed.
-    ///
-    /// Without `only_pe` (the `quiet`/backpressure/`finalize` path) the
-    /// drain is FRONT-ONLY and returns only when the ledger is empty:
-    /// each round drives one worker progress pass, then pops completed
-    /// entries from the front while the head keeps completing — requests
-    /// complete in roughly posting order, so every entry is handled once
-    /// (a whole-ledger scan per round would be O(rounds × n) and is
-    /// exactly the per-op tax this design removes). `quiet`/`quiet_pe`
-    /// call this after their endpoint flush, which has already
-    /// completed every outstanding operation remotely — the loop
-    /// therefore only observes completions, like `drive_owned`'s
-    /// unbounded progress wait. `finalize` calls it with a deadline
-    /// before checking the teardown ledger (a posted entry holds a
-    /// teardown slot, so an undrained ledger would otherwise look like
-    /// a held request). The backpressure drain in [`amo_nb`] uses it
-    /// too, when the ledger reaches [`AMO_LEDGER_HIGH_WATER`].
-    ///
-    /// Lock cost: ONE `with_worker` acquisition for the entire drain —
-    /// the ledger is borrowed inside it (no separate ledger mutex), so
-    /// unlike the per-round lock pairs the pre-snapshot design paid,
-    /// every progress round of a multi-round drain runs under a single
-    /// worker-lock hold.
-    pub(crate) fn drain_amo_ledger(
-        &self,
-        only_pe: Option<u32>,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<()> {
-        self.worker.with_worker(|worker| {
-            let mut ledger = self.posted_amos.borrow_mut();
-            Self::drain_locked(&mut ledger, worker, only_pe, deadline)
-        })
-    }
-
-    /// [`drain_amo_ledger`]'s inner loop; the caller holds the worker lock
-    /// and an exclusively borrowed ledger (both required — the entries'
-    /// raw request handles may only be touched under the worker lock).
-    fn drain_locked(
-        ledger: &mut std::collections::VecDeque<AmoPostRequest>,
-        worker: &ucx_sys::worker::Worker,
-        only_pe: Option<u32>,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<()> {
-        loop {
-            if ledger.is_empty() {
-                return Ok(());
-            }
-            let mut failure = None;
-            // Set by the masked sweep: an entry for the quiet target is
-            // still in flight, so the scoped drain must keep looping.
-            let mut target_pending = false;
-            worker.progress();
-            match only_pe {
-                Some(pe) => {
-                    // Masked sweep (quiet_pe): poll every entry once.
-                    // Completed entries are freed wherever they sit —
-                    // a completed post to the target must be reclaimed
-                    // even when a foreign pending entry sits ahead of
-                    // it — and only a still-pending entry for `pe`
-                    // keeps this drain looping. Entries for other PEs
-                    // are NEVER waited on.
-                    let mut index = 0;
-                    while index < ledger.len() {
-                        let own = ledger[index].destination_pe() == pe;
-                        match ledger[index].poll_locked() {
-                            Ok(true) => {
-                                // Free the completed entry in place;
-                                // the next entry slides into `index`,
-                                // so do not advance.
-                                ledger.remove(index);
-                            }
-                            Ok(false) => {
-                                if own {
-                                    target_pending = true;
-                                }
-                                index += 1;
-                            }
-                            Err(error) => {
-                                ledger.remove(index);
-                                failure = Some(error);
-                                break;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    // Front-drain: pop while the head keeps completing.
-                    // This drain returns only when the ledger is
-                    // empty, so front-only is correct here.
-                    while let Some(front) = ledger.front_mut() {
-                        match front.poll_locked() {
-                            Ok(true) => {
-                                ledger.pop_front();
-                            }
-                            Ok(false) => break,
-                            Err(error) => {
-                                ledger.pop_front();
-                                failure = Some(error);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if ledger.is_empty() {
-                return Ok(());
-            }
-            if only_pe.is_some() && !target_pending {
-                // Scoped exit: every entry for the quiet target has been
-                // reclaimed. Other PEs' in-flight heads stay in the ledger
-                // for a later post's front-poll, a full `quiet`, or
-                // `finalize` — they do not gate `quiet_pe`.
-                return Ok(());
-            }
-            if let Some(deadline) = deadline {
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::Usage(
-                        "posted atomic operations did not complete before the drain deadline",
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Number of posted AMOs still holding a request in the ledger
-    /// (test observability for the bounded-ledger and `quiet_pe` drains).
-    #[cfg(test)]
-    pub(crate) fn posted_amo_count(&self) -> usize {
-        self.worker.with_worker(|_| self.posted_amos.borrow().len())
-    }
-
-    /// Number of ledger entries still outstanding for one destination PE
-    /// (test observability for `quiet_pe`'s masked scoped drain).
-    #[cfg(test)]
-    pub(crate) fn posted_amo_count_for(&self, pe: u32) -> usize {
-        self.worker.with_worker(|_| {
-            self.posted_amos
-                .borrow()
-                .iter()
-                .filter(|entry| entry.destination_pe() == pe)
-                .count()
-        })
-    }
-
-    /// Post an AMO and return without driving it to completion.
-    ///
-    /// This is the SHMEM post semantics: the request-returning UCX AMO is
-    /// posted under the worker lock, the raw handle is registered in the
-    /// posted-AMO ledger (front-polling it, and draining under backpressure
-    /// when it is at [`AMO_LEDGER_HIGH_WATER`]), and `Ok(())` returns
-    /// immediately. Completion — local, and remotely at the next endpoint
-    /// flush — is the caller's `quiet`/`quiet_pe`.
-    ///
-    /// `reply` is `Some` exactly for the swap family, where UCX requires a
-    /// reply buffer (slot 1 of the operand slots, owned by the ledger entry
-    /// until completion; for CSWAP it carries the replacement value in).
-    /// `dst_pe` records the destination for `quiet_pe`'s scoped drain.
-    ///
-    /// The whole operation — post, ledger register, front-poll, and the
-    /// backpressure drain — runs inside ONE `with_worker` hold: the ledger
-    /// is lock-free behind the worker lock (no separate mutex, see the
-    /// field docs), so this is one lock acquisition per AMO.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn amo_nb<B: ucx_sys::rma::AmoWord>(
-        &self,
-        endpoint: &ep::Ep,
-        op: ucx_sys::rma::AtomicOp,
-        operand: B,
-        reply: Option<B>,
-        address: u64,
-        rkey: &ucx_sys::rma::RemoteKey,
-        dst_pe: u32,
-    ) -> Result<()> {
-        // Heap slots for one AMO: `[0]` operand, `[1]` reply (swap family).
-        // `u64` slots are 8-byte aligned, covering both operand widths; the
-        // entry owns them until UCX is done reading (and writing) them.
-        let mut slots: Box<[u64; 2]> = Box::new([0; 2]);
-        // SAFETY: slot 0 is 8-byte aligned and at least `size_of::<B>()`.
-        unsafe { (slots.as_mut_ptr() as *mut B).write(operand) };
-        // AMOs require an explicit element datatype (contig 4 or 8), unlike
-        // the byte transfers `put_nb` posts with a bare parameter. The
-        // builder borrows itself through `&mut self`, so build it in steps
-        // (the swap family adds the reply buffer after the operand lands).
-        let mut params = RequestParamBuilder::new();
-        params.datatype(ucx_sys::dt::dt_make_contig(std::mem::size_of::<B>()));
-        if let Some(reply) = reply {
-            // SAFETY: slot 1 is 8-byte aligned, past slot 0, and at least
-            // `size_of::<B>()` bytes.
-            let reply_ptr: *mut u64 = unsafe { slots.as_mut_ptr().add(1) };
-            unsafe { (reply_ptr as *mut B).write(reply) };
-            params.reply_buffer(reply_ptr.cast());
-        }
-        let params = params.build();
-        self.worker.with_worker(|worker| {
-            // Post inside the worker lock and keep only the RAW request
-            // handle — ucx-rs's `OwningRequest` cannot leave the closure
-            // (see `put_nb`).
-            // SAFETY: the lock is held; `slots` is owned below at a stable
-            // heap address for as long as the request may be in flight, and
-            // `endpoint`/`rkey` belong to this worker.
-            let request = unsafe { post_raw_amo(endpoint, op, &slots, address, rkey, &params) }?;
-            if request.is_none() {
-                // UCX completed the AMO inline (local completion): it is
-                // done with the slots, the ledger holds nothing, and remote
-                // visibility is the endpoint flush in `quiet`.
-                return Ok(());
-            }
-            let entry = AmoPostRequest::new(
-                request,
-                slots,
-                dst_pe,
-                self.worker.clone(),
-                self.outstanding_requests(),
-            );
-            let mut ledger = self.posted_amos.borrow_mut();
-            let at_high_water = ledger.len() >= AMO_LEDGER_HIGH_WATER;
-            // Register the entry BEFORE polling the front: if an older
-            // post's failure surfaces below, this just-posted AMO is
-            // already ledger-owned — a later post's front-poll, a
-            // `quiet`, or `finalize` completes it — instead of being
-            // drop-cancelled mid-flight by the error return.
-            ledger.push_back(entry);
-            // Free what has already completed (cheap front-poll; see
-            // `front_poll_amo_ledger`). The status checks run under this
-            // same worker-lock hold — `poll_raw` dereferences the raw
-            // request handle (`ucp_request_check_status`/
-            // `ucp_request_free`), the same operations
-            // `PutmemRequest::test`/`Drop` serialize through `with_worker`,
-            // and `AmoPostRequest`'s `unsafe impl Send` relies on
-            // handle-deref-only-under-that-lock — but still NO progress
-            // round: the lock is cheap, the per-post progress call was the
-            // measured cost (the 833 vs 400 ns lesson).
-            let front_error = Self::front_poll_amo_ledger(&mut ledger).err();
-            drop(ledger);
-            if let Some(error) = front_error {
-                return Err(error);
-            }
-            if at_high_water {
-                // Backpressure: the ledger is full, so this post completes
-                // the backlog (progress rounds) before it returns. Bounded
-                // memory — exactly the shape of OSHMEM's fixed-capacity
-                // atomic queue. The drain runs under THIS lock hold (the
-                // ledger cannot be borrowed twice).
-                let mut ledger = self.posted_amos.borrow_mut();
-                return Self::drain_locked(&mut ledger, worker, None, None);
-            }
-            Ok(())
-        })
     }
 }
 
@@ -1150,49 +800,14 @@ mod tests {
         crate::init::finalize().expect("finalize after dropping the request");
     }
 
-    /// Posted-AMO ledger entries register with the transport's teardown
-    /// ledger exactly like nb RMA requests: `finalize`'s drain waits on
-    /// that count, so a register/release mispairing must fail here rather
-    /// than race at teardown. Loopback suffices — this is bookkeeping, not
-    /// a UCX AMO (the loopback transport cannot host atomics).
-    #[test]
-    fn posted_amo_entries_register_with_the_teardown_ledger_until_dropped() {
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let ledger = transport.outstanding_requests();
-        assert_eq!(ledger.count(), 0, "no requests are live yet");
-        assert_eq!(
-            transport.posted_amo_count(),
-            0,
-            "the posted-AMO ledger is empty"
-        );
-        // An entry with no in-flight request (the inline-complete path)
-        // still registers: it holds a worker clone for as long as it lives.
-        let mut entry = AmoPostRequest::new(
-            None,
-            Box::new([0; 2]),
-            0,
-            transport.clone_worker(),
-            transport.outstanding_requests(),
-        );
-        assert_eq!(ledger.count(), 1, "a posted-AMO entry is outstanding");
-        assert_eq!(
-            transport.posted_amo_count(),
-            0,
-            "not yet in the transport ledger"
-        );
-        // An entry without a request polls complete without touching UCX.
-        assert!(entry.poll_locked().expect("inline entry polls complete"));
-        drop(entry);
-        assert_eq!(ledger.count(), 0, "the drop path releases");
-    }
-
     /// Drive one UCX progress round while a test polls, as any active
     /// SHMEM program would (every SHMEM API call progresses the transport).
     ///
     /// A PE that only sleeps never services its incoming transport queues,
-    /// and on this stack a quiescent PE stalls its PEERS: posted AMOs that
-    /// UCX could not complete inline wait for the destination to progress,
-    /// so a sleeping poller deadlocks a predecessor's quiet/ledger drain
+    /// and on this stack a quiescent PE stalls its PEERS: operations the
+    /// transport could not complete inline wait for the destination to
+    /// progress, so a sleeping poller deadlocks a predecessor's quiet or
+    /// completion spin
     /// (observed on the 3-PE same-node DVM: one PE starved in its sleep
     /// loop held another PE's posted batch at zero for the whole 30 s
     /// deadline). The strict family has the same physics — `complete_amo`'s
@@ -1238,14 +853,16 @@ mod tests {
     /// Run under a PMIx DVM with at least 2 AMO-capable PEs (e.g.
     /// `prterun -np 2 ... cargo test -- --ignored dvm_atomic_posts`).
     ///
-    /// Posts a batch of AMOs with NO quiet and NO per-operation completion,
-    /// then makes `quiet` the completion point and verifies the values:
+    /// Posts a batch of AMOs with NO quiet between posts, then makes
+    /// `quiet` the remote-visibility point and verifies the VALUES:
     /// every PE posts `AMOS` adds of 1 to its successor's slot, so after
-    /// quiet each PE's own slot must read exactly `AMOS` (remote completion
-    /// from the predecessor, observed locally) and a `get` from the
+    /// quiet each PE's own slot must read exactly `AMOS` (remote
+    /// completion from the predecessor, observed locally) and a `get` from the
     /// successor's slot must read exactly `AMOS` too (this PE's posts are
     /// remotely complete). This is the SHMEM contract the `_post` family
-    /// exists for: posted immediately, complete at quiet.
+    /// exists for: with the flush-driven design (`ucp_atomic_post` +
+    /// quiet's `ucp_ep_flush_nbx`) there is no ledger to inspect — the
+    /// test asserts the quiet semantics itself, the values.
     #[test]
     #[ignore = "requires a PMIx DVM with at least 2 AMO-capable PEs"]
     fn dvm_atomic_posts_complete_at_quiet() {
@@ -1264,30 +881,17 @@ mod tests {
             crate::symheap::SymPtr::offset_from(counter, crate::symheap::heap_base().unwrap())
                 .expect("counter offset");
 
-        // The batch: every post returns without driving its request. No
-        // completion wait happens between posts — that is the point.
+        // The batch: every post is a `ucp_atomic_post` (locally complete
+        // inside the call, no request handle, nothing to track) and remote
+        // visibility stays deferred until quiet — no completion wait the
+        // caller can observe happens between posts.
         for _ in 0..AMOS {
             crate::rma::atomic_add_post::<u64>(peer, offset, 1).expect("post AMO");
         }
-        // The ledger must have stayed bounded through the batch: it never
-        // exceeds the high-water mark (front-polling plus the backpressure
-        // drain), instead of growing per operation.
-        let outstanding_posts =
-            crate::init::with_hot(|hot| Ok(hot.transport.posted_amo_count())).expect("state");
-        assert!(
-            outstanding_posts <= AMO_LEDGER_HIGH_WATER,
-            "posted-AMO ledger grew to {outstanding_posts} entries; \
-             it must stay bounded by the high-water mark"
-        );
 
-        // Completion point: quiet flushes every endpoint (remote
-        // completion) and drains the ledger (request handles freed).
+        // Completion point: quiet's endpoint flushes complete every posted
+        // AMO remotely (origin AND target — the flush contract).
         crate::rma::quiet().expect("quiet completes the posted AMOs");
-        assert_eq!(
-            crate::init::with_hot(|hot| Ok(hot.transport.posted_amo_count())).expect("state"),
-            0,
-            "quiet drained the posted-AMO ledger"
-        );
 
         // My own slot received the predecessor's AMOS adds; quiet on the
         // predecessor guarantees they are remotely complete, so the local
@@ -1318,12 +922,13 @@ mod tests {
 
     /// Run under a PMIx DVM with at least 2 AMO-capable PEs. Verifies
     /// `quiet_pe` as a scoped completion point: after posting a batch to
-    /// the successor only, `quiet_pe(peer)` must flush that endpoint and
-    /// free exactly that PE's ledger entries (with a ring topology every
-    /// post targets the successor, so the ledger must be empty afterwards).
+    /// the successor only, `quiet_pe(peer)` must flush that endpoint so
+    /// every posted update is remotely complete — with the flush-driven
+    /// design the proof is the VALUE: the predecessor's batch must be
+    /// fully visible in my own slot (nothing else would flush it).
     #[test]
     #[ignore = "requires a PMIx DVM with at least 2 AMO-capable PEs"]
-    fn dvm_quiet_pe_drains_posted_amos() {
+    fn dvm_quiet_pe_completes_posted_amos() {
         crate::init::init().expect("PMIx init");
         let pe = crate::init::my_pe().expect("rank") as usize;
         let n = crate::init::n_pes().expect("size");
@@ -1344,12 +949,7 @@ mod tests {
         for _ in 0..AMOS {
             crate::rma::atomic_xor_post::<u64>(peer, offset, 0x55).expect("post AMO");
         }
-        crate::rma::quiet_pe(peer).expect("quiet_pe flushes and drains");
-        assert_eq!(
-            crate::init::with_hot(|hot| Ok(hot.transport.posted_amo_count())).expect("state"),
-            0,
-            "quiet_pe drained every posted AMO (all posts target the successor)"
-        );
+        crate::rma::quiet_pe(peer).expect("quiet_pe flushes and completes");
         // The predecessor's xor posts landed in my slot: AMOS xors of
         // 0x55 into 0. Quiet_pe on the predecessor guarantees completion.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1372,47 +972,35 @@ mod tests {
     }
 
     /// Run under a PMIx DVM with at least 3 AMO-capable PEs. Exercises
-    /// `quiet_pe`'s masked scoped drain with MIXED-PE ledger entries:
-    /// PE0 posts a burst to PE1 and then ONE post to PE2, so PE2's
-    /// entry sits at the BACK of the ledger, behind every PE1 entry;
-    /// `quiet_pe(2)` must reclaim PE2's entry WITHOUT waiting on PE1's
-    /// in-flight heads. The front-only drain this replaces coupled
-    /// `quiet_pe(X)` to any pending entry ahead of it, whatever its
-    /// destination (grok's A→B→C scenario: A posts to B then C, and
-    /// `quiet_pe(C)` spun on B's head — a cross-PE deadlock).
-    ///
-    /// Transport honesty, as the microbenchmark below records: on the sm
-    /// transport these AMOs complete inline, so the ledger is empty by
-    /// the time `quiet_pe(2)` runs and the foreign-pending-head state
-    /// never materializes — the test prints which case it observed.
-    /// What it PROVES on sm is the scoped contract: after a burst to
-    /// PE1, `quiet_pe(2)` returns with no PE2 entry outstanding and
-    /// PE2's slot already holds the posted value (remote completion).
-    /// Where posts DO stay pending (`ucp_atomic_op_nbx` returns a
-    /// request — the np16/rc transports this PR targets), the old
-    /// front-only drain fails here by hanging on PE1's head, which is
-    /// exactly the deadlock the masked drain removes.
+    /// `quiet_pe`'s scoping with MIXED-PE posted work: PE0 posts a burst
+    /// to PE1 and then ONE post to PE2, then `quiet_pe(2)` must complete
+    /// the PE2 work — WITHOUT waiting on PE1's in-flight burst. With the
+    /// flush-driven design the scoping is structural: the flush is
+    /// per-endpoint and waits only on that endpoint's outstanding set,
+    /// and there is no shared ledger whose front could couple PEs (the
+    /// cross-PE deadlock the #45 front-only drain exhibited). What the
+    /// test asserts is the scoped VALUE contract: after `quiet_pe(2)`
+    /// PE2's slot already holds the posted add (remote completion), and
+    /// PE1's burst lands at the later full `quiet` — proving the two
+    /// PEs' completions are independent.
     #[test]
     #[ignore = "requires a PMIx DVM with at least 3 AMO-capable PEs"]
-    fn dvm_quiet_pe_ignores_foreign_ledger_heads() {
+    fn dvm_quiet_pe_completes_only_its_target() {
         crate::init::init().expect("PMIx init");
         let pe = crate::init::my_pe().expect("rank") as usize;
         let n = crate::init::n_pes().expect("size");
         if n < 3 {
             // The mixed-PE case needs two distinct foreign PEs; below 3
-            // there is nothing to mask (every post is same-PE or
-            // loopback), so skip instead of proving a weaker claim.
+            // every post is same-PE or loopback, so skip instead of
+            // proving a weaker claim.
             eprintln!(
-                "dvm_quiet_pe_ignores_foreign_ledger_heads: needs >= 3 PEs, \
+                "dvm_quiet_pe_completes_only_its_target: needs >= 3 PEs, \
                  skipping (saw {n})"
             );
             crate::init::finalize().expect("PMIx finalize");
             return;
         }
-        // Just UNDER the high-water mark: a backpressure drain at 1024
-        // would empty the whole ledger and erase the mixed-PE state
-        // this test needs to observe before quiet_pe runs.
-        const BURST: usize = AMO_LEDGER_HIGH_WATER - 1;
+        const BURST: usize = 4_096;
         // Same allocation sequence on every PE so the offsets match.
         let ptr = crate::symheap::malloc(8).expect("symmetric target");
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
@@ -1426,49 +1014,31 @@ mod tests {
         unsafe { (local as *mut u64).write(0) };
 
         if pe == 0 {
-            // Burst to PE1 first, then ONE post to PE2: PE2's entry is
-            // behind every PE1 entry in the ledger.
+            // Burst to PE1 first, then ONE post to PE2.
             for _ in 0..BURST {
                 crate::rma::atomic_add_post::<u64>(1, offset, 1).expect("burst post to PE1");
             }
             crate::rma::atomic_add_post::<u64>(2, offset, 1).expect("post to PE2");
-            let (for_pe1, for_pe2) = crate::init::with_hot(|hot| {
-                Ok((
-                    hot.transport.posted_amo_count_for(1),
-                    hot.transport.posted_amo_count_for(2),
-                ))
-            })
-            .expect("state");
-            eprintln!(
-                "ledger before quiet_pe(2): {for_pe1} PE1 entries + {for_pe2} PE2 entries \
-                 (0/0 = sm completed them inline)"
-            );
-            // The assertion under test: quiet_pe(2) must not wait on
-            // PE1's entries. If entries are pending (non-sm transports),
-            // the old front-only drain hangs HERE on PE1's head — that
-            // hang is the failure mode; on sm this still proves the
-            // reclaim contract below.
+            // The assertion under test: quiet_pe(2) flushes ONLY PE2's
+            // endpoint. A design that coupled quiet_pe(2) to PE1's
+            // in-flight work (the #45 front-only-drain failure mode)
+            // hangs HERE; the flush-driven design returns as soon as
+            // PE2's own outstanding set is empty.
             let started = std::time::Instant::now();
-            crate::rma::quiet_pe(2).expect("quiet_pe(2) ignores PE1's heads");
+            crate::rma::quiet_pe(2).expect("quiet_pe(2) ignores PE1's burst");
             eprintln!("quiet_pe(2) returned in {:?}", started.elapsed());
-            let remaining_for_pe2 =
-                crate::init::with_hot(|hot| Ok(hot.transport.posted_amo_count_for(2)))
-                    .expect("state");
-            assert_eq!(
-                remaining_for_pe2, 0,
-                "quiet_pe(2) reclaimed PE2's entry even with PE1 entries ahead of it"
-            );
             // Remote completion of the single post: quiet_pe(2)'s flush
             // guarantees it, so a get through the library must see it.
             let observed = crate::rma::get::<u64>(2, offset, 1).expect("read PE2 slot");
             assert_eq!(observed[0], 1, "PE2's posted add landed remotely");
         }
 
-        // Every PE settles: drain the rest and prove where the adds
-        // landed. After the settled barrier all posts are complete
-        // everywhere, so the local reads are deterministic: PE1's slot
-        // received the BURST, PE2's slot the single add, PE0's nothing.
-        crate::rma::quiet().expect("quiet drains the rest");
+        // Every PE settles: full quiet completes the remaining burst and
+        // proves where the adds landed. After the settled barrier all
+        // posts are complete everywhere, so the local reads are
+        // deterministic: PE1's slot received the BURST, PE2's slot the
+        // single add, PE0's nothing.
+        crate::rma::quiet().expect("quiet completes the rest");
         dvm_all_pes_settled(counter_offset);
         let expected: u64 = if pe == 1 {
             BURST as u64
@@ -1504,18 +1074,19 @@ mod tests {
     ///
     /// Times the post loop and its `quiet` separately for both families, so
     /// the completion cost each family cannot skip is measured honestly:
-    /// the posted family pays it at `quiet`, the strict family pays the
-    /// per-operation wait wherever UCX does not complete the AMO inline.
-    /// Not a committed probe: it also asserts the posted values, so it
-    /// fails rather than silently producing numbers.
+    /// with the flush-driven design the posted family's per-op cost is
+    /// the `ucp_atomic_post` call itself (libucp's internal local-completion
+    /// wait), and remote completion is the single `quiet` flush; the strict
+    /// family pays the per-operation request wait wherever UCX does not
+    /// complete the AMO inline. Not a committed probe: it also asserts the
+    /// posted values, so it fails rather than silently producing numbers.
     ///
     /// Transport caveat, learned on the 2-PE same-node DVM: over the sm
-    /// transport UCX completes these AMOs inline — the ledger stays empty
-    /// and the strict family never spins, so the posted family's win there
-    /// is the pipelining, not the spin removal (see the PR body for the
-    /// measured numbers). The spin the design removes is real where
-    /// `ucp_atomic_op_nbx` returns a pending request — the transports and
-    /// batch sizes the GUPS shootout exercises.
+    /// transport both families complete locally without a spin, so the
+    /// posted family's win there is the removed request/ledger bookkeeping
+    /// (see the PR body for the measured numbers). The wait the design
+    /// removes is real where the AMO does not complete inline — the
+    /// transports and batch sizes the GUPS shootout exercises.
     #[test]
     #[ignore = "requires a PMIx DVM with at least 2 AMO-capable PEs"]
     fn dvm_atomic_post_vs_waiting_microbenchmark() {
@@ -1527,10 +1098,10 @@ mod tests {
         // 100k per batch is the two-PE number the PR quotes. At 3+ PEs on
         // one node the same flood trips a PRE-EXISTING sm-transport stall
         // that is not this family's regression: a control run with the
-        // strict family in BOTH batches (this ledger bypassed entirely)
-        // stalls identically, a rank's `quiet` flush never completing
-        // while its peers progress. 10k per batch keeps the 3-PE ring
-        // green (verified over repeated runs).
+        // strict family in BOTH batches stalls identically, a rank's
+        // `quiet` flush never completing while its peers progress. 10k
+        // per batch keeps the 3-PE ring green (verified over repeated
+        // runs).
         let ops = if n > 2 { 10_000 } else { 100_000 };
         // The two PEs' loops couple through the shared transport, so a
         // single-shot comparison is order-biased (measured: whichever
@@ -1550,7 +1121,6 @@ mod tests {
         let target = crate::symheap::malloc_local_ptr(ptr).expect("local targets pointer");
         let slots = unsafe { std::slice::from_raw_parts(target as *const u64, 2) };
 
-        let mut max_ledger = 0_usize;
         for round in 0..ROUNDS {
             // Round 0 warms up; later rounds alternate which family goes
             // first so the order bias cancels in the medians.
@@ -1565,18 +1135,12 @@ mod tests {
                 crate::rma::quiet().expect("quiet completes the waiting batch");
                 (posts, start.elapsed())
             };
-            let mut run_posted = || {
+            let run_posted = || {
                 let start = Instant::now();
                 for _ in 0..ops {
                     crate::rma::atomic_add_post::<u64>(peer, offset, 1).expect("post AMO");
                 }
                 let posts = start.elapsed();
-                // Whether the transport completed any post asynchronously
-                // (a non-zero ledger means requests went pending and the
-                // machinery was exercised).
-                let ledger = crate::init::with_hot(|hot| Ok(hot.transport.posted_amo_count()))
-                    .expect("state");
-                max_ledger = max_ledger.max(ledger);
                 let start = Instant::now();
                 crate::rma::quiet().expect("quiet completes the batch");
                 (posts, start.elapsed())
@@ -1602,10 +1166,8 @@ mod tests {
             );
         }
         println!(
-            "PE {pe}: posted-AMO ledger high-water across rounds: \
-             {max_ledger} entries (0 = every AMO completed inline on this \
-             transport, so the strict family has no per-op spin to remove \
-             here; see the PR body)"
+            "PE {pe}: posted family = ucp_atomic_post per op (local completion inside libucp) \
+             + one flush at quiet; no ledger exists"
         );
 
         // Correctness under measurement: my own slots each received
@@ -2042,123 +1604,6 @@ impl Drop for GetmemRequest {
     }
 }
 
-/// A posted AMO held by the transport's posted-AMO ledger.
-///
-/// Built by [`UcxTransport::amo_nb`] (the transport half of
-/// [`atomic_add_post`](crate::rma::atomic_add_post) and friends). Same
-/// raw-handle/`with_worker` discipline as [`PutmemRequest`]: the handle is
-/// only touched under the worker lock, the operand/reply slots are owned
-/// until completion, and a teardown-ledger slot proves no worker clone
-/// outlives the UCX context.
-///
-/// Unlike `PutmemRequest`/`GetmemRequest`, this type never reaches the
-/// caller: the ledger itself completes it — every subsequent post polls
-/// ([`UcxTransport::front_poll_amo_ledger`], which keeps the ledger
-/// bounded) and
-/// `quiet`/`quiet_pe`/`finalize` drain it
-/// ([`UcxTransport::drain_amo_ledger`]).
-#[derive(Debug)]
-pub(crate) struct AmoPostRequest {
-    /// The in-flight AMO. `None` once complete. Only touched inside
-    /// `with_worker`.
-    request: Option<ucx_sys::Request>,
-    /// Operand (`[0]`) and, for the swap family, the reply buffer (`[1]`);
-    /// UCX reads (and for swaps writes) them until the request completes.
-    slots: Box<[u64; 2]>,
-    /// The destination PE, so `quiet_pe` can drain only its own posts.
-    dst_pe: u32,
-    /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: ucx_sys::worker::MtWorker,
-    /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field drop
-    /// (declaration order) — see [`LedgerSlot`]. Never read directly.
-    #[allow(dead_code)]
-    outstanding: LedgerSlot,
-}
-
-// SAFETY: the raw request handle and the operand/reply slots are only ever
-// touched inside `with_worker`, under the same worker serialization lock
-// that justifies `MtWorker`'s own `unsafe impl Send/Sync` (the worker is
-// created in `Serialized` mode). Moving an entry between threads moves no
-// UCX-owned memory: the slots stay at their stable heap address (the `Box`
-// allocation does not move with the handle), and the request handle is only
-// dereferenced (progress/poll/free/cancel) while the lock is held. The
-// transport's ledger (a `RefCell` behind the worker lock, not a `Mutex`)
-// needs this `Send` to sit in the process-global shared lifecycle state.
-unsafe impl Send for AmoPostRequest {}
-
-impl AmoPostRequest {
-    /// Assemble an entry and register it with the transport's teardown
-    /// ledger — as `PutmemRequest::new`, the worker `Arc` clone must be
-    /// counted for [`crate::init::finalize`]'s drain.
-    pub(crate) fn new(
-        request: Option<ucx_sys::Request>,
-        slots: Box<[u64; 2]>,
-        dst_pe: u32,
-        worker: ucx_sys::worker::MtWorker,
-        outstanding: Arc<OutstandingRequests>,
-    ) -> Self {
-        outstanding.register();
-        Self {
-            request,
-            slots,
-            dst_pe,
-            worker,
-            outstanding: LedgerSlot(outstanding),
-        }
-    }
-
-    /// The PE this AMO was posted to (for `quiet_pe`'s scoped drain).
-    pub(crate) fn destination_pe(&self) -> u32 {
-        self.dst_pe
-    }
-
-    /// Poll once without taking the worker lock or progressing.
-    ///
-    /// The caller (a ledger pass) holds the worker lock and has already
-    /// driven one progress round for the whole pass — one `ucp_worker_progress`
-    /// flushes every send the worker has queued, so per-entry progress would
-    /// be redundant work (and was: N lock+progress rounds per post).
-    ///
-    /// Returns `true` when the AMO has completed (the request handle is
-    /// freed; the slots are UCX's no longer).
-    pub(crate) fn poll_locked(&mut self) -> Result<bool> {
-        let Some(request) = self.request.take() else {
-            return Ok(true);
-        };
-        let (still, outcome) = poll_raw(request);
-        self.request = still;
-        outcome
-    }
-}
-
-impl Drop for AmoPostRequest {
-    /// Fail-safe for an in-flight posted AMO: as `PutmemRequest::drop`,
-    /// under the worker lock — cancel, bounded progress, leak request and
-    /// slots on timeout. The supported path is ledger completion (every
-    /// post polls; quiet/finalize drain), so this only runs if an entry is
-    /// somehow dropped mid-flight.
-    fn drop(&mut self) {
-        // Ledger slot releases via its own field Drop, after the worker
-        // clone dies — as `PutmemRequest::drop` (see `LedgerSlot`).
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        let slots = std::mem::take(&mut self.slots);
-        self.worker.with_worker(|worker| {
-            // SAFETY: as in `PutmemRequest::drop` — `handle` is the return
-            // value of the `ucp_atomic_op_nbx` post that created this
-            // request, it was posted on this worker, and it accesses only
-            // `slots`' stable heap storage, handed over as the
-            // `OwningRequest`'s data. Forgetting the wrapper first leaves
-            // the handle with a single owner.
-            let handle = request.as_ptr();
-            std::mem::forget(request);
-            debug_assert!(!handle.is_null(), "in-flight request handle is live");
-            let _ = unsafe { ucx_sys::completion::status_ptr_with_data(handle, slots, worker) };
-        });
-    }
-}
-
 /// Post a non-blocking put that reports completion through a **raw request
 /// handle** rather than ucx-rs's owned request type.
 ///
@@ -2225,53 +1670,6 @@ unsafe fn post_raw_get(
             endpoint,
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            address,
-            rkey,
-            params,
-        )
-    }
-    .map_err(Error::from)?;
-    Ok(match pending {
-        ucx_sys::Pending::Complete => None,
-        ucx_sys::Pending::InProgress(request) => Some(request),
-    })
-}
-
-/// Post a non-blocking AMO that reports completion through a **raw request
-/// handle**; see [`post_raw_put`] for why the raw entry point is used (the
-/// owned AMO API's request cannot leave the `with_worker` closure it was
-/// posted in, while the posted-AMO ledger needs a handle-only representation
-/// that survives until a later poll or drain).
-///
-/// The worker serialization lock must already be held. The returned handle
-/// is `None` when UCX completed the operation inline (local completion).
-/// Unlike the byte transfers, the `params` must carry an explicit element
-/// datatype (contig 4 or 8) and, for the swap family, the reply buffer —
-/// the caller builds those via [`ucx_sys::RequestParamBuilder`].
-///
-/// # Safety
-///
-/// `slots` must stay at a stable address and remain owned by the caller
-/// until the request completes (UCX reads the operand, and for the swap
-/// family writes the reply, until then), and `endpoint`/`rkey` must belong
-/// to the locked worker.
-#[allow(deprecated)]
-unsafe fn post_raw_amo(
-    endpoint: &ep::Ep,
-    op: ucx_sys::rma::AtomicOp,
-    slots: &[u64; 2],
-    address: u64,
-    rkey: &ucx_sys::rma::RemoteKey,
-    params: &ucx_sys::RequestParam,
-) -> Result<Option<ucx_sys::Request>> {
-    // SAFETY: see the function-level contract. `count` is 1 element of the
-    // datatype width the caller encoded in `params`.
-    let pending = unsafe {
-        ucx_sys::rma::atomic_op_nbx(
-            endpoint,
-            op,
-            slots.as_ptr().cast(),
-            1,
             address,
             rkey,
             params,
@@ -2470,6 +1868,39 @@ pub trait AtomicValue: Copy + 'static {
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
     ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    /// `ucp_atomic_post` ADD — operand by value, local completion inside
+    /// the call, no request handle (see the `atomic_*_post` family).
+    fn post_add(
+        ep: &ep::Ep,
+        worker: &ucx_sys::worker::Worker,
+        operand: Self::Bits,
+        addr: u64,
+        key: &ucx_sys::rma::RemoteKey,
+    ) -> std::result::Result<(), ucx_sys::Status>;
+    /// `ucp_atomic_post` XOR; see [`AtomicValue::post_add`].
+    fn post_xor(
+        ep: &ep::Ep,
+        worker: &ucx_sys::worker::Worker,
+        operand: Self::Bits,
+        addr: u64,
+        key: &ucx_sys::rma::RemoteKey,
+    ) -> std::result::Result<(), ucx_sys::Status>;
+    /// `ucp_atomic_post` AND; see [`AtomicValue::post_add`].
+    fn post_and(
+        ep: &ep::Ep,
+        worker: &ucx_sys::worker::Worker,
+        operand: Self::Bits,
+        addr: u64,
+        key: &ucx_sys::rma::RemoteKey,
+    ) -> std::result::Result<(), ucx_sys::Status>;
+    /// `ucp_atomic_post` OR; see [`AtomicValue::post_add`].
+    fn post_or(
+        ep: &ep::Ep,
+        worker: &ucx_sys::worker::Worker,
+        operand: Self::Bits,
+        addr: u64,
+        key: &ucx_sys::rma::RemoteKey,
+    ) -> std::result::Result<(), ucx_sys::Status>;
     fn cswap<'w>(
         ep: &ep::Ep,
         worker: &'w ucx_sys::worker::Worker,
@@ -2511,7 +1942,7 @@ pub trait AtomicValue: Copy + 'static {
 }
 
 macro_rules! atomic_family {
-    ($unsigned:ty, $signed:ty, $add:ident, $xor:ident, $swap:ident, $and:ident, $or:ident, $cswap:ident, $fadd:ident, $fxor:ident, $fswap:ident, $fcswap:ident) => {
+    ($unsigned:ty, $signed:ty, $add:ident, $xor:ident, $swap:ident, $and:ident, $or:ident, $post_add:ident, $post_xor:ident, $post_and:ident, $post_or:ident, $cswap:ident, $fadd:ident, $fxor:ident, $fswap:ident, $fcswap:ident) => {
         impl AtomicValue for $unsigned {
             type Bits = $unsigned;
             const SIZE: usize = std::mem::size_of::<$unsigned>();
@@ -2570,6 +2001,42 @@ macro_rules! atomic_family {
                 p: &ucx_sys::RequestParam,
             ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
                 e.$or(w, v, a, k, p)
+            }
+            fn post_add(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                e.$post_add(w, v, a, k)
+            }
+            fn post_xor(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                e.$post_xor(w, v, a, k)
+            }
+            fn post_and(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                e.$post_and(w, v, a, k)
+            }
+            fn post_or(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                e.$post_or(w, v, a, k)
             }
             fn cswap<'w>(
                 e: &ep::Ep,
@@ -2679,6 +2146,42 @@ macro_rules! atomic_family {
             ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
                 <$unsigned>::or(e, w, v, a, k, p)
             }
+            fn post_add(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                <$unsigned>::post_add(e, w, v, a, k)
+            }
+            fn post_xor(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                <$unsigned>::post_xor(e, w, v, a, k)
+            }
+            fn post_and(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                <$unsigned>::post_and(e, w, v, a, k)
+            }
+            fn post_or(
+                e: &ep::Ep,
+                w: &ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<(), ucx_sys::Status> {
+                <$unsigned>::post_or(e, w, v, a, k)
+            }
             fn cswap<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
@@ -2739,6 +2242,10 @@ atomic_family!(
     amo_swap32,
     amo_and32,
     amo_or32,
+    amo_add32_post,
+    amo_xor32_post,
+    amo_and32_post,
+    amo_or32_post,
     amo_cswap32,
     amo_fadd32,
     amo_fxor32,
@@ -2753,6 +2260,10 @@ atomic_family!(
     amo_swap64,
     amo_and64,
     amo_or64,
+    amo_add64_post,
+    amo_xor64_post,
+    amo_and64_post,
+    amo_or64_post,
     amo_cswap64,
     amo_fadd64,
     amo_fxor64,
@@ -2819,95 +2330,81 @@ pub fn atomic_cswap<T: AtomicValue>(
 // The `atomic_*` family above is over-strict: SHMEM only guarantees an AMO
 // is complete at the next `quiet`/`quiet_pe`, and the per-operation spin the
 // strict family performs is measurable (the GUPS gap). The `_post` family
-// below posts the request-returning UCX AMO, registers it in the
-// transport's posted-AMO ledger, and returns immediately; the ledger is
-// polled by every post (bounded) and drained by `quiet`/`quiet_pe`
-// (remote completion, exactly SHMEM's contract) and `finalize`.
-//
-// Note the design deliberately does NOT use ucx-rs's `amo_*_post`
-// (`ucp_atomic_post`) family: since UCX 1.13 that call internally waits for
-// local completion, so it would reintroduce a per-operation wait (ucx-rs
-// PR #234 documents this honestly). The request-returning AMO + this
-// ledger is the true zero-wait surface.
-
-/// The destination PE validated once for the post family (the transport
-/// records it so `quiet_pe` drains only its own posts).
-fn post_target_pe(pe: usize) -> Result<u32> {
-    u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))
-}
+// below wraps ucx-rs's `amo_*_post` (`ucp_atomic_post`, ucx-rs PR #234):
+// the operand travels BY VALUE (no operand slots to keep alive), no
+// request handle exists, and since UCX 1.13 libucp internally waits for
+// LOCAL completion before returning — exactly the per-op mechanism OSHMEM
+// itself uses. Remote completion stays where SHMEM puts it: `quiet`/
+// `quiet_pe` perform `ucp_ep_flush_nbx` (+ wait), which UCX documents as
+// completing every outstanding operation at the origin AND the target, so
+// after the flush returns every posted AMO IS remotely complete. Nothing
+// is tracked: no ledger, no front-poll, no high-water bound, no drain —
+// this deletes the entire #45 ledger subsystem.
 
 macro_rules! atomic_op_post {
-    ($name:ident, $op:ident, $reply:expr) => {
+    ($name:ident, $method:ident) => {
         /// Post `value` into the AMO at `pe`:`offset` with SHMEM post
-        /// semantics: return without driving the operation, complete at
+        /// semantics: guaranteed remotely complete at
         /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe).
         ///
-        /// The operation is posted to UCX immediately and its request is
-        /// registered in the transport's posted-AMO ledger. The ledger is
-        /// polled by every subsequent post (so it stays bounded) and freed
-        /// by `quiet`/`quiet_pe`, whose endpoint flush also makes the
-        /// update remotely visible — exactly SHMEM's "atomic operations are
+        /// The call is a `ucp_atomic_post`: UCX copies the operand by
+        /// value, and the call returns after the operation's LOCAL
+        /// completion (libucp's internal wait — the same per-op mechanism
+        /// OSHMEM uses). No request handle exists, so there is nothing
+        /// to track or drain; remote visibility is the endpoint flush
+        /// `quiet`/`quiet_pe` performs, which completes the operation at
+        /// the target too — exactly SHMEM's "atomic operations are
         /// guaranteed complete after `shmem_quiet`". Unlike the strict
-        /// [`atomic_add`], no per-operation completion spin runs.
+        /// [`atomic_add`], no per-operation REQUEST wait or completion
+        /// machinery runs above UCX.
         ///
-        /// A failed earlier post surfaces from the next post or from
-        /// `quiet` (completion is where SHMEM reports AMO errors).
+        /// `Err` reports immediate rejection (unsupported operation,
+        /// invalid key, ...), not a completion failure — completion is
+        /// where SHMEM reports AMO errors, and here completion is
+        /// already inside the call.
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
             crate::init::with_hot(|hot| {
-                let dst_pe = post_target_pe(pe)?;
-                let (peer, address) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-                let bits = value.bits();
-                hot.transport.amo_nb(
-                    &peer.endpoint,
-                    ucx_sys::rma::AtomicOp::$op,
-                    bits,
-                    // The swap family requires a reply buffer (owned by the
-                    // ledger entry, overwritten with the old value); the
-                    // other ops post none.
-                    $reply.then_some(bits),
-                    address,
-                    &peer.rkey,
-                    dst_pe,
-                )
+                let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
+                let endpoint = &peer.endpoint;
+                let rkey = &peer.rkey;
+                hot.transport.with_worker(|worker| {
+                    T::$method(endpoint, worker, value.bits(), addr, rkey).map_err(Error::from)
+                })
             })
         }
     };
 }
-atomic_op_post!(atomic_add_post, Add, false);
-atomic_op_post!(atomic_xor_post, Xor, false);
-atomic_op_post!(atomic_swap_post, Swap, true);
-atomic_op_post!(atomic_and_post, And, false);
-atomic_op_post!(atomic_or_post, Or, false);
+atomic_op_post!(atomic_add_post, post_add);
+atomic_op_post!(atomic_xor_post, post_xor);
+atomic_op_post!(atomic_and_post, post_and);
+atomic_op_post!(atomic_or_post, post_or);
+
+/// Post a swap with SHMEM post semantics; see [`atomic_add_post`].
+///
+/// `ucp_atomic_post` supports no fetch opcodes, so this folds onto the
+/// strict [`atomic_swap`]: the call completes the swap in-full before
+/// returning, which is STRICTER than the post contract (a guarantee, not
+/// a violation — "complete at quiet" is a lower bound). Swap is rare and
+/// outside the GUPS hot path, so this is the least-machinery choice: it
+/// deletes the operand/reply-slot tracking the #45 ledger existed to
+/// provide for the fetch family. The old value is discarded, same as the
+/// strict `atomic_swap` (which returns `Result<()>`).
+pub fn atomic_swap_post<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
+    atomic_swap(pe, offset, value)
+}
 
 /// Post a compare-and-swap with SHMEM post semantics; see
-/// [`atomic_add_post`] for the completion contract. The remote value is
-/// replaced with `replacement` only when it equals `expected`; the old
-/// value is discarded (the reply slot is owned by the ledger entry).
-/// The fetched old value is never observable: the reply slot stays
-/// ledger-owned until the request completes and is then dropped with
-/// the entry — there is no fetch surface after `quiet`, same as the
-/// strict `atomic_cswap` (which returns `Result<()>`).
+/// [`atomic_swap_post`] for why this folds onto the strict family.
+/// The remote value is replaced with `replacement` only when it equals
+/// `expected`; the old value is discarded (as the strict `atomic_cswap`,
+/// which returns `Result<()>`).
 pub fn atomic_cswap_post<T: AtomicValue>(
     pe: usize,
     offset: usize,
     expected: T,
     replacement: T,
 ) -> Result<()> {
-    crate::init::with_hot(|hot| {
-        let dst_pe = post_target_pe(pe)?;
-        let (peer, address) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-        hot.transport.amo_nb(
-            &peer.endpoint,
-            ucx_sys::rma::AtomicOp::CSwap,
-            expected.bits(),
-            // CSWAP reads the replacement from the reply buffer (and then
-            // writes the old value there); both slots are entry-owned.
-            Some(replacement.bits()),
-            address,
-            &peer.rkey,
-            dst_pe,
-        )
-    })
+    atomic_cswap(pe, offset, expected, replacement)
 }
 
 macro_rules! atomic_fetch {
@@ -2969,8 +2466,9 @@ pub fn fence() -> Result<()> {
 }
 
 /// Flush one endpoint to remote completion inside the caller's `with_worker`
-/// hold (the worker lock is required by every UCX call and by the ledger
-/// borrow the completion points pair it with).
+/// hold (the worker lock is required by every UCX call, and the flush is
+/// what `quiet`/`quiet_pe` complete posted AMOs with — the flush contract
+/// covers all outstanding operations at origin and target).
 fn flush_endpoint(
     endpoint: &ep::Ep,
     worker: &ucx_sys::worker::Worker,
@@ -2998,14 +2496,17 @@ fn flush_endpoint(
 /// PE-specific completion remains explicit.
 ///
 /// This is also the completion point for posted AMOs
-/// ([`atomic_add_post`](crate::rma::atomic_add_post) and friends): the flush
-/// completes them remotely, then the posted-AMO ledger is drained and every
-/// request freed — SHMEM's "guaranteed complete after `shmem_quiet`".
+/// ([`atomic_add_post`](crate::rma::atomic_add_post) and friends): the
+/// `ucp_ep_flush_nbx` (+ wait) each endpoint performs completes every
+/// outstanding operation **both at the origin and at the target** (the
+/// documented UCX flush contract), so after this returns every posted AMO
+/// is remotely complete — SHMEM's "guaranteed complete after
+/// `shmem_quiet`". With the flush-driven post design there is no ledger to
+/// drain: `ucp_atomic_post` holds no request handle, so the flush IS the
+/// whole completion story.
 ///
-/// Lock cost: the endpoint flushes AND the ledger drain run inside ONE
-/// `with_worker` hold (the #45 masked-sweep/front-drain semantics are
-/// unchanged — see [`UcxTransport::drain_amo_ledger`]); state resolution is
-/// a lock-free snapshot read.
+/// Lock cost: the endpoint flushes run inside ONE `with_worker` hold;
+/// state resolution is a lock-free snapshot read.
 pub fn quiet() -> Result<()> {
     crate::init::with_hot(|hot| {
         let params = RequestParamBuilder::new().build();
@@ -3014,10 +2515,7 @@ pub fn quiet() -> Result<()> {
             for peer in hot.peers.iter().flatten() {
                 flush_endpoint(&peer.endpoint, worker, &params)?;
             }
-            // The flushes completed every posted AMO remotely; free their
-            // requests (the drain only observes completions here).
-            let mut ledger = transport.posted_amos.borrow_mut();
-            UcxTransport::drain_locked(&mut ledger, worker, None, None)
+            Ok(())
         })
     })
 }
@@ -3025,12 +2523,12 @@ pub fn quiet() -> Result<()> {
 /// Complete outstanding RMA operations for one PE.
 ///
 /// As [`quiet`], this is the completion point for AMOs posted to `pe`:
-/// the endpoint flush completes them remotely and the ledger is drained of
-/// that PE's entries (other PEs' in-flight posts are polled but not waited
-/// on).
+/// the endpoint flush completes them at the origin AND the target, so
+/// every posted AMO addressed to `pe` is remotely complete when this
+/// returns. The flush is per-endpoint and waits only on that endpoint's
+/// outstanding set, so it cannot block on work destined for another PE.
 ///
-/// Lock cost: as [`quiet`] — one snapshot read, one `with_worker` hold for
-/// the flush and the scoped drain.
+/// Lock cost: as [`quiet`] — one snapshot read, one `with_worker` hold.
 pub fn quiet_pe(pe: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
         let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
@@ -3041,11 +2539,7 @@ pub fn quiet_pe(pe: usize) -> Result<()> {
             .ok_or(Error::Usage("PE number is not in the job"))?;
         let params = RequestParamBuilder::new().build();
         let transport = &hot.transport;
-        transport.with_worker(|worker| {
-            flush_endpoint(&peer.endpoint, worker, &params)?;
-            let mut ledger = transport.posted_amos.borrow_mut();
-            UcxTransport::drain_locked(&mut ledger, worker, Some(pe), None)
-        })
+        transport.with_worker(|worker| flush_endpoint(&peer.endpoint, worker, &params))
     })
 }
 
