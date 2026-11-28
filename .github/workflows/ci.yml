@@ -40,11 +40,9 @@ jobs:
 
       # Path dependencies: each sibling repo's DEFAULT branch (plain clone,
       # no --branch), so CI tracks the same moving HEAD the crate is developed
-      # against locally. EXCEPTION (TEMPORARY, this PR): ucx-rs is cloned
-      # from the `feat/st-worker` branch until SedahsDev/ucx-rs#235 merged
-      # (StWorker, the single-thread handle the transport wraps) merges;
-      # revert to the default-branch clone when re-pinning to a ucx-rs
-      # master that contains it.
+      # against locally. ucx-rs's master at or after 12a03227 contains
+      # `worker::StWorker` (PR #235, merged), which this crate's
+      # single-thread transport wraps.
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
@@ -123,9 +121,7 @@ jobs:
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
-          # TEMPORARY, this PR: ucx-rs was cloned from feat/st-worker until
-          # SedahsDev/ucx-rs#235 (StWorker) merges — see the check job's
-          # comment and Cargo.toml.
+          # ucx-rs master at or after 12a03227 provides StWorker (#235).
           git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
           git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
 

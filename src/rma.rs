@@ -148,6 +148,16 @@ pub struct TransportCapabilities {
 /// requires — and only after [`crate::init::finalize`] has verified through
 /// the `OutstandingRequests` ledger that no request still holds a worker
 /// clone. Do not reorder these fields.
+///
+/// This type is `!Send + !Sync` (see the impl-site comment below): a
+/// transport embeds a master-thread-only `StWorker`, and safe code must
+/// not be able to move it to another thread.
+///
+/// ```compile_fail
+/// use openshmem::rma::UcxTransport;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<UcxTransport>();
+/// ```
 #[derive(Debug)]
 pub struct UcxTransport {
     worker: StWorker,
@@ -160,29 +170,23 @@ pub struct UcxTransport {
     outstanding: Arc<OutstandingRequests>,
 }
 
-// SAFETY (the consumer-boundary assertion): ucx-rs's `StWorker` is
-// DELIBERATELY `!Send + !Sync` — Single-mode workers are master-thread-only
-// with no internal locking, so the handle itself cannot promise thread
-// safety. THIS impl is where the contract gets asserted instead:
-// openshmem's documented surface is SHMEM_THREAD_SINGLE — every library
-// interaction on one thread per PE, externally serialized by the caller —
-// so no field of this transport is ever accessed concurrently while live,
-// and the raw UCX pointers inside `StWorker`/`Context` are sound to hold
-// here. Under the previous `Serialized` mode this audit leaned on the
-// worker mutex; Single mode removes that mutex, so the justification is
-// now this contract alone, asserted at the crate boundary (see the
-// matching `ShmemState` impls in `crate::init`). `Sync` is required
-// because the immutable `HotContext` snapshot shares this transport behind
-// an `Arc` for lock-free hot-path reads (see `crate::init`).
-unsafe impl Sync for UcxTransport {}
-// SAFETY: `Send` is the same assertion as `Sync` above, read for moves:
-// a `UcxTransport` (and the `Arc`s that share it — `ShmemState`, the
-// `HotContext` snapshot, every held nb request) only ever moves within
-// the PE's single thread under the SHMEM_THREAD_SINGLE contract; the
-// fields' raw UCX pointers are not touched from any other thread. This
-// impl also restores `Send`+`Sync` for `Arc<UcxTransport>` (auto-derived
-// from `Send + Sync`), which the `HotContext` static requires.
-unsafe impl Send for UcxTransport {}
+// Deliberately NO `unsafe impl Send`/`Sync` here. This type is PUBLIC with
+// a safe constructor and safe `&self` methods, and its `StWorker` field is
+// master-thread-only (Single mode: create, use, and drop on the worker's
+// creating thread). An `unsafe impl Send` would let safe code move a
+// transport to another thread and drop it there — a Single violation all
+// by itself — and an `unsafe impl Sync` would license concurrent calls to
+// safe `&self` methods from two threads. That is exactly the hole the
+// ucx-rs #235 review closed on `StWorker`; a public wrapper must not
+// re-open it one type up. The transport stays `!Send + !Sync`.
+//
+// Nothing actually needs these impls: `HotContext`'s snapshot and the
+// `STATE` static publish through `AtomicPtr`/`OnceLock` whose own
+// bounds do not consult this type's fields (the `ShmemState: Send`
+// assertion in `crate::init` is unconditional), and every use happens
+// on the PE's single thread under the crate's SHMEM_THREAD_SINGLE
+// contract. Held nb requests (`PutmemRequest`/`GetmemRequest`) embed
+// the `StWorker` clone directly and correctly stay `!Send`.
 
 impl UcxTransport {
     /// Borrow the UCX context for registration and key packing.

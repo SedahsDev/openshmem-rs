@@ -16,11 +16,12 @@ pmix = { path = "../pmix-rs" }
 # The flush-driven `atomic_*_post` family in src/rma.rs uses ucx-rs's
 # `amo_*_post` methods (`ucp_atomic_post`, PR #234), which exist at or
 # after d03d4c58, and the single-thread transport wraps ucx-rs's
-# `worker::StWorker` (PR #235, merged at master 12a03227) —
-# until that PR merges, the CI workflow clones the `feat/st-worker`
-# branch instead of ucx-rs's default branch. A path dependency CANNOT
-# enforce a revision — this is a stated assumption, not a pin; a real
-# rev pin would be a git dependency plus a workflow change.
+# `worker::StWorker` (PR #235, merged at master 12a03227 — StWorker is
+# `!Send + !Sync`, master-thread-only; this crate asserts the
+# SHMEM_THREAD_SINGLE contract at its `ShmemState` boundary). A path
+# dependency CANNOT enforce a revision — this is a stated assumption,
+# not a pin; a real rev pin would be a git dependency plus a workflow
+# change.
 ucx-sys = { path = "../ucx-rs" }
 ucc = { path = "../ucc-rs", optional = true }
 

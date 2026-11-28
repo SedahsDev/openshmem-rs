@@ -90,25 +90,21 @@ pub(crate) struct ShmemState {
     peer_rkeys: crate::symheap::PeerRkeys,
 }
 
-// SAFETY (the consumer-boundary assertion for Single mode): ucx-rs's
-// `StWorker` is deliberately `!Send + !Sync` — a Single-mode UCX worker is
-// master-thread-only with no internal locking, so the HANDLE cannot make
-// thread-safety promises. THIS crate owns the contract instead: openshmem
-// documents a SHMEM_THREAD_SINGLE surface — every library interaction
-// (posts, gets, quiet, request test/drop, barrier, finalize) happens on one
-// thread per PE, externally serialized by the caller. Under that contract
-// `ShmemState` (and the `Arc`-shared transport/peers inside it) is never
-// touched from two threads at once, so moving the raw pointers across
-// threads is sound. The static `STATE` below requires `Send` of
-// `ShmemState` for `Mutex<ShmemState>: Sync`; this impl is that assertion.
-// If a multi-threaded surface is ever added, every one of these impls and
-// the Single-mode request must be re-audited.
+// SAFETY: the ONLY reason this impl exists is the process-global `STATE`
+// static: `OnceLock<Mutex<Option<ShmemState>>>` requires
+// `Mutex<ShmemState>: Sync`, which requires `ShmemState: Send`. The impl
+// is unconditional (it does not consult field bounds — the transport and
+// peers inside are deliberately `!Send`/`!Sync` UCX-backed types), and it
+// is sound ONLY because `ShmemState` is `pub(crate)` — nothing public
+// returns it, and no safe path exists to move it to another thread. A
+// move would already violate the crate's SHMEM_THREAD_SINGLE contract
+// (Single-mode UCX objects are master-thread-only, including the last
+// drop). This impl is the consumer-boundary assertion for that contract;
+// it is NOT a license to touch the PE's state from another thread, and
+// there is deliberately no `Sync` impl — none of the statics in this
+// crate require it. If a multi-threaded surface is ever added, this impl
+// and the Single-mode request must be re-audited.
 unsafe impl Send for ShmemState {}
-// SAFETY: `&ShmemState` is never handed out across threads — the static
-// wraps it in a `Mutex` and the only cross-thread type boundary it feeds
-// is `OnceLock`'s interior `Sync` requirement. All actual use stays on the
-// PE's single thread per the SHMEM_THREAD_SINGLE contract above.
-unsafe impl Sync for ShmemState {}
 
 /// Everything the post-init API surface needs, immutable until `finalize`.
 ///
@@ -327,6 +323,12 @@ pub fn init() -> Result<()> {
     };
 
     let crate::bootstrap::Bootstrap { peer_rkeys, peers } = bootstrap;
+    // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
+    // not for sharing across threads: `UcxTransport` is deliberately
+    // `!Send + !Sync` (master-thread-only Single-mode worker inside), and
+    // every clone lives on this PE's single thread per the
+    // SHMEM_THREAD_SINGLE contract.
+    #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
     *state = Some(ShmemState {
         peers,
