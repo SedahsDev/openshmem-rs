@@ -41,14 +41,14 @@ jobs:
       # Path dependencies: each sibling repo's DEFAULT branch (plain clone,
       # no --branch), so CI tracks the same moving HEAD the crate is developed
       # against locally. EXCEPTION (TEMPORARY, this PR): ucx-rs is cloned
-      # from the `feat/st-worker` branch until SedahsDev/ucx-rs#235
+      # from the `feat/st-worker` branch until SedahsDev/ucx-rs#235 merged
       # (StWorker, the single-thread handle the transport wraps) merges;
       # revert to the default-branch clone when re-pinning to a ucx-rs
       # master that contains it.
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
-          git clone --depth 1 --branch feat/st-worker https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
+          git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
           git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
 
       - name: Install Rust stable
@@ -123,10 +123,10 @@ jobs:
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
-          # TEMPORARY, this PR: ucx-rs from feat/st-worker until
+          # TEMPORARY, this PR: ucx-rs was cloned from feat/st-worker until
           # SedahsDev/ucx-rs#235 (StWorker) merges — see the check job's
           # comment and Cargo.toml.
-          git clone --depth 1 --branch feat/st-worker https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
+          git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
           git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
 
       - name: Install Rust stable
