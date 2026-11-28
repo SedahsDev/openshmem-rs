@@ -157,11 +157,17 @@ pub(crate) struct Runtime {
     _lib: UccLib,
     _oob: Box<OobState>,
 }
-// SAFETY: Blocking collective operations enter `with_state`, which holds the
-// lifecycle mutex for the entire operation and therefore serializes UCC ops.
-// Non-blocking request progress/testing runs after posting and outside that
-// mutex; callers must use `_nb` requests from a single thread for now.
+// SAFETY: UCC team/context operations are issued from the crate's
+// externally-serialized call surface (SHMEM's model: one logical thread of
+// control per PE — see `crate::init`'s module docs), so the runtime is
+// never touched concurrently. `Send` is required because the runtime may
+// move between the initializing and finalizing threads through the
+// lifecycle state; `Sync` is required because the immutable `HotContext`
+// snapshot `Arc`-shares it for lock-free collective entry points (nothing
+// dereferences it concurrently — the snapshot is a resolution mechanism,
+// not a parallelism one).
 unsafe impl Send for Runtime {}
+unsafe impl Sync for Runtime {}
 
 impl Runtime {
     pub(crate) fn new(client: pmix::PmixClient, rank: u32, size: usize) -> Result<Self> {
@@ -205,11 +211,11 @@ fn map_ucc(status: ucc::UccStatus) -> Error {
     Error::Ucc(status)
 }
 
-/// The UCC runtime from the lifecycle state (see [`crate::init::with_state`]).
-fn runtime(state: &crate::init::ShmemState) -> Result<&Runtime> {
-    state
-        .collectives
-        .as_ref()
+/// The UCC runtime from the immutable hot snapshot (see
+/// [`crate::init::with_hot`]); created at init, never mutated afterwards.
+fn runtime(hot: &crate::init::HotContext) -> Result<&Runtime> {
+    hot.collectives
+        .as_deref()
         .ok_or(Error::Internal("collectives are not initialized"))
 }
 
@@ -305,8 +311,13 @@ fn reduce_counts(count: usize) -> (u64, u64) {
 /// replaces the crate's old raw `(*request).status` polling, which treated
 /// mid-flight `UCC_INPROGRESS` as an error and `UCC_ERR_NO_MESSAGE` as
 /// in-progress.
+///
+/// The transport progress below runs through the SNAPSHOT's transport — no
+/// lifecycle mutex exists anywhere on the collective path, so the #43
+/// self-deadlock class (a wait loop re-entering the lifecycle state) cannot
+/// occur by construction.
 fn wait(
-    state: &crate::init::ShmemState,
+    transport: &crate::rma::UcxTransport,
     context: &UccContext,
     mut op: UccCollective,
 ) -> Result<()> {
@@ -322,11 +333,8 @@ fn wait(
                 // a non-participating PE) would otherwise leave incoming RMA
                 // completions unprocessed — and a peer's `quiet_pe` flush
                 // targeting this PE deadlocks. Found live by the gups-rs
-                // port's rooted-SUM verification. NOTE: this runs on the
-                // CALLER's state reference (the with_state closure is held
-                // for the whole call) — re-entering with_state here would
-                // self-deadlock on the lifecycle mutex.
-                state.transport.with_worker(|worker| worker.progress());
+                // port's rooted-SUM verification.
+                transport.with_worker(|worker| worker.progress());
             }
         }
     }
@@ -427,10 +435,10 @@ impl<'a> CollectiveRequest<'a> {
             self.context.progress();
             // SHMEM progress guarantee (see `wait`): a polling caller's
             // test() must also advance the raw transport. This runs in user
-            // code (outside any with_state closure), so entering the
-            // lifecycle lock here is safe.
-            let _ = crate::init::with_state(|state| {
-                state.transport.with_worker(|worker| worker.progress());
+            // code, resolved through the lock-free hot snapshot — no
+            // lifecycle mutex is taken (the #43 re-entrancy class).
+            let _ = crate::init::with_hot(|hot| {
+                hot.transport.with_worker(|worker| worker.progress());
                 Ok(())
             });
             return Ok(false);
@@ -556,8 +564,8 @@ fn decode<T: Pod>(bytes: &[u8], values: &mut [T]) -> Result<()> {
 
 /// Synchronize all PEs in the process-global UCC team.
 pub fn barrier() -> Result<()> {
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -568,7 +576,7 @@ pub fn barrier() -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)
+        wait(&hot.transport, &runtime.context, op)
     })
 }
 /// Broadcast a typed buffer from `root`.
@@ -577,8 +585,8 @@ pub fn broadcast<T: Pod>(root: usize, values: &mut [T]) -> Result<()> {
         return Err(Error::Usage("collective buffer must be non-empty"));
     }
     let mut bytes = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -593,7 +601,7 @@ pub fn broadcast<T: Pod>(root: usize, values: &mut [T]) -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)
+        wait(&hot.transport, &runtime.context, op)
     })?;
     decode(&bytes, values)
 }
@@ -602,8 +610,8 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
     if values.is_empty() {
         return Err(Error::Usage("collective contribution must be non-empty"));
     }
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -632,7 +640,7 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)?;
+        wait(&hot.transport, &runtime.context, op)?;
         recv.chunks_exact(send.len())
             .map(|chunk| chunk.chunks_exact(T::SIZE).map(T::decode).collect())
             .collect::<Result<Vec<Vec<T>>>>()
@@ -651,8 +659,8 @@ pub fn reduce<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<()> {
         ));
     }
     let mut bytes = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -664,7 +672,7 @@ pub fn reduce<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         operation.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, operation)
+        wait(&hot.transport, &runtime.context, operation)
     })?;
     decode(&bytes, values)
 }
@@ -682,14 +690,14 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
         return Err(Error::Usage("collective contribution must be non-empty"));
     }
     let send = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if root >= ranks {
             return Err(Error::Usage("gather root is outside the UCC team"));
         }
         let (src_count, dst_count) = gather_counts(values.len(), ranks)?;
-        let is_root = state.rank as usize == root;
+        let is_root = hot.rank as usize == root;
         // Non-roots never receive: UCC gather writes `dst` only on the root,
         // so a non-root passes an empty (dangling, aligned) destination and
         // decodes an empty result.
@@ -713,7 +721,7 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)?;
+        wait(&hot.transport, &runtime.context, op)?;
         if is_root {
             recv.chunks_exact(T::SIZE).map(T::decode).collect()
         } else {
@@ -749,15 +757,15 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
     if count == 0 {
         return Err(Error::Usage("scatter count must be nonzero"));
     }
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
         let (total, _) = scatter_counts(count, ranks)?;
         let (_, displacements) = scatter_blocks(count, ranks)?;
-        let is_root = state.rank as usize == root;
+        let is_root = hot.rank as usize == root;
         if is_root && values.len() as u64 != total {
             return Err(Error::Usage(
                 "scatter source must hold exactly team-size x count elements",
@@ -783,9 +791,9 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)?;
+        wait(&hot.transport, &runtime.context, op)?;
         // This PE's uniform block, sliced per the ScatterV displacements.
-        let start = usize::try_from(displacements[state.rank as usize])
+        let start = usize::try_from(displacements[hot.rank as usize])
             .map_err(|_| Error::Usage("scatter buffer overflow"))?
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("scatter buffer overflow"))?;
@@ -815,13 +823,13 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
         ));
     }
     let bytes = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if root >= ranks {
             return Err(Error::Usage("reduce root is outside the UCC team"));
         }
-        let is_root = state.rank as usize == root;
+        let is_root = hot.rank as usize == root;
         let mut recv = vec![0u8; bytes.len()];
         let (src_count, dst_count) = reduce_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Reduce)
@@ -835,7 +843,7 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)?;
+        wait(&hot.transport, &runtime.context, op)?;
         if is_root {
             decode(&recv, values)?;
         }
@@ -855,8 +863,8 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
         return Err(Error::Usage("collective buffer must be non-empty"));
     }
     let send = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
@@ -874,7 +882,7 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)?;
+        wait(&hot.transport, &runtime.context, op)?;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -903,8 +911,8 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
         ));
     }
     let send = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
@@ -927,7 +935,7 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(state, &runtime.context, op)?;
+        wait(&hot.transport, &runtime.context, op)?;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -942,8 +950,8 @@ pub fn reduce_scatter_block<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<
 
 /// Post a barrier without waiting for completion.
 pub fn barrier_nb() -> Result<CollectiveRequest<'static>> {
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -975,8 +983,8 @@ pub fn broadcast_nb<T: Pod>(root: usize, values: &mut [T]) -> Result<CollectiveR
         values.len(),
         decode_to::<T> as fn(&[u8], *mut u8, usize) -> Result<()>,
     );
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -1007,8 +1015,8 @@ pub fn collect_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
     if values.is_empty() {
         return Err(Error::Usage("collective contribution must be non-empty"));
     }
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -1058,8 +1066,8 @@ pub fn reduce_nb<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<Collect
         values.len(),
         decode_to::<T> as fn(&[u8], *mut u8, usize) -> Result<()>,
     );
-    crate::init::with_state(|state| {
-        let runtime = state
+    crate::init::with_hot(|hot| {
+        let runtime = hot
             .collectives
             .as_ref()
             .ok_or(Error::Internal("collectives are not initialized"))?;
@@ -1090,14 +1098,14 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
         return Err(Error::Usage("collective contribution must be non-empty"));
     }
     let send = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if root >= ranks {
             return Err(Error::Usage("gather root is outside the UCC team"));
         }
         let (src_count, dst_count) = gather_counts(values.len(), ranks)?;
-        let is_root = state.rank as usize == root;
+        let is_root = hot.rank as usize == root;
         let mut recv = if is_root {
             vec![
                 0u8;
@@ -1144,15 +1152,15 @@ pub fn scatter_nb<T: Pod>(
     if count == 0 {
         return Err(Error::Usage("scatter count must be nonzero"));
     }
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
         let (total, _) = scatter_counts(count, ranks)?;
         let (_, displacements) = scatter_blocks(count, ranks)?;
-        let is_root = state.rank as usize == root;
+        let is_root = hot.rank as usize == root;
         if is_root && values.len() as u64 != total {
             return Err(Error::Usage(
                 "scatter source must hold exactly team-size x count elements",
@@ -1177,7 +1185,7 @@ pub fn scatter_nb<T: Pod>(
         op.post().map_err(map_ucc)?;
         // The broadcast buffer holds every PE's block; this PE's result is
         // its own uniform block per the ScatterV displacements.
-        let start = usize::try_from(displacements[state.rank as usize])
+        let start = usize::try_from(displacements[hot.rank as usize])
             .map_err(|_| Error::Usage("scatter buffer overflow"))?
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("scatter buffer overflow"))?;
@@ -1214,13 +1222,13 @@ pub fn reduce_rooted_nb<T: Pod>(
         ));
     }
     let bytes = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if root >= ranks {
             return Err(Error::Usage("reduce root is outside the UCC team"));
         }
-        let is_root = state.rank as usize == root;
+        let is_root = hot.rank as usize == root;
         let mut recv = vec![0u8; bytes.len()];
         let destination = is_root.then(|| {
             (
@@ -1260,8 +1268,8 @@ pub fn alltoall_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
         return Err(Error::Usage("collective buffer must be non-empty"));
     }
     let send = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
@@ -1306,8 +1314,8 @@ pub fn reduce_scatter_nb<T: Pod>(
         ));
     }
     let send = encode(values)?;
-    crate::init::with_state(|state| {
-        let runtime = runtime(state)?;
+    crate::init::with_hot(|hot| {
+        let runtime = runtime(hot)?;
         let ranks = team_size(runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
@@ -1661,6 +1669,12 @@ mod tests {
                 unsafe { (crate::symheap::malloc_local_ptr(slot).unwrap() as *const u64).read() };
             assert_eq!(local, 7, "peer AMO must land while this PE was in barrier");
         }
+        // Settle before teardown: no PE may finalize while a peer still
+        // holds operations for it (see `finalize`'s ep-close ordering), and
+        // every PE that called init must call finalize before exit or the
+        // DVM flags an improper termination.
+        barrier().unwrap();
+        crate::init::finalize().unwrap();
     }
 
     /// Run this test under a PMIx DVM (for example, `prterun -n 2 ...`).

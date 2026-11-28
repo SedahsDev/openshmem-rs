@@ -10,11 +10,38 @@
 //! Posted AMOs ([`crate::rma::atomic_add_post`] and friends) need no such
 //! care: [`finalize`] completes them itself, as SHMEM's finalize does.
 //!
-//! PMIx's FFI is serialized by the mutex protecting the process-global state.
-//! A successful initialization stores the PMIx client and cached rank and job
-//! size. Re-initialization after finalization is not supported by `pmix-rs`.
+//! ## Post-init lock freedom: the hot snapshot
+//!
+//! After [`init`] completes, endpoints are never added or removed: the peer
+//! set, transport, worker, UCC runtime (feature `collectives`), and heap
+//! geometry are immutable until [`finalize`] begins. Every post-init hot-path
+//! call (RMA, AMO, `quiet`, collectives, `my_pe`/`n_pes`, the read-only
+//! symheap helpers) therefore resolves through [`HotContext`] — a snapshot
+//! published once at the end of [`init`] and read through a single
+//! `AtomicPtr` load — and takes **no lifecycle lock at all**. The only lock a
+//! post-init RMA/AMO call takes is the UCX worker serialization mutex
+//! (required by UCX `Serialized` thread mode), exactly once per call.
+//!
+//! The `STATE` mutex below is lifecycle-only: [`init`], [`finalize`], and the
+//! heap-mutating symheap entry points (`malloc`/`free`) take it; nothing on
+//! the per-operation path does. This permanently removes the re-entrancy
+//! class where a blocking collective's transport progress loop re-entered
+//! the lifecycle mutex (#43): a collective wait now drives the worker
+//! through the snapshot's transport, and no hot-path code holds `STATE`.
+//!
+//! ## Threading contract
+//!
+//! The API remains SHMEM's model: calls from user threads are assumed
+//! externally serialized per PE. The remaining locks (the worker mutex, and
+//! the request-drop discipline documented on `PutmemRequest`) exist for
+//! UCX's `Serialized` mode and request-drop safety, not general thread
+//! safety. The snapshot's lock-free reads are safe under this contract
+//! because publication happens-before [`init`] returns, and the snapshot
+//! allocation is never freed (see [`finalize`]'s leak note).
 
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pmix::{PmixClient, RANK_WILDCARD, get_value};
 
@@ -32,23 +59,83 @@ pub(crate) struct ShmemState {
     // before `ucp_cleanup`). `finalize` only drops this state once the
     // transport's outstanding-request ledger has drained, so no request's
     // `MtWorker` clone can outlive the context.
+    //
+    // The peers, transport, and collectives runtime are `Arc`-shared with
+    // the [`HotContext`] snapshot (the same live UCX objects, not copies):
+    // the snapshot needs them for lock-free reads, and UCX handles cannot
+    // have a second owner. Ownership for teardown purposes still lives HERE
+    // — `finalize` runs the fence-ordered teardown through this state —
+    // but the snapshot's clones (leaked at finalize, see [`finalize`])
+    // keep the underlying allocations alive until process exit, so the
+    // Drop-driven destruction below (worker destroy, `ucp_cleanup`, UCC
+    // teardown, `ucp_rkey_destroy`) becomes process-exit work rather than
+    // finalize work. Every destruction step driven by explicit FFI calls
+    // (endpoint close, PMIx fence, PMIx disconnect) still runs at finalize.
     #[allow(dead_code)]
-    pub(crate) peers: std::collections::BTreeMap<u32, PeerConnection>,
+    pub(crate) peers: BTreeMap<u32, Arc<PeerConnection>>,
     pub(crate) heap: SymHeap,
-    #[allow(dead_code)]
-    pub(crate) transport: UcxTransport,
+    pub(crate) transport: Arc<UcxTransport>,
     #[cfg(feature = "collectives")]
-    pub(crate) collectives: Option<crate::coll::Runtime>,
+    pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
     client: PmixClient,
-    /// This PE's rank. `pub(crate)`: coll entry points run inside
-    /// `with_state` and cannot call the free `my_pe()` (the state mutex is
-    /// not reentrant).
-    pub(crate) rank: u32,
-    /// Job size; see `rank` for why this is `pub(crate)`.
-    pub(crate) size: usize,
+    /// The bootstrap's per-PE rkey exchange record; retained for the
+    /// lifecycle state's completeness (it is not on any hot path — the
+    /// resolved `PeerConnection` rkeys are what RMA uses).
     #[allow(dead_code)]
     peer_rkeys: crate::symheap::PeerRkeys,
 }
+
+/// Everything the post-init API surface needs, immutable until `finalize`.
+///
+/// Published at the END of [`init`] (after bootstrap and — under the
+/// `collectives` feature — UCC runtime creation), so a racing first hot call
+/// that observes a non-null [`HOT`] sees a fully built context. Never
+/// mutated afterwards; torn down only by [`finalize`] swapping [`HOT`] to
+/// null.
+///
+/// The dense `peers` table replaces the `BTreeMap` walk on the hot path: PE
+/// numbers are `0..size`, so peer resolution is one array index. The
+/// transport and (with `collectives`) the UCC runtime are the same `Arc`'d
+/// objects [`ShmemState`] owns. The heap geometry fields back the read-only
+/// symheap helpers (`heap_base`, `malloc_local_ptr` validation) without
+/// touching the mutable allocator in `ShmemState`.
+pub(crate) struct HotContext {
+    pub(crate) rank: u32,
+    pub(crate) size: usize,
+    /// Dense peer table indexed by PE number (`0..size`, all `Some` for a
+    /// successfully bootstrapped job; `None`/out-of-range means "PE not in
+    /// the job").
+    pub(crate) peers: Vec<Option<Arc<PeerConnection>>>,
+    pub(crate) transport: Arc<UcxTransport>,
+    #[cfg(feature = "collectives")]
+    pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
+    /// This PE's symmetric-heap base address (immutable geometry).
+    pub(crate) heap_base: u64,
+    /// The registered heap capacity in bytes (immutable geometry).
+    pub(crate) heap_capacity: usize,
+}
+
+/// The published [`HotContext`] snapshot: null = not initialized / torn down.
+///
+/// Points at a `Box<HotContext>` — the classic atomic-published-immutable
+/// pattern, implemented locally:
+///
+/// - publish ([`init`]): `Box::into_raw(Box::new(ctx))` then
+///   `store(ptr, Release)`;
+/// - hot read ([`with_hot`]): `load(Acquire)`; null → `Error::NotInitialized`,
+///   else dereference — no refcount touch and no reader counter is needed,
+///   because the only writer ([`finalize`]) NEVER frees the allocation:
+///   it swaps in null and either restores the snapshot (nothing-torn-down
+///   refusal) or deliberately leaks it (committed teardown; see
+///   [`leak_hot`]). A snapshot that is never dropped cannot race a
+///   concurrent reader's in-flight reference, so the dereference is valid
+///   forever. (An `Arc<HotContext>` wrapper would only exist to support
+///   refcounted clones by readers — exactly what the leak decision makes
+///   unnecessary; clippy's `redundant_allocation` caught that vestige.)
+///   The cost is one bounded `HotContext` leak per process (init/finalize
+///   run once per process); documented as the explicit decision at
+///   [`finalize`].
+static HOT: AtomicPtr<HotContext> = AtomicPtr::new(std::ptr::null_mut());
 
 static STATE: OnceLock<Mutex<Option<ShmemState>>> = OnceLock::new();
 
@@ -71,15 +158,10 @@ fn lock_state() -> Result<std::sync::MutexGuard<'static, Option<ShmemState>>> {
         .map_err(|_| Error::Internal("lifecycle state lock poisoned"))
 }
 
-pub(crate) fn with_state<F, T>(operation: F) -> Result<T>
-where
-    F: FnOnce(&ShmemState) -> Result<T>,
-{
-    let state = lock_state()?;
-    let state = state.as_ref().ok_or(Error::NotInitialized)?;
-    operation(state)
-}
-
+/// Lifecycle-only MUTABLE state access: [`init`], [`finalize`], and the
+/// heap-mutating symheap entry points. Hot-path code uses [`with_hot`].
+/// (The immutable `with_state` accessor was removed with the snapshot: no
+/// post-init reader should resolve through the lifecycle mutex.)
 pub(crate) fn with_state_mut<F, T>(operation: F) -> Result<T>
 where
     F: FnOnce(&mut ShmemState) -> Result<T>,
@@ -89,12 +171,80 @@ where
     operation(state)
 }
 
+/// Run `operation` against the immutable post-init snapshot.
+///
+/// This is the hot-path state resolution: one `AtomicPtr::load(Acquire)` and
+/// no locks (see [`HotContext`]). Before [`init`] and after [`finalize`] the
+/// snapshot is absent and every hot call reports [`Error::NotInitialized`].
+pub(crate) fn with_hot<F, T>(operation: F) -> Result<T>
+where
+    F: FnOnce(&HotContext) -> Result<T>,
+{
+    let ptr = HOT.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return Err(Error::NotInitialized);
+    }
+    // SAFETY: a non-null `HOT` is the `Box::into_raw` pointer stored by
+    // `init`, and that allocation is never freed while (or after) it is
+    // visible here: `finalize` swaps in null and leaks the snapshot instead
+    // of dropping it, so even a reader that loaded the pointer just before
+    // the swap dereferences a live `HotContext`. Publication used `Release`
+    // and this load uses `Acquire`, so the fully built context (bootstrap,
+    // UCC runtime, heap geometry) happens-before this read.
+    let hot: &HotContext = unsafe { &*ptr };
+    operation(hot)
+}
+
+/// Publish the snapshot at the end of a successful [`init`].
+fn publish_hot(hot: HotContext) {
+    let ptr = Box::into_raw(Box::new(hot));
+    HOT.store(ptr, Ordering::Release);
+}
+
+/// Take the snapshot out of [`HOT`]: swap to null and hand the `Box` back.
+///
+/// While a taken snapshot is out, every hot call reports
+/// [`Error::NotInitialized`]. The taker MUST either [`restore_hot`] it
+/// (nothing-torn-down refusal paths in [`finalize`]) or [`leak_hot`] it
+/// (committed teardown) — the allocation is never freed by [`HOT`] itself.
+fn take_hot() -> Option<Box<HotContext>> {
+    let ptr = HOT.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: this pointer came from `Box::into_raw` in `publish_hot`, was
+    // visible in `HOT`, and has not been taken before in this lifecycle
+    // (HOT only moves null <-> the one published pointer).
+    Some(unsafe { Box::from_raw(ptr) })
+}
+
+/// Publish a [`take_hot`] snapshot back: the lifecycle state it mirrors is
+/// intact, so hot calls may resume against it.
+fn restore_hot(hot: Box<HotContext>) {
+    let ptr = Box::into_raw(hot);
+    HOT.store(ptr, Ordering::Release);
+}
+
+/// The leak decision (see [`finalize`]): commit to never dropping a taken
+/// snapshot, keeping every racing in-flight hot reader's reference valid
+/// and the snapshot's `Arc` clones (transport, peers, UCC runtime) alive
+/// until process exit.
+fn leak_hot(hot: Option<Box<HotContext>>) {
+    // `mem::forget` runs no destructor: the Box is never dropped, so the
+    // `Arc` refcounts the snapshot's fields hold never fall either.
+    std::mem::forget(hot);
+}
+
 /// Initialize the OpenSHMEM process and cache its PE identity.
 ///
 /// This is one logical initialization per process. Calling it while already
 /// initialized returns [`Error::AlreadyInitialized`]. PMIx job size is read
-/// from `PMIX_JOB_SIZE`; if that value is unavailable, `PMIX_SIZE` is used as a
-/// compatibility fallback for PRRTE environments that do not publish it.
+/// from `PMIX_JOB_SIZE`; if that value is unavailable, `PMIX_SIZE` is used as
+/// a compatibility fallback for PRRTE environments that do not publish it.
+///
+/// On success the immutable [`HotContext`] snapshot is published LAST, so
+/// the first hot call through [`with_hot`] observes a fully bootstrapped
+/// context.
 pub fn init() -> Result<()> {
     let mut state = lock_state()?;
     if state.is_some() {
@@ -152,6 +302,7 @@ pub fn init() -> Result<()> {
     };
 
     let crate::bootstrap::Bootstrap { peer_rkeys, peers } = bootstrap;
+    let transport = Arc::new(transport);
     *state = Some(ShmemState {
         peers,
         heap,
@@ -159,8 +310,6 @@ pub fn init() -> Result<()> {
         #[cfg(feature = "collectives")]
         collectives: None,
         client,
-        rank,
-        size,
         peer_rkeys,
     });
     #[cfg(feature = "collectives")]
@@ -171,7 +320,7 @@ pub fn init() -> Result<()> {
             .client
             .clone();
         let runtime = match crate::coll::Runtime::new(client, rank, size) {
-            Ok(runtime) => runtime,
+            Ok(runtime) => Arc::new(runtime),
             Err(error) => {
                 if let Some(failed_state) = state.take() {
                     let _ = failed_state.client.disconnect(None);
@@ -184,29 +333,79 @@ pub fn init() -> Result<()> {
             .expect("state was just installed")
             .collectives = Some(runtime);
     }
+    // Publish the immutable snapshot LAST: bootstrap is complete, and (with
+    // `collectives`) the UCC runtime exists. A dense peer table is built
+    // here, once — the hot path pays one array index per peer lookup instead
+    // of a BTreeMap walk.
+    let state = state.as_ref().expect("state was just installed");
+    let hot = HotContext {
+        rank,
+        size,
+        peers: (0..size as u32)
+            .map(|pe| state.peers.get(&pe).map(Arc::clone))
+            .collect(),
+        transport: Arc::clone(&state.transport),
+        #[cfg(feature = "collectives")]
+        collectives: state.collectives.clone(),
+        heap_base: state.heap.local_base(),
+        heap_capacity: state.heap.capacity(),
+    };
+    publish_hot(hot);
     Ok(())
 }
 
 /// Return this process's PE rank, mirroring `shmem_my_pe()`.
+///
+/// Snapshot read: no lifecycle lock (see [`HotContext`]).
 pub fn my_pe() -> Result<u32> {
-    lock_state()?
-        .as_ref()
-        .map(|state| state.rank)
-        .ok_or(Error::NotInitialized)
+    with_hot(|hot| Ok(hot.rank))
 }
 
 /// Return the number of PEs in the job, mirroring `shmem_n_pes()`.
+///
+/// Snapshot read: no lifecycle lock (see [`HotContext`]).
 pub fn n_pes() -> Result<usize> {
-    lock_state()?
-        .as_ref()
-        .map(|state| state.size)
-        .ok_or(Error::NotInitialized)
+    with_hot(|hot| Ok(hot.size))
 }
 
 /// Finalize the PMIx session.
 ///
 /// Finalization is idempotent. The stored client is explicitly disconnected
 /// before the state is cleared because `pmix-rs` does not finalize on `Drop`.
+///
+/// ## Snapshot teardown and the deliberate leak
+///
+/// `finalize` FIRST takes [`HOT`] out (every hot call while it is out
+/// reports [`Error::NotInitialized`]) and then runs the fence-ordered
+/// teardown below through the lifecycle state. The taken snapshot is
+/// **restored** on the nothing-torn-down refusal paths (the held-request
+/// and AMO-drain timeouts put the state back, and the #42 contract that a
+/// refused `finalize` leaves a fully working library is preserved), and
+/// **leaked** once teardown is committed (see [`leak_hot`]). The leak is
+/// what allows lock-free hot reads: the snapshot's `Arc` clones
+/// (transport, peers, UCC runtime) keep those allocations alive until
+/// process exit, so a hot call racing the start of `finalize` still
+/// dereferences a live context.
+///
+/// What that means for teardown, resolved explicitly:
+///
+/// - Every teardown step driven by explicit FFI calls runs UNCHANGED, in the
+///   #44 order: posted-AMO ledger drain → held-request barrier → UCC
+///   runtime dropped (state's clone) → graceful endpoint close + flush →
+///   PMIx fence → heap unmap (the leaked transport keeps its UCX context
+///   alive, which the heap's deregistration needs) → PMIx disconnect.
+/// - The Drop-driven destructions (ucp_worker_destroy, ucp_cleanup, UCC
+///   context cleanup, ucp_rkey_destroy) do NOT run at finalize: the leaked
+///   snapshot holds a live `Arc` clone of each, so their refcounts never
+///   reach zero in-process. They become process-exit work. This is the
+///   accepted cost of one bounded leak per process — and it removes the
+///   entire destroy-order hazard class (a freed-worker read can no longer
+///   happen, because nothing is freed).
+/// - The endpoint-close loop below moves the `rkey`/`endpoint` fields out of
+///   the `Arc`-shared `PeerConnection` values. That is only sound because
+///   those values are never dropped afterwards: the leaked snapshot holds a
+///   clone of every peer `Arc`, so no refcount ever reaches zero and no
+///   double-free of the moved-out handles can run.
 ///
 /// ## Teardown ordering (nb-RMA requests)
 ///
@@ -229,12 +428,39 @@ pub fn n_pes() -> Result<usize> {
 /// (a single-threaded caller holding a request can never observe the count
 /// fall), `finalize` returns [`Error::Usage`] without having destroyed
 /// anything, and can be retried once the requests are dropped. Only at a
-/// zero count does teardown proceed: the state drops its fields in
-/// declaration order (peer endpoints, heap, then the transport's worker
-/// followed by its context), so `ucp_worker_destroy` always runs before
-/// `ucp_cleanup`.
+/// zero count does teardown proceed.
 pub fn finalize() -> Result<()> {
-    let mut state = lock_state()?;
+    // Detach the hot snapshot FIRST (a taken snapshot is restored on the
+    // nothing-torn-down refusal paths below, and leaked on the committed
+    // teardown — see `leak_hot`): while it is out, hot calls report
+    // NotInitialized and nothing on the per-operation path can race the
+    // teardown.
+    let mut hot = take_hot();
+    let mut state = match lock_state() {
+        Ok(state) => state,
+        Err(error) => {
+            // Lifecycle lock poisoned: a panic left the state locked. The
+            // snapshot is still valid (nothing was torn down), so put it
+            // back rather than stranding an intact state.
+            if let Some(hot) = hot.take() {
+                restore_hot(hot);
+            }
+            return Err(error);
+        }
+    };
+    // Defensive second take: if a concurrent finalize took HOT null while
+    // the concurrent init that completed before this lock was still
+    // bootstrapping, that init published a snapshot AFTER the first take —
+    // this one catches it before the state is torn down underneath it.
+    // (Lifecycle calls are externally serialized by the API contract; this
+    // closes the window anyway. Both takes returning Some is impossible —
+    // init publishes once per process — but the stale one is leaked
+    // defensively rather than dropped.)
+    match (&hot, take_hot()) {
+        (Some(_), extra) => leak_hot(extra),
+        (None, Some(fresh)) => hot = Some(fresh),
+        (None, None) => {}
+    }
     let Some(shmem_state) = state.take() else {
         return Ok(());
     };
@@ -248,8 +474,12 @@ pub fn finalize() -> Result<()> {
         .transport
         .drain_amo_ledger(None, Some(amo_deadline))
     {
-        // Nothing has been torn down: put the state back untouched and
-        // report, exactly like the held-request refusal below.
+        // Nothing has been torn down: put the state back untouched, publish
+        // the snapshot again (its endpoints and transport are fully live),
+        // and report, exactly like the held-request refusal below.
+        if let Some(hot) = hot.take() {
+            restore_hot(hot);
+        }
         *state = Some(shmem_state);
         return Err(error);
     }
@@ -261,9 +491,15 @@ pub fn finalize() -> Result<()> {
     let deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
     while outstanding.count() > 0 {
         if std::time::Instant::now() >= deadline {
-            // Nothing has been torn down yet: put the state back untouched
-            // and report the contract violation instead of racing the held
-            // requests' `MtWorker` drops against the freed context.
+            // Nothing has been torn down yet: publish the snapshot again
+            // (the state it mirrors is intact — the #42 contract that a
+            // refused finalize leaves a fully working library), put the
+            // state back untouched, and report the contract violation
+            // instead of racing the held requests' `MtWorker` drops
+            // against the freed UCX context.
+            if let Some(hot) = hot.take() {
+                restore_hot(hot);
+            }
             *state = Some(shmem_state);
             return Err(Error::Usage(
                 "finalize() called while non-blocking RMA requests are still held; \
@@ -287,13 +523,22 @@ pub fn finalize() -> Result<()> {
     //      every PE has finished closing its endpoints;
     //   4. only then destroy the worker and context; the PMIx client
     //      disconnects last.
+    //
+    // With the leaked snapshot, step 1 drops the STATE's `Arc` clone but
+    // the UCC runtime itself stays allocated until process exit (the
+    // snapshot holds a clone) — nothing touches UCC after this point (the
+    // collective entry points read the null `HOT` and report
+    // NotInitialized), so "allocated" is strictly safer than "destroyed
+    // while its endpoint handles are referenced": the use-after-close
+    // hazard step 1 exists to prevent cannot occur. Steps 2-4 run
+    // unchanged through the state's own handles.
     let mut shmem_state = shmem_state;
     // UCC holds this worker's endpoint handles (team ep params) — its
     // runtime must die before the endpoints close.
     #[cfg(feature = "collectives")]
     drop(shmem_state.collectives.take());
     shmem_state.transport.with_worker(|worker| {
-        let peers: Vec<PeerConnection> = std::mem::take(&mut shmem_state.peers)
+        let peers: Vec<Arc<PeerConnection>> = std::mem::take(&mut shmem_state.peers)
             .into_values()
             .collect();
         // In-flight close requests (OwningRequest<()>), polled below.
@@ -302,16 +547,15 @@ pub fn finalize() -> Result<()> {
             // PeerConnection implements Drop (its drop order IS the
             // invariant), so move the fields out through a ManuallyDrop:
             // the rkey is destroyed explicitly first, then the endpoint is
-            // closed gracefully; the wrapper's Drop never runs.
-            // ManuallyDrop + ptr::read: move both fields out without
-            // running PeerConnection's Drop (which exists only to pin the
-            // field order; here the order is honored manually).
+            // closed gracefully; the wrapper's Drop never runs. The
+            // Arc-shared PeerConnection VALUE is never dropped afterwards
+            // (the leaked snapshot holds a live clone of every peer Arc,
+            // so its refcount never reaches zero and the moved-from value
+            // is never re-dropped) — see `leak_hot`.
             let peer = std::mem::ManuallyDrop::new(peer);
-            let rkey =
-                unsafe { std::ptr::read(std::ptr::addr_of!((*std::ptr::from_ref(&*peer)).rkey)) };
-            let endpoint = unsafe {
-                std::ptr::read(std::ptr::addr_of!((*std::ptr::from_ref(&*peer)).endpoint))
-            };
+            let peer: &PeerConnection = &peer;
+            let rkey = unsafe { std::ptr::read(std::ptr::addr_of!(peer.rkey)) };
+            let endpoint = unsafe { std::ptr::read(std::ptr::addr_of!(peer.endpoint)) };
             drop(rkey);
             match endpoint.close(worker, ucx_sys::ep::CloseMode::Flush) {
                 Ok(ucx_sys::Completion::Immediate(())) => {} // closed inline
@@ -367,20 +611,32 @@ pub fn finalize() -> Result<()> {
             })
         });
     if let Err(error) = fenced {
+        // The endpoints are already closed here, so the snapshot is NOT
+        // published again — new hot traffic against closed endpoints is
+        // refused with NotInitialized (strictly safer than serving the
+        // closed-endpoint state). The state goes back for the retried
+        // finalize, which is the only caller that can still use it.
+        leak_hot(hot.take());
         state.replace(shmem_state);
         return Err(error);
     }
 
+    // Teardown is committed from here: leak the snapshot (see `leak_hot`).
+    // Its `Arc` clones keep the worker/context/UCC runtime/peer handle
+    // structs allocated until process exit; the Drop-driven destructions
+    // below consequently become process-exit work, while every FFI-driven
+    // teardown step still runs, in the #44 order.
+    leak_hot(hot.take());
+
     // Dismantle in explicit order: heap (registered segments need the live
-    // context), then the transport (worker before context), then the PMIx
-    // client.
+    // context — which the leaked snapshot's transport Arc keeps alive), then
+    // the transport clones (whose Drop-driven destruction is deferred to
+    // process exit by the leak — see `leak_hot`), then the PMIx client.
     let crate::init::ShmemState {
         peers,
         heap,
         transport,
         client,
-        rank: _,
-        size: _,
         peer_rkeys,
         ..
     } = shmem_state;
@@ -420,6 +676,55 @@ mod tests {
         finalize().expect("PMIx finalize");
     }
 
+    /// Run under a PMIx DVM: after `finalize`, every hot-path call must
+    /// report `NotInitialized` through the detached (null) snapshot — the
+    /// lock the hot path no longer takes means the snapshot's absence is the
+    /// ONLY thing standing between a post-finalize call and freed UCX
+    /// handles, so this is the contract that must hold.
+    #[test]
+    #[ignore = "requires a live PMIx server / PRRTE DVM"]
+    fn dvm_hot_calls_fail_after_finalize() {
+        init().expect("PMIx init");
+        finalize().expect("PMIx finalize");
+        // Identity queries.
+        assert!(matches!(my_pe(), Err(Error::NotInitialized)));
+        assert!(matches!(n_pes(), Err(Error::NotInitialized)));
+        // RMA / AMO / completion paths.
+        assert!(matches!(crate::rma::quiet(), Err(Error::NotInitialized)));
+        assert!(matches!(
+            crate::rma::quiet_pe(0),
+            Err(Error::NotInitialized)
+        ));
+        assert!(matches!(crate::rma::fence(), Err(Error::NotInitialized)));
+        assert!(matches!(
+            crate::rma::putmem(0, &[0u8; 8], 0),
+            Err(Error::NotInitialized)
+        ));
+        assert!(matches!(
+            crate::rma::getmem(0, 0, 8),
+            Err(Error::NotInitialized)
+        ));
+        assert!(matches!(
+            crate::rma::atomic_add::<u64>(0, 0, 1),
+            Err(Error::NotInitialized)
+        ));
+        assert!(matches!(
+            crate::rma::atomic_add_post::<u64>(0, 0, 1),
+            Err(Error::NotInitialized)
+        ));
+        // Symheap read helpers.
+        assert!(matches!(
+            crate::symheap::heap_base(),
+            Err(Error::NotInitialized)
+        ));
+        assert!(matches!(
+            crate::symheap::malloc_local_ptr(crate::symheap::SymPtr(usize::MAX)),
+            Err(Error::NotInitialized)
+        ));
+        // A second finalize stays a no-op.
+        finalize().expect("repeated finalize is a no-op");
+    }
+
     /// Run under a PMIx DVM with `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx` exported
     /// to every PE (for example,
     /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx prterun -n 2 --output ... cargo test -- --ignored dvm_ucx_allocated`):
@@ -436,7 +741,7 @@ mod tests {
         // Local write pointer into the UCX-allocated segment (gups-style
         // direct local update).
         let local = crate::symheap::malloc_local_ptr(ptr).expect("local pointer");
-        unsafe { (local as *mut u64).write(pe as u64) };
+        unsafe { (local as *mut u64).write(pe as u64) }
         // Cross-PE roundtrip through the allocated segments: put my marker
         // into the peer's slot, complete it, read it back.
         let peer = (pe + 1) % n;

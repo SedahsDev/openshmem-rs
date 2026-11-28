@@ -89,21 +89,36 @@ impl PeerConnection {
 
 // SAFETY: `Ep` and `RemoteKey` contain raw UCX handles and are intentionally
 // `!Send`. A `PeerConnection` is constructed only by `handshake` and is kept
-// in the private `ShmemState`; every access to that state, including the
-// eventual drop of these handles, is serialized by `STATE`. `ShmemState`
-// declares peers before the heap and transport, so endpoints and rkeys are
-// destroyed while their UCX worker/context are still alive; the heap then
-// unmaps while the context remains alive. No handle is moved or accessed
-// concurrently with another thread while live. `Send` is required because
-// the process-global `OnceLock<Mutex<Option<ShmemState>>>` owns the state and
-// may move it between the initializing and finalizing threads. There is no
-// safe alternative that preserves ownership of these opaque UCX handles and
-// the OpenSHMEM process-global lifecycle.
+// in the private `ShmemState` (and `Arc`-shared with the immutable
+// `HotContext` snapshot, which is why `Sync` is required below); every
+// access to those shared references — all RMA/AMO traffic, and the eventual
+// drop of these handles — is serialized by the UCX worker lock (`with_worker`)
+// together with the crate's externally-serialized-call threading contract
+// (see `crate::init`'s module docs). `ShmemState` declares peers before the
+// heap and transport, so endpoints and rkeys are destroyed while their UCX
+// worker/context are still alive; the heap then unmaps while the context
+// remains alive. No handle is moved or accessed concurrently with another
+// thread while live. `Send` is required because the shared state may move
+// between the initializing and finalizing threads. There is no safe
+// alternative that preserves ownership of these opaque UCX handles and the
+// OpenSHMEM process-global lifecycle.
 unsafe impl Send for PeerConnection {}
+
+// SAFETY: sharing a `&PeerConnection` across threads is sound under the
+// same two invariants that make the `Send` impl above sound: (1) the crate's
+// API is externally serialized per PE (SHMEM's threading model — see the
+// module docs in `crate::init`), and (2) every touch of the `endpoint` and
+// `rkey` handles happens inside a `with_worker` closure, serialized by the
+// UCX worker's mutex. `Sync` is needed because the `HotContext` snapshot
+// `Arc`-shares the peer table for lock-free hot-path reads.
+unsafe impl Sync for PeerConnection {}
 
 pub struct Bootstrap {
     pub peer_rkeys: PeerRkeys,
-    pub peers: BTreeMap<u32, PeerConnection>,
+    /// `Arc`-shared with the `HotContext` snapshot: the same live
+    /// `PeerConnection` objects (a UCX endpoint/rkey pair cannot have a
+    /// second owner), shared for lock-free dense-peer reads.
+    pub peers: BTreeMap<u32, std::sync::Arc<PeerConnection>>,
 }
 
 fn pmix_error(status: i32) -> Error {
@@ -201,7 +216,10 @@ pub fn handshake(
         let remote_address = RemoteWorkerAddress::new(address);
         let endpoint = transport.create_endpoint(&remote_address)?;
         peer_rkeys.insert(pe, heap_base, rkey_bytes.clone());
-        peers.insert(pe, PeerConnection::new(endpoint, &rkey_bytes, heap_base)?);
+        peers.insert(
+            pe,
+            std::sync::Arc::new(PeerConnection::new(endpoint, &rkey_bytes, heap_base)?),
+        );
     }
     Ok(Bootstrap { peer_rkeys, peers })
 }
