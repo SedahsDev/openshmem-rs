@@ -90,6 +90,26 @@ pub(crate) struct ShmemState {
     peer_rkeys: crate::symheap::PeerRkeys,
 }
 
+// SAFETY (the consumer-boundary assertion for Single mode): ucx-rs's
+// `StWorker` is deliberately `!Send + !Sync` — a Single-mode UCX worker is
+// master-thread-only with no internal locking, so the HANDLE cannot make
+// thread-safety promises. THIS crate owns the contract instead: openshmem
+// documents a SHMEM_THREAD_SINGLE surface — every library interaction
+// (posts, gets, quiet, request test/drop, barrier, finalize) happens on one
+// thread per PE, externally serialized by the caller. Under that contract
+// `ShmemState` (and the `Arc`-shared transport/peers inside it) is never
+// touched from two threads at once, so moving the raw pointers across
+// threads is sound. The static `STATE` below requires `Send` of
+// `ShmemState` for `Mutex<ShmemState>: Sync`; this impl is that assertion.
+// If a multi-threaded surface is ever added, every one of these impls and
+// the Single-mode request must be re-audited.
+unsafe impl Send for ShmemState {}
+// SAFETY: `&ShmemState` is never handed out across threads — the static
+// wraps it in a `Mutex` and the only cross-thread type boundary it feeds
+// is `OnceLock`'s interior `Sync` requirement. All actual use stays on the
+// PE's single thread per the SHMEM_THREAD_SINGLE contract above.
+unsafe impl Sync for ShmemState {}
+
 /// Everything the post-init API surface needs, immutable until `finalize`.
 ///
 /// Published at the END of [`init`] (after bootstrap and — under the

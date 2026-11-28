@@ -160,17 +160,29 @@ pub struct UcxTransport {
     outstanding: Arc<OutstandingRequests>,
 }
 
-// SAFETY: `UcxTransport` is `Sync` because every field is `Send`/`Sync` by
-// construction (`StWorker` carries ucx-rs's contract-justified
-// `unsafe impl Send + Sync` — valid precisely under the single-thread
-// contract above — and `Context` carries its own audited impls), and because
-// the crate's API is externally serialized per PE (SHMEM's model): no field
-// is accessed concurrently while live. Under the previous `Serialized` mode
-// this audit leaned on the worker mutex; Single mode removes that mutex, so
-// the justification is now the contract alone. `Sync` is required because
-// the immutable `HotContext` snapshot shares this transport behind an `Arc`
-// for lock-free hot-path reads (see `crate::init`).
+// SAFETY (the consumer-boundary assertion): ucx-rs's `StWorker` is
+// DELIBERATELY `!Send + !Sync` — Single-mode workers are master-thread-only
+// with no internal locking, so the handle itself cannot promise thread
+// safety. THIS impl is where the contract gets asserted instead:
+// openshmem's documented surface is SHMEM_THREAD_SINGLE — every library
+// interaction on one thread per PE, externally serialized by the caller —
+// so no field of this transport is ever accessed concurrently while live,
+// and the raw UCX pointers inside `StWorker`/`Context` are sound to hold
+// here. Under the previous `Serialized` mode this audit leaned on the
+// worker mutex; Single mode removes that mutex, so the justification is
+// now this contract alone, asserted at the crate boundary (see the
+// matching `ShmemState` impls in `crate::init`). `Sync` is required
+// because the immutable `HotContext` snapshot shares this transport behind
+// an `Arc` for lock-free hot-path reads (see `crate::init`).
 unsafe impl Sync for UcxTransport {}
+// SAFETY: `Send` is the same assertion as `Sync` above, read for moves:
+// a `UcxTransport` (and the `Arc`s that share it — `ShmemState`, the
+// `HotContext` snapshot, every held nb request) only ever moves within
+// the PE's single thread under the SHMEM_THREAD_SINGLE contract; the
+// fields' raw UCX pointers are not touched from any other thread. This
+// impl also restores `Send`+`Sync` for `Arc<UcxTransport>` (auto-derived
+// from `Send + Sync`), which the `HotContext` static requires.
+unsafe impl Send for UcxTransport {}
 
 impl UcxTransport {
     /// Borrow the UCX context for registration and key packing.
