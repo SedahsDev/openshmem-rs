@@ -882,6 +882,27 @@ pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
     })
 }
 
+/// A teardown-ledger slot released by its own `Drop`.
+///
+/// Stored as the **last** field of a non-blocking request (declared after
+/// `worker`), so the drop order is: the in-flight fail-safe (in
+/// `Drop::drop`, while the worker is alive), then the request's `MtWorker`
+/// clone is destroyed, and only then does the slot release. A zero ledger
+/// count therefore guarantees that no request worker clone can outlive the
+/// UCX context — the invariant `crate::init::finalize`'s drain relies on.
+/// (Releasing inside `Drop::drop` instead would publish count == 0 while
+/// the clone is still in the field: a concurrent finalize would tear the
+/// context down and the field drop would then run `ucp_worker_destroy` on
+/// freed memory.)
+#[derive(Debug)]
+struct LedgerSlot(Arc<OutstandingRequests>);
+
+impl Drop for LedgerSlot {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 /// A posted non-blocking `putmem`, owning its in-flight source buffer.
 ///
 /// Posted by [`putmem_nb`]. The request holds four things:
@@ -928,8 +949,12 @@ pub struct PutmemRequest {
     buffer: Vec<u8>,
     /// Co-owns the UCX worker; every request-handle use runs through this.
     worker: ucx_sys::worker::MtWorker,
-    /// Teardown ledger clone; released in `Drop` (see [`OutstandingRequests`]).
-    outstanding: Arc<OutstandingRequests>,
+    /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field
+    /// drop (declaration order), so a zero count means every request
+    /// worker clone is gone (see [`LedgerSlot`]). Never read directly —
+    /// the field exists for its drop side effect.
+    #[allow(dead_code)]
+    outstanding: LedgerSlot,
 }
 
 impl PutmemRequest {
@@ -948,7 +973,7 @@ impl PutmemRequest {
             request,
             buffer,
             worker,
-            outstanding,
+            outstanding: LedgerSlot(outstanding),
         }
     }
 
@@ -987,10 +1012,11 @@ impl Drop for PutmemRequest {
     /// the worker lock**. This is the path a panic during [`Self::wait`]
     /// unwinds into.
     fn drop(&mut self) {
-        // Release the teardown ledger first, unconditionally: every drop
-        // path (completed, empty short-circuit, and the in-flight fail-safe
-        // below) lets finalize's drain observe this worker clone gone.
-        self.outstanding.release();
+        // The ledger slot is NOT released here: it lives in the
+        // `outstanding` field, whose own Drop runs after `worker`'s field
+        // drop (declaration order). Releasing here would publish count == 0
+        // while this request's worker clone is still alive, and a concurrent
+        // finalize would tear the context down before the clone dies.
         let Some(request) = self.request.take() else {
             return;
         };
@@ -1039,8 +1065,12 @@ pub struct GetmemRequest {
     data: Option<Vec<u8>>,
     /// Co-owns the UCX worker; every request-handle use runs through this.
     worker: ucx_sys::worker::MtWorker,
-    /// Teardown ledger clone; released in `Drop` (see [`OutstandingRequests`]).
-    outstanding: Arc<OutstandingRequests>,
+    /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field
+    /// drop (declaration order), so a zero count means every request
+    /// worker clone is gone (see [`LedgerSlot`]). Never read directly —
+    /// the field exists for its drop side effect.
+    #[allow(dead_code)]
+    outstanding: LedgerSlot,
 }
 
 impl GetmemRequest {
@@ -1061,7 +1091,7 @@ impl GetmemRequest {
             buffer,
             data,
             worker,
-            outstanding,
+            outstanding: LedgerSlot(outstanding),
         }
     }
 
@@ -1114,9 +1144,8 @@ impl Drop for GetmemRequest {
     /// worker lock — cancel, bounded progress, leak request and buffer on
     /// timeout.
     fn drop(&mut self) {
-        // Release the teardown ledger first, unconditionally (as
-        // `PutmemRequest::drop`).
-        self.outstanding.release();
+        // Ledger slot releases via its own field Drop, after the worker
+        // clone dies — as `PutmemRequest::drop` (see `LedgerSlot`).
         let Some(request) = self.request.take() else {
             return;
         };

@@ -224,9 +224,11 @@ fn team_size(runtime: &Runtime) -> Result<usize> {
 ///
 /// * gather: `src` = per-rank contribution, `dst` = total
 ///   (`ucc_tl_ucp_gather_knomial_init_common` patterns off `src * size`).
-/// * scatter: `src` = total, `dst` = per-rank block (the segment math in
-///   `ucc_tl_ucp_scatter_knomial.c` is driven by `src.info.count` on every
-///   rank).
+/// * scatter: implemented as **broadcast + per-PE uniform-block slice**
+///   (`broadcast_counts`): UCC 1.9.0's tl/ucp `coll_init` has no
+///   `UCC_COLL_TYPE_SCATTER` case, and native ScatterV is not expressible
+///   through ucc-rs's builder (the `info`/`info_v` union aliasing — see
+///   `scatter`'s rustdoc). Do NOT "fix" this back onto a SCATTER post.
 /// * alltoall: `src` = `dst` = total (`ucc_tl_ucp_alltoall_bruck.c` uses
 ///   `count / team_size` for the per-peer block).
 /// * reduce-scatter: `src` = total, `dst` = per-rank block.
@@ -1556,9 +1558,11 @@ mod tests {
         let collected = collect_request.result::<u8>().unwrap();
         assert_eq!(collected.len(), n);
         assert_eq!(collected, (0..n).map(|pe| pe as u8 + 1).collect::<Vec<_>>());
-        // finalize() requires every nb request to be dropped first: a live
-        // request co-owns the UCX worker, and finalize tears the transport
-        // (worker, then context) down — see `finalize`'s documentation.
+        // finalize() requires nb requests to be dropped first — for the
+        // nb-RMA types this is a hard ownership rule (MtWorker clones);
+        // CollectiveRequest itself holds only an Rc team/context, but we
+        // drop it before finalize anyway for deterministic teardown order
+        // (see `finalize`'s documentation for the real contract).
         drop(barrier_request);
         drop(broadcast_request);
         drop(reduce_request);

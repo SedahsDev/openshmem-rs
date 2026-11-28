@@ -216,7 +216,9 @@ pub fn n_pes() -> Result<usize> {
 /// `uct_mm_iface_query`).
 ///
 /// The contract is therefore explicit: **all non-blocking RMA requests must
-/// be dropped or completed before `finalize` is called.** Before tearing
+/// be dropped before `finalize` is called** (a completed-but-still-held
+/// request still owns its worker clone — `wait()`/`test()` do not release
+/// it). Before tearing
 /// anything down, `finalize` waits (bounded, see
 /// `FINALIZE_REQUEST_DRAIN_TIMEOUT`) for the transport's outstanding-request
 /// ledger to drain — a request dropped concurrently by another thread is
@@ -247,7 +249,7 @@ pub fn finalize() -> Result<()> {
             *state = Some(shmem_state);
             return Err(Error::Usage(
                 "finalize() called while non-blocking RMA requests are still held; \
-                 drop or complete them first",
+                 drop them first",
             ));
         }
         std::thread::sleep(FINALIZE_REQUEST_DRAIN_POLL);
