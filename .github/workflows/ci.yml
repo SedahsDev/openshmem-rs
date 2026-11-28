@@ -6,6 +6,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Some hosted runners expose a Mellanox/RDMA device whose verbs calls fail
+  # (`ibv_create_srq() failed: Operation not supported`), making every UCX
+  # worker creation fail with UCS_ERR_IO_ERROR — a runner-dependent flake
+  # that killed whole test jobs at random (observed on this repo's
+  # collectives job). The tests only need self/shm/tcp, so exclude the ib
+  # transports — the same guard ucx-rs's ci.yml uses.
+  UCX_TLS: "^ib"
   # OpenPMIx 5.0.7 — pmix-rs main requires PMIx >= 5 and Ubuntu 24.04's
   # libpmix-dev is 4.x, so every job that compiles the pmix path builds
   # OpenPMIx from source (mirrors pmix-rs's own ci.yml, cached).
