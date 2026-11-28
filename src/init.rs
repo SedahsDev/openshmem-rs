@@ -79,20 +79,13 @@ pub fn init() -> Result<()> {
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
-    let transport = match UcxTransport::new(1) {
-        Ok(transport) => transport,
-        Err(error) => {
-            let _ = client.disconnect(None);
-            return Err(error);
-        }
-    };
-    let heap = match SymHeap::new(&transport) {
-        Ok(heap) => heap,
-        Err(error) => {
-            let _ = client.disconnect(None);
-            return Err(error);
-        }
-    };
+    // The job size is read before the transport is created so the UCX context
+    // can be sized for the job: `estimated_num_eps` is a sizing hint UCX uses
+    // for resource planning, and it is fed `n_pes - 1` (the number of peers
+    // this PE will create endpoints for; clamped to >= 1 for single-PE jobs
+    // where the hint would otherwise be 0 and no more informative than 1).
+    // This was previously hardcoded to 1, which under-provisioned the
+    // endpoint estimate on multi-PE jobs.
     let size = (|| {
         let wildcard = client.proc_with_nspace(RANK_WILDCARD).ok()?;
         get_value(&wildcard, pmix::JOB_SIZE, None)
@@ -109,6 +102,21 @@ pub fn init() -> Result<()> {
         return Err(Error::Internal(
             "PMIx job size unavailable and PMIX_SIZE is not set to a valid value",
         ));
+    };
+    let estimated_num_eps = size.saturating_sub(1).max(1);
+    let transport = match UcxTransport::new(estimated_num_eps) {
+        Ok(transport) => transport,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+    let heap = match SymHeap::new(&transport) {
+        Ok(heap) => heap,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
     };
 
     let bootstrap = match handshake(&client, &transport, &heap, size) {
