@@ -9,10 +9,14 @@ env:
   # Some hosted runners expose a Mellanox/RDMA device whose verbs calls fail
   # (`ibv_create_srq() failed: Operation not supported`), making every UCX
   # worker creation fail with UCS_ERR_IO_ERROR — a runner-dependent flake
-  # that killed whole test jobs at random (observed on this repo's
-  # collectives job). The tests only need self/shm/tcp, so exclude the ib
-  # transports — the same guard ucx-rs's ci.yml uses.
-  UCX_TLS: "^ib"
+  # that kills whole test jobs at random (observed twice on this PR: each
+  # duplicate CI run had one job land on a bad runner while the same commit
+  # passed the same job elsewhere). `UCX_TLS=^ib` (ucx-rs's guard, against
+  # its UCX 1.20 build) did NOT stop the ib iface creation under Ubuntu
+  # 24.04's libucx 1.16, so select the transports POSITIVELY: the CI tests
+  # are loopback/self-only (DVM tests are ignored without a PMIx server),
+  # so self,sm,tcp is everything they can use.
+  UCX_TLS: "self,sm,tcp"
   # OpenPMIx 5.0.7 — pmix-rs main requires PMIx >= 5 and Ubuntu 24.04's
   # libpmix-dev is 4.x, so every job that compiles the pmix path builds
   # OpenPMIx from source (mirrors pmix-rs's own ci.yml, cached).
