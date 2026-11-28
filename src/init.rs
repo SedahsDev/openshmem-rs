@@ -29,8 +29,12 @@ pub(crate) struct ShmemState {
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<crate::coll::Runtime>,
     client: PmixClient,
-    rank: u32,
-    size: usize,
+    /// This PE's rank. `pub(crate)`: coll entry points run inside
+    /// `with_state` and cannot call the free `my_pe()` (the state mutex is
+    /// not reentrant).
+    pub(crate) rank: u32,
+    /// Job size; see `rank` for why this is `pub(crate)`.
+    pub(crate) size: usize,
     #[allow(dead_code)]
     peer_rkeys: crate::symheap::PeerRkeys,
 }
