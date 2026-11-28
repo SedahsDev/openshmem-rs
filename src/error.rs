@@ -16,13 +16,13 @@ pub enum Error {
     #[cfg(feature = "collectives")]
     Ucc(ucc::UccStatus),
     /// A programming error local to this crate.
-        Usage(&'static str),
+    Usage(&'static str),
     /// The library is not initialized.
     NotInitialized,
     /// The library has already been initialized.
     AlreadyInitialized,
     /// A status that cannot represent an operation failure was returned as an error.
-        Internal(&'static str),
+    Internal(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -75,7 +75,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,11 +88,9 @@ mod tests {
 
     #[test]
     fn ucx_error_converts_and_displays_status_code() {
-        use ucx_sys::ucs_status_t;
-        let status = Status(ucs_status_t::UCS_ERR_INVALID_PARAM);
+        let status = ucx_sys::Status::INVALID_PARAM;
         let error = Error::from(status);
         assert!(matches!(&error, Error::Ucx(_)));
         assert!(error.to_string().contains("ucx error"));
     }
 }
-

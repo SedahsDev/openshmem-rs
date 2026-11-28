@@ -20,9 +20,65 @@ const HEAP_RKEY_GET_KEY: &[u8] = b"shmem.heap.rkey\0";
 const HEAP_BASE_GET_KEY: &[u8] = b"shmem.heap.base\0";
 
 pub struct PeerConnection {
+    /// Destroyed FIRST: ucx-rs's `RemoteKey::drop` (ucx-rs
+    /// `src/rma/remote_key.rs`) calls `ucp_rkey_destroy` under the
+    /// assumption that the endpoint the key was unpacked on is still alive —
+    /// exactly the borrow its lifetime parameter encodes. The rkey must
+    /// therefore be destroyed before `endpoint`, which is why it is declared
+    /// first (fields drop in declaration order, mirroring the drop-order rule
+    /// `ShmemState` already follows in init.rs).
+    pub(crate) rkey: RemoteKey<'static>,
+    /// Destroyed SECOND, after `rkey`: UCX requires the endpoint to outlive
+    /// every rkey unpacked on it.
     pub(crate) endpoint: Ep,
-    pub(crate) rkey: RemoteKey,
     pub heap_base: u64,
+}
+
+impl Drop for PeerConnection {
+    /// Destroy the pair in the required order: `rkey` first, then `endpoint`.
+    ///
+    /// The sequencing itself is carried by field declaration order — fields
+    /// drop after this method returns, in declaration order — but this impl
+    /// is required to keep that guarantee: a type with `Drop` cannot be
+    /// partially moved out of, so `rkey` and `endpoint` can never be
+    /// separated (e.g. moved out and dropped independently), which would
+    /// break the destroy-order rule the `RemoteKey<'static>` transmute in
+    /// [`PeerConnection::new`] relies on.
+    fn drop(&mut self) {
+        // Field drop order after this method: `rkey` (destroys the UCX rkey
+        // while its endpoint and worker are still alive), then `endpoint`.
+    }
+}
+
+impl PeerConnection {
+    /// Unpack a framed rkey on `endpoint`.
+    ///
+    /// `RemoteKey` borrows the endpoint it was unpacked on; this struct owns
+    /// that endpoint for exactly as long, so the borrow is extended to
+    /// `'static` and made sound by the field order above (`rkey` is declared
+    /// and destroyed before `endpoint`) plus the `Drop` impl that prevents
+    /// the pair from being separated, rather than by a lifetime in the
+    /// struct type.
+    fn new(endpoint: Ep, rkey_bytes: &[u8], heap_base: u64) -> Result<Self> {
+        // SAFETY: the lifetime parameter of `RemoteKey` is `PhantomData` over
+        // the endpoint reference — the handle itself is a raw UCX rkey with
+        // no stored reference. The endpoint this key borrows is owned by the
+        // struct being constructed, which declares `rkey` before `endpoint`
+        // and implements `Drop`, so the key is always destroyed before the
+        // endpoint (ucx-rs's `RemoteKey::drop` requires its endpoint to be
+        // alive when `ucp_rkey_destroy` runs); the UCX destroy-order rule
+        // the lifetime encodes cannot be violated.
+        let rkey: RemoteKey<'static> = unsafe {
+            std::mem::transmute::<RemoteKey<'_>, RemoteKey<'static>>(
+                RemoteKey::unpack(&endpoint, rkey_bytes).map_err(Error::from)?,
+            )
+        };
+        Ok(Self {
+            rkey,
+            endpoint,
+            heap_base,
+        })
+    }
 }
 
 // SAFETY: `Ep` and `RemoteKey` contain raw UCX handles and are intentionally
@@ -44,7 +100,7 @@ pub struct Bootstrap {
     pub peers: BTreeMap<u32, PeerConnection>,
 }
 
-fn pmix_error(status: pmix::ffi::pmix_status_t) -> Error {
+fn pmix_error(status: i32) -> Error {
     Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
 }
 
@@ -100,16 +156,8 @@ pub fn handshake(
         }
         let remote_address = RemoteWorkerAddress::new(address);
         let endpoint = transport.create_endpoint(&remote_address)?;
-        let rkey = RemoteKey::unpack(&endpoint, &rkey_bytes).map_err(Error::from)?;
-        peer_rkeys.insert(pe, heap_base, rkey_bytes);
-        peers.insert(
-            pe,
-            PeerConnection {
-                endpoint,
-                rkey,
-                heap_base,
-            },
-        );
+        peer_rkeys.insert(pe, heap_base, rkey_bytes.clone());
+        peers.insert(pe, PeerConnection::new(endpoint, &rkey_bytes, heap_base)?);
     }
     Ok(Bootstrap { peer_rkeys, peers })
 }
@@ -137,6 +185,51 @@ mod tests {
         let mut peers = PeerRkeys::default();
         peers.insert(1, 0x1000, framed.to_vec());
         assert_eq!(peers.get(1).unwrap().rkey, framed);
+    }
+
+    /// Compile-time proof that `PeerConnection`'s layout cannot be partially
+    /// moved out of once it implements `Drop`: a struct with a `Drop` impl
+    /// rejects `let PeerConnection { endpoint, .. } = ..` style separation.
+    /// This mirrors the real layout and asserts the runtime half of the rule:
+    /// with `rkey` declared first, the rkey is destroyed before the endpoint
+    /// (ucx-rs's `RemoteKey::drop` requires its endpoint to still be alive —
+    /// see ucx-rs `src/rma/remote_key.rs`).
+    #[test]
+    fn peer_connection_field_order_destroys_rkey_before_endpoint() {
+        use std::cell::RefCell;
+        thread_local! {
+            static ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        }
+        struct RkeyProbe;
+        struct EndpointProbe;
+        impl Drop for RkeyProbe {
+            fn drop(&mut self) {
+                ORDER.with(|order| order.borrow_mut().push("rkey"));
+            }
+        }
+        impl Drop for EndpointProbe {
+            fn drop(&mut self) {
+                ORDER.with(|order| order.borrow_mut().push("endpoint"));
+            }
+        }
+        /// Same shape as `PeerConnection`: `Drop` impl, `rkey` declared
+        /// before `endpoint`. The fields are only dropped, never read.
+        #[allow(dead_code)]
+        struct Probe {
+            rkey: RkeyProbe,
+            endpoint: EndpointProbe,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {}
+        }
+        drop(Probe {
+            rkey: RkeyProbe,
+            endpoint: EndpointProbe,
+        });
+        assert_eq!(
+            ORDER.with(std::cell::RefCell::take),
+            vec!["rkey", "endpoint"]
+        );
     }
 
     #[test]

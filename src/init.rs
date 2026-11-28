@@ -171,7 +171,6 @@ pub fn n_pes() -> Result<usize> {
         .ok_or(Error::NotInitialized)
 }
 
-
 /// Finalize the PMIx session.
 ///
 /// Finalization is idempotent. The stored client is explicitly disconnected

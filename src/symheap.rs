@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn allocator_alignment_distinct_and_reuses_freed_space() {
         let transport = UcxTransport::new(1).unwrap();
-        let mut heap = SymHeap::with_size(&transport.context(), 128).unwrap();
+        let mut heap = SymHeap::with_size(transport.context(), 128).unwrap();
         let a = heap.malloc(1).unwrap();
         let b = heap.malloc(8).unwrap();
         assert_eq!(a.0 % ALIGNMENT, 0);
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn frees_allocation_at_end_of_multimegabyte_heap() {
         let transport = UcxTransport::new(1).unwrap();
-        let mut heap = SymHeap::with_size(&transport.context(), 2 * 1024 * 1024).unwrap();
+        let mut heap = SymHeap::with_size(transport.context(), 2 * 1024 * 1024).unwrap();
         let capacity = heap.capacity();
         let _prefix = heap.malloc(capacity - ALIGNMENT).unwrap();
         let tail = heap.malloc(ALIGNMENT).unwrap();
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn registration_and_rkey_pack_succeed() {
         let transport = UcxTransport::new(1).unwrap();
-        let heap = SymHeap::with_size(&transport.context(), 4096).unwrap();
+        let heap = SymHeap::with_size(transport.context(), 4096).unwrap();
         assert_ne!(heap.local_base(), 0);
         assert!(!heap.packed_rkey().is_empty());
     }
