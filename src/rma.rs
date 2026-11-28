@@ -34,9 +34,8 @@
 use ucx_sys::context;
 use ucx_sys::context::Context;
 use ucx_sys::ep;
-use ucx_sys::ucs_thread_mode_t;
 use ucx_sys::worker::{MtWorker, RemoteWorkerAddress};
-use ucx_sys::{Request, RequestParamBuilder};
+use ucx_sys::{Completion, RequestParamBuilder};
 
 use crate::error::{Error, Result};
 
@@ -87,7 +86,7 @@ impl UcxTransport {
         drop(config);
 
         let worker_params = ucx_sys::worker::ParamsBuilder::new()
-            .thread_mode(ucs_thread_mode_t::UCS_THREAD_MODE_SERIALIZED)
+            .thread_mode(ucx_sys::ThreadMode::Serialized)
             .build();
         let worker = context.worker_create(&worker_params).map_err(Error::from)?;
         let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
@@ -133,19 +132,40 @@ impl UcxTransport {
             .map_err(Error::from)
     }
 
-    /// Wait for a request until UCX reports completion.
+    /// Post an ownership-transferring UCX operation and drive it to completion
+    /// while holding the worker serialization lock.
     ///
-    /// The binding's helper has a fixed one-million-round budget. RMA
-    /// operations can legitimately need more progress rounds for large
-    /// transfers, so this wrapper retries that helper while it reports an
-    /// incomplete request instead of treating the budget as a timeout.
-    pub(crate) fn wait_request(&self, request: &Request) -> Result<()> {
-        loop {
-            match self.worker.wait_request(request).map_err(Error::from)? {
-                true => return Ok(()),
-                false => continue,
+    /// Current ucx-rs has no single-request wait: an operation hands back a
+    /// [`Completion`] whose pending arm owns the data, and the caller
+    /// progresses the worker and polls `try_complete`. The closure receives
+    /// the locked [`ucx_sys::worker::Worker`] (its borrow is what keeps the
+    /// owning request from outliving the worker), so posting and completion
+    /// happen inside one `with_worker` critical section. The loop is
+    /// unbounded, like the previous `wait_request` retry wrapper: RMA
+    /// completion is guaranteed once the peer endpoint is healthy.
+    pub(crate) fn drive_owned<D>(
+        &self,
+        post: impl for<'w> FnOnce(
+            &'w ucx_sys::worker::Worker,
+        ) -> std::result::Result<
+            Completion<D, ucx_sys::OwningRequest<'w, D>>,
+            ucx_sys::Status,
+        >,
+    ) -> Result<D> {
+        self.worker.with_worker(|worker| {
+            let mut request = match post(worker).map_err(Error::from)? {
+                Completion::Immediate(data) => return Ok(data),
+                Completion::Pending(request) => request,
+            };
+            loop {
+                worker.progress();
+                match request.try_complete() {
+                    Ok(Ok(data)) => return Ok(data),
+                    Ok(Err(failed)) => return Err(Error::from(failed.status)),
+                    Err(still) => request = still,
+                }
             }
-        }
+        })
     }
 
     /// Borrow the underlying worker while holding its serialization lock.
@@ -185,39 +205,37 @@ mod tests {
             .expect("pack heap rkey");
         let endpoint = transport.loopback_endpoint().expect("self endpoint");
         let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
+        // NO_IMM_CMPL defers the operation so the test exercises the pending
+        // completion path, not UCX's inline short-put fast path.
         let params = RequestParamBuilder::new().no_imm_cmpl().build();
-        let source = b"loopback RMA";
-        let mut destination = vec![0_u8; source.len()];
+        let source = b"loopback RMA".to_vec();
+        let target_addr = target.as_ptr() as u64;
 
-        if let Some(request) = endpoint
-            .rma_put(source, target.as_mut_ptr() as u64, &rkey, &params)
-            .expect("loopback put")
-        {
-            transport.wait_request(&request).expect("put completion");
-            request.free();
-        }
+        transport
+            .drive_owned(|worker| {
+                endpoint.rma_put(worker, source.clone(), target_addr, &rkey, &params)
+            })
+            .expect("loopback put");
         transport.fence().expect("ordering fence");
-        if let Some(request) = endpoint
-            .rma_put(source, target.as_mut_ptr() as u64, &rkey, &params)
-            .expect("second loopback put")
-        {
-            transport
-                .wait_request(&request)
-                .expect("second put completion");
-            request.free();
-        }
-        let flush_params = RequestParamBuilder::new().build();
-        if let Some(request) = endpoint.flush(&flush_params).expect("endpoint flush") {
-            transport.wait_request(&request).expect("flush completion");
-            request.free();
-        }
-        if let Some(request) = endpoint
-            .rma_get(&mut destination, target.as_mut_ptr() as u64, &rkey, &params)
-            .expect("loopback get")
-        {
-            transport.wait_request(&request).expect("get completion");
-            request.free();
-        }
+        transport
+            .drive_owned(|worker| {
+                endpoint.rma_put(worker, source.clone(), target_addr, &rkey, &params)
+            })
+            .expect("second loopback put");
+        transport
+            .drive_owned(|worker| endpoint.flush(worker, &params))
+            .expect("endpoint flush");
+        let destination = transport
+            .drive_owned(|worker| {
+                endpoint.rma_get(
+                    worker,
+                    vec![0_u8; source.len()],
+                    target_addr,
+                    &rkey,
+                    &params,
+                )
+            })
+            .expect("loopback get");
 
         assert_eq!(destination, source);
     }
@@ -306,9 +324,10 @@ fn peer_and_address(
 
 /// Put raw bytes in the destination PE's symmetric heap.
 ///
-/// UCX may return an asynchronous request. This safe wrapper waits for that
-/// request before returning, because the source is borrowed; future `quiet`
-/// support can provide deferred OpenSHMEM completion for owned buffers.
+/// UCX may defer the transfer. The ucx-rs owned-RMA API takes ownership of
+/// the source buffer and hands it back on completion, so the borrowed slice
+/// is copied into an owned buffer for the duration of the blocking call;
+/// future `quiet` support can return that request to the caller instead.
 pub fn putmem(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<()> {
     crate::init::with_state(|state| {
         let (peer, address) = peer_and_address(state, dst_pe, dst_offset, bytes.len())?;
@@ -316,14 +335,11 @@ pub fn putmem(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<()> {
             return Ok(());
         }
         let params = RequestParamBuilder::new().build();
-        let request = peer
-            .endpoint
-            .rma_put(bytes, address, &peer.rkey, &params)
-            .map_err(Error::from)?;
-        if let Some(request) = request {
-            state.transport.wait_request(&request)?;
-            request.free();
-        }
+        let endpoint = &peer.endpoint;
+        let rkey = &peer.rkey;
+        state.transport.drive_owned(|worker| {
+            endpoint.rma_put(worker, bytes.to_vec(), address, rkey, &params)
+        })?;
         Ok(())
     })
 }
@@ -332,20 +348,16 @@ pub fn putmem(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<()> {
 pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
     crate::init::with_state(|state| {
         let (peer, address) = peer_and_address(state, src_pe, src_offset, len)?;
-        let mut bytes = vec![0_u8; len];
+        let bytes = vec![0_u8; len];
         if bytes.is_empty() {
             return Ok(bytes);
         }
         let params = RequestParamBuilder::new().build();
-        let request = peer
-            .endpoint
-            .rma_get(&mut bytes, address, &peer.rkey, &params)
-            .map_err(Error::from)?;
-        if let Some(request) = request {
-            state.transport.wait_request(&request)?;
-            request.free();
-        }
-        Ok(bytes)
+        let endpoint = &peer.endpoint;
+        let rkey = &peer.rkey;
+        state
+            .transport
+            .drive_owned(|worker| endpoint.rma_get(worker, bytes, address, rkey, &params))
     })
 }
 
@@ -391,117 +403,130 @@ pub fn get<T: Pod>(src_pe: usize, src_offset: usize, len_elems: usize) -> Result
         .collect()
 }
 
-fn complete_request(transport: &UcxTransport, request: Option<Request>) -> Result<()> {
-    if let Some(request) = request {
-        transport.wait_request(&request)?;
-        request.free();
-    }
-    Ok(())
-}
-
-fn complete_fetch<T>(
+fn complete_amo(
     worker: &ucx_sys::worker::Worker,
-    request: ucx_sys::rma::FetchAmoRequest<'_, '_, T>,
+    completion: ucx_sys::rma::AmoCompletion<'_>,
 ) -> Result<()> {
+    let Completion::Pending(mut request) = completion else {
+        return Ok(());
+    };
     loop {
-        match request.check_finished().map_err(Error::from)? {
-            true => break,
-            false => {
-                worker.progress();
-            }
+        worker.progress();
+        match request.try_complete() {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(status)) => return Err(Error::from(status)),
+            Err(still) => request = still,
         }
     }
-    request.free();
-    Ok(())
+}
+
+fn complete_fetch<T: ucx_sys::rma::AmoWord>(
+    worker: &ucx_sys::worker::Worker,
+    completion: ucx_sys::rma::FetchAmoCompletion<'_, T>,
+) -> Result<T> {
+    let mut request = match completion {
+        Completion::Immediate(old) => return Ok(old),
+        Completion::Pending(request) => request,
+    };
+    loop {
+        worker.progress();
+        match request.try_complete() {
+            Ok(Ok(old)) => return Ok(old),
+            Ok(Err(status)) => return Err(Error::from(status)),
+            Err(still) => request = still,
+        }
+    }
 }
 
 /// Typed AMO operations supported by UCX's 32/64-bit integer surface.
 ///
 /// The `T` type parameter is public so callers can use the generated API with
 /// `u32`, `i32`, `u64`, or `i64`; implementations are generated by one macro
-/// per width family.
-/// Signed implementations preserve the unsigned two's-complement bit pattern.
+/// per width family. Signed implementations preserve the unsigned
+/// two's-complement bit pattern.
 pub trait AtomicValue: Copy + 'static {
-    type Bits: Copy;
+    type Bits: Copy + ucx_sys::rma::AmoWord;
     const SIZE: usize;
     fn bits(self) -> Self::Bits;
     fn from_bits(bits: Self::Bits) -> Self;
-    fn add(
+    fn add<'w>(
         ep: &ep::Ep,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<Option<Request>, ucx_sys::Status>;
-    fn xor(
+    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    fn xor<'w>(
         ep: &ep::Ep,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<Option<Request>, ucx_sys::Status>;
-    fn swap(
+    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    fn swap<'w>(
         ep: &ep::Ep,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<Option<Request>, ucx_sys::Status>;
-    fn and(
+    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    fn and<'w>(
         ep: &ep::Ep,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<Option<Request>, ucx_sys::Status>;
-    fn or(
+    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    fn or<'w>(
         ep: &ep::Ep,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<Option<Request>, ucx_sys::Status>;
-    fn cswap(
+    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    fn cswap<'w>(
         ep: &ep::Ep,
+        worker: &'w ucx_sys::worker::Worker,
         expected: Self::Bits,
         replacement: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
         p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<Option<Request>, ucx_sys::Status>;
-    fn fadd<'w, 'a>(
+    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
+    fn fadd<'w>(
         ep: &ep::Ep,
-        w: &'w ucx_sys::worker::Worker,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
-        reply: &'a mut Self::Bits,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoRequest<'w, 'a, Self::Bits>, ucx_sys::Status>;
-    fn fxor<'w, 'a>(
+    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
+    fn fxor<'w>(
         ep: &ep::Ep,
-        w: &'w ucx_sys::worker::Worker,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
-        reply: &'a mut Self::Bits,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoRequest<'w, 'a, Self::Bits>, ucx_sys::Status>;
-    fn fswap<'w, 'a>(
+    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
+    fn fswap<'w>(
         ep: &ep::Ep,
-        w: &'w ucx_sys::worker::Worker,
+        worker: &'w ucx_sys::worker::Worker,
         operand: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
-        reply: &'a mut Self::Bits,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoRequest<'w, 'a, Self::Bits>, ucx_sys::Status>;
-    fn fcswap<'w, 'a>(
+    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
+    fn fcswap<'w>(
         ep: &ep::Ep,
-        w: &'w ucx_sys::worker::Worker,
+        worker: &'w ucx_sys::worker::Worker,
         expected: Self::Bits,
         replacement: Self::Bits,
         addr: u64,
         key: &ucx_sys::rma::RemoteKey,
-        reply: &'a mut Self::Bits,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoRequest<'w, 'a, Self::Bits>, ucx_sys::Status>;
+    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
 }
 
 macro_rules! atomic_family {
@@ -515,113 +540,103 @@ macro_rules! atomic_family {
             fn from_bits(v: Self::Bits) -> Self {
                 v
             }
-            fn add(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                e.$add(v, a, k, p)
-            }
-            fn xor(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                e.$xor(v, a, k, p)
-            }
-            fn swap(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                e.$swap(v, a, k, p)
-            }
-            fn and(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                e.$and(v, a, k, p)
-            }
-            fn or(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                e.$or(v, a, k, p)
-            }
-            fn cswap(
-                e: &ep::Ep,
-                x: $unsigned,
-                y: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                e.$cswap(x, y, a, k, p)
-            }
-            fn fadd<'w, 'a>(
+            fn add<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 v: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                e.$fadd(w, v, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                e.$add(w, v, a, k, p)
             }
-            fn fxor<'w, 'a>(
+            fn xor<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 v: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                e.$fxor(w, v, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                e.$xor(w, v, a, k, p)
             }
-            fn fswap<'w, 'a>(
+            fn swap<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 v: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                e.$fswap(w, v, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                e.$swap(w, v, a, k, p)
             }
-            fn fcswap<'w, 'a>(
+            fn and<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                e.$and(w, v, a, k, p)
+            }
+            fn or<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                e.$or(w, v, a, k, p)
+            }
+            fn cswap<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 x: $unsigned,
                 y: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                e.$fcswap(w, x, y, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                e.$cswap(w, x, y, a, k, p)
+            }
+            fn fadd<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                e.$fadd(w, v, a, k)
+            }
+            fn fxor<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                e.$fxor(w, v, a, k)
+            }
+            fn fswap<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                e.$fswap(w, v, a, k)
+            }
+            fn fcswap<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                x: $unsigned,
+                y: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                e.$fcswap(w, x, y, a, k)
             }
         }
         impl AtomicValue for $signed {
@@ -633,117 +648,108 @@ macro_rules! atomic_family {
             fn from_bits(v: Self::Bits) -> Self {
                 v as $signed
             }
-            fn add(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                <$unsigned>::add(e, v, a, k, p)
-            }
-            fn xor(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                <$unsigned>::xor(e, v, a, k, p)
-            }
-            fn swap(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                <$unsigned>::swap(e, v, a, k, p)
-            }
-            fn and(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                <$unsigned>::and(e, v, a, k, p)
-            }
-            fn or(
-                e: &ep::Ep,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                <$unsigned>::or(e, v, a, k, p)
-            }
-            fn cswap(
-                e: &ep::Ep,
-                x: $unsigned,
-                y: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<Option<Request>, ucx_sys::Status> {
-                <$unsigned>::cswap(e, x, y, a, k, p)
-            }
-            fn fadd<'w, 'a>(
+            fn add<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 v: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                <$unsigned>::fadd(e, w, v, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                <$unsigned>::add(e, w, v, a, k, p)
             }
-            fn fxor<'w, 'a>(
+            fn xor<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 v: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                <$unsigned>::fxor(e, w, v, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                <$unsigned>::xor(e, w, v, a, k, p)
             }
-            fn fswap<'w, 'a>(
+            fn swap<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 v: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                <$unsigned>::fswap(e, w, v, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                <$unsigned>::swap(e, w, v, a, k, p)
             }
-            fn fcswap<'w, 'a>(
+            fn and<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                <$unsigned>::and(e, w, v, a, k, p)
+            }
+            fn or<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                <$unsigned>::or(e, w, v, a, k, p)
+            }
+            fn cswap<'w>(
                 e: &ep::Ep,
                 w: &'w ucx_sys::worker::Worker,
                 x: $unsigned,
                 y: $unsigned,
                 a: u64,
                 k: &ucx_sys::rma::RemoteKey,
-                r: &'a mut $unsigned,
-            ) -> std::result::Result<
-                ucx_sys::rma::FetchAmoRequest<'w, 'a, $unsigned>,
-                ucx_sys::Status,
-            > {
-                <$unsigned>::fcswap(e, w, x, y, a, k, r)
+                p: &ucx_sys::RequestParam,
+            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
+                <$unsigned>::cswap(e, w, x, y, a, k, p)
+            }
+            fn fadd<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                <$unsigned>::fadd(e, w, v, a, k)
+            }
+            fn fxor<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                <$unsigned>::fxor(e, w, v, a, k)
+            }
+            fn fswap<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                v: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                <$unsigned>::fswap(e, w, v, a, k)
+            }
+            fn fcswap<'w>(
+                e: &ep::Ep,
+                w: &'w ucx_sys::worker::Worker,
+                x: $unsigned,
+                y: $unsigned,
+                a: u64,
+                k: &ucx_sys::rma::RemoteKey,
+            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
+                <$unsigned>::fcswap(e, w, x, y, a, k)
             }
         }
     };
 }
+
 atomic_family!(
     u32,
     i32,
@@ -778,14 +784,18 @@ macro_rules! atomic_op {
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
             crate::init::with_state(|state| {
                 let (peer, addr) = peer_and_address(state, pe, offset, T::SIZE)?;
-                let p = RequestParamBuilder::new()
-                    .datatype(ucx_sys::dt::dt_make_contig(T::SIZE))
-                    .build();
-                complete_request(
-                    &state.transport,
-                    T::$method(&peer.endpoint, value.bits(), addr, &peer.rkey, &p)
-                        .map_err(Error::from)?,
-                )
+                // The owned AMO API derives the operand width from the value
+                // itself and controls the datatype request field, so a plain
+                // parameter carries only flags/callbacks here.
+                let params = RequestParamBuilder::new().build();
+                let endpoint = &peer.endpoint;
+                let rkey = &peer.rkey;
+                state.transport.with_worker(|worker| {
+                    let completion =
+                        T::$method(endpoint, worker, value.bits(), addr, rkey, &params)
+                            .map_err(Error::from)?;
+                    complete_amo(worker, completion)
+                })
             })
         }
     };
@@ -804,21 +814,22 @@ pub fn atomic_cswap<T: AtomicValue>(
 ) -> Result<()> {
     crate::init::with_state(|state| {
         let (peer, addr) = peer_and_address(state, pe, offset, T::SIZE)?;
-        let p = RequestParamBuilder::new()
-            .datatype(ucx_sys::dt::dt_make_contig(T::SIZE))
-            .build();
-        complete_request(
-            &state.transport,
-            T::cswap(
-                &peer.endpoint,
+        let params = RequestParamBuilder::new().build();
+        let endpoint = &peer.endpoint;
+        let rkey = &peer.rkey;
+        state.transport.with_worker(|worker| {
+            let completion = T::cswap(
+                endpoint,
+                worker,
                 expected.bits(),
                 replacement.bits(),
                 addr,
-                &peer.rkey,
-                &p,
+                rkey,
+                &params,
             )
-            .map_err(Error::from)?,
-        )
+            .map_err(Error::from)?;
+            complete_amo(worker, completion)
+        })
     })
 }
 
@@ -827,19 +838,12 @@ macro_rules! atomic_fetch {
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, operand: T) -> Result<T> {
             crate::init::with_state(|state| {
                 let (peer, addr) = peer_and_address(state, pe, offset, T::SIZE)?;
-                let mut reply = operand.bits();
+                let endpoint = &peer.endpoint;
+                let rkey = &peer.rkey;
                 state.transport.with_worker(|worker| {
-                    let request = T::$method(
-                        &peer.endpoint,
-                        worker,
-                        operand.bits(),
-                        addr,
-                        &peer.rkey,
-                        &mut reply,
-                    )
-                    .map_err(Error::from)?;
-                    complete_fetch(worker, request)?;
-                    Ok(T::from_bits(reply))
+                    let completion = T::$method(endpoint, worker, operand.bits(), addr, rkey)
+                        .map_err(Error::from)?;
+                    Ok(T::from_bits(complete_fetch(worker, completion)?))
                 })
             })
         }
@@ -857,20 +861,19 @@ pub fn atomic_fcswap<T: AtomicValue>(
 ) -> Result<T> {
     crate::init::with_state(|state| {
         let (peer, addr) = peer_and_address(state, pe, offset, T::SIZE)?;
-        let mut reply = expected.bits();
+        let endpoint = &peer.endpoint;
+        let rkey = &peer.rkey;
         state.transport.with_worker(|worker| {
-            let request = T::fcswap(
-                &peer.endpoint,
+            let completion = T::fcswap(
+                endpoint,
                 worker,
                 expected.bits(),
                 replacement.bits(),
                 addr,
-                &peer.rkey,
-                &mut reply,
+                rkey,
             )
             .map_err(Error::from)?;
-            complete_fetch(worker, request)?;
-            Ok(T::from_bits(reply))
+            Ok(T::from_bits(complete_fetch(worker, completion)?))
         })
     })
 }
@@ -897,10 +900,10 @@ pub fn quiet() -> Result<()> {
     crate::init::with_state(|state| {
         let params = RequestParamBuilder::new().build();
         for peer in state.peers.values() {
-            if let Some(request) = peer.endpoint.flush(&params).map_err(Error::from)? {
-                state.transport.wait_request(&request)?;
-                request.free();
-            }
+            let endpoint = &peer.endpoint;
+            state
+                .transport
+                .drive_owned(|worker| endpoint.flush(worker, &params))?;
         }
         Ok(())
     })
@@ -915,11 +918,10 @@ pub fn quiet_pe(pe: usize) -> Result<()> {
             .get(&pe)
             .ok_or(Error::Usage("PE number is not in the job"))?;
         let params = RequestParamBuilder::new().build();
-        if let Some(request) = peer.endpoint.flush(&params).map_err(Error::from)? {
-            state.transport.wait_request(&request)?;
-            request.free();
-        }
-        Ok(())
+        let endpoint = &peer.endpoint;
+        state
+            .transport
+            .drive_owned(|worker| endpoint.flush(worker, &params))
     })
 }
 
@@ -961,8 +963,7 @@ mod pod_tests {
 
     #[test]
     // The public `atomic_*` wrappers and signed bit-pattern casts are runtime-
-    // The public wrappers and signed bit-pattern casts are runtime-untested
-    // pending a multi-PE AMO-capable fixture; the loopback endpoint cannot
+    // untested pending a multi-PE AMO-capable fixture; the loopback endpoint cannot
     // exercise UCX atomics.
     #[ignore = "loopback self transport cannot execute UCX atomics (no AM handler); requires a multi-PE AMO-capable fixture"]
     fn loopback_integer_atomics_use_real_completion_and_fetch_replies() {
@@ -982,93 +983,79 @@ mod pod_tests {
             .expect("packed target rkey");
         let endpoint = transport.loopback_endpoint().expect("loopback endpoint");
         let rkey = ucx_sys::rma::RemoteKey::unpack(&endpoint, &packed).expect("unpacked rkey");
-        let params = RequestParamBuilder::new()
-            .datatype(ucx_sys::dt::dt_make_contig(std::mem::size_of::<u64>()))
-            .build();
-        let address = target.as_mut_ptr() as u64;
+        let params = RequestParamBuilder::new().build();
+        let address = target.as_ptr() as u64;
 
-        complete_request(
-            &transport,
-            endpoint
-                .amo_swap64(10, address, &rkey, &params)
-                .expect("swap"),
-        )
-        .expect("swap completion");
-        complete_request(
-            &transport,
-            endpoint.amo_add64(5, address, &rkey, &params).expect("add"),
-        )
-        .expect("add completion");
-        complete_request(
-            &transport,
-            endpoint
-                .amo_xor64(0b11, address, &rkey, &params)
-                .expect("xor"),
-        )
-        .expect("xor completion");
-        complete_request(
-            &transport,
-            endpoint
-                .amo_and64(!0b10, address, &rkey, &params)
-                .expect("and"),
-        )
-        .expect("and completion");
-        complete_request(
-            &transport,
-            endpoint
-                .amo_or64(0b100, address, &rkey, &params)
-                .expect("or"),
-        )
-        .expect("or completion");
-        complete_request(
-            &transport,
-            endpoint
-                .amo_cswap64(12, 20, address, &rkey, &params)
-                .expect("compare-and-swap"),
-        )
-        .expect("compare-and-swap completion");
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_swap64(worker, 10, address, &rkey, &params)
+                .expect("swap");
+            complete_amo(worker, completion).expect("swap completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_add64(worker, 5, address, &rkey, &params)
+                .expect("add");
+            complete_amo(worker, completion).expect("add completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_xor64(worker, 0b11, address, &rkey, &params)
+                .expect("xor");
+            complete_amo(worker, completion).expect("xor completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_and64(worker, !0b10, address, &rkey, &params)
+                .expect("and");
+            complete_amo(worker, completion).expect("and completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_or64(worker, 0b100, address, &rkey, &params)
+                .expect("or");
+            complete_amo(worker, completion).expect("or completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_cswap64(worker, 12, 20, address, &rkey, &params)
+                .expect("compare-and-swap");
+            complete_amo(worker, completion).expect("compare-and-swap completion");
+        });
         assert_eq!(target[0], 20);
 
         let old = transport.with_worker(|worker| {
-            let mut reply = u64::MAX;
-            let request = endpoint
-                .amo_fadd64(worker, 2, address, &rkey, &mut reply)
+            let completion = endpoint
+                .amo_fadd64(worker, 2, address, &rkey)
                 .expect("fetch-add");
-            complete_fetch(worker, request).expect("fetch-add completion");
-            reply
+            complete_fetch(worker, completion).expect("fetch-add completion")
         });
         assert_eq!(old, 20);
         assert_eq!(target[0], 22);
 
         let old = transport.with_worker(|worker| {
-            let mut reply = u64::MAX;
-            let request = endpoint
-                .amo_fxor64(worker, 0b11, address, &rkey, &mut reply)
+            let completion = endpoint
+                .amo_fxor64(worker, 0b11, address, &rkey)
                 .expect("fetch-xor");
-            complete_fetch(worker, request).expect("fetch-xor completion");
-            reply
+            complete_fetch(worker, completion).expect("fetch-xor completion")
         });
         assert_eq!(old, 22);
         assert_eq!(target[0], 21);
 
         let old = transport.with_worker(|worker| {
-            let mut reply = u64::MAX;
-            let request = endpoint
-                .amo_fswap64(worker, 7, address, &rkey, &mut reply)
+            let completion = endpoint
+                .amo_fswap64(worker, 7, address, &rkey)
                 .expect("fetch-swap");
-            complete_fetch(worker, request).expect("fetch-swap completion");
-            reply
+            complete_fetch(worker, completion).expect("fetch-swap completion")
         });
         assert_eq!(old, 21);
         assert_eq!(target[0], 7);
 
         let old = transport.with_worker(|worker| {
-            let mut reply = u64::MAX;
-            let request = endpoint
-                .amo_fcswap64(worker, 7, 9, address, &rkey, &mut reply)
+            let completion = endpoint
+                .amo_fcswap64(worker, 7, 9, address, &rkey)
                 .expect("fetch-compare-and-swap");
-            complete_fetch(worker, request).expect("fetch-compare-and-swap completion");
-            reply
+            complete_fetch(worker, completion).expect("fetch-compare-and-swap completion")
         });
         assert_eq!(old, 7);
         assert_eq!(target[0], 9);

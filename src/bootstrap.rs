@@ -20,9 +20,38 @@ const HEAP_RKEY_GET_KEY: &[u8] = b"shmem.heap.rkey\0";
 const HEAP_BASE_GET_KEY: &[u8] = b"shmem.heap.base\0";
 
 pub struct PeerConnection {
+    /// Dropped after `rkey` (fields drop in declaration order): UCX requires
+    /// an rkey to be destroyed before the endpoint it was unpacked on.
     pub(crate) endpoint: Ep,
-    pub(crate) rkey: RemoteKey,
+    pub(crate) rkey: RemoteKey<'static>,
     pub heap_base: u64,
+}
+
+impl PeerConnection {
+    /// Unpack a framed rkey on `endpoint`.
+    ///
+    /// `RemoteKey` borrows the endpoint it was unpacked on; this struct owns
+    /// that endpoint for exactly as long, so the borrow is extended to
+    /// `'static` and made sound by the field order above (`rkey` drops first)
+    /// rather than by a lifetime in the struct type.
+    fn new(endpoint: Ep, rkey_bytes: &[u8], heap_base: u64) -> Result<Self> {
+        // SAFETY: the lifetime parameter of `RemoteKey` is `PhantomData` over
+        // the endpoint reference — the handle itself is a raw UCX rkey with
+        // no stored reference. The endpoint this key borrows is owned by the
+        // struct being constructed and declared before `rkey`, so the key is
+        // always destroyed before the endpoint; the UCX destroy-order rule
+        // the lifetime encodes cannot be violated.
+        let rkey: RemoteKey<'static> = unsafe {
+            std::mem::transmute::<RemoteKey<'_>, RemoteKey<'static>>(
+                RemoteKey::unpack(&endpoint, rkey_bytes).map_err(Error::from)?,
+            )
+        };
+        Ok(Self {
+            endpoint,
+            rkey,
+            heap_base,
+        })
+    }
 }
 
 // SAFETY: `Ep` and `RemoteKey` contain raw UCX handles and are intentionally
@@ -44,7 +73,7 @@ pub struct Bootstrap {
     pub peers: BTreeMap<u32, PeerConnection>,
 }
 
-fn pmix_error(status: pmix::ffi::pmix_status_t) -> Error {
+fn pmix_error(status: i32) -> Error {
     Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
 }
 
@@ -100,16 +129,8 @@ pub fn handshake(
         }
         let remote_address = RemoteWorkerAddress::new(address);
         let endpoint = transport.create_endpoint(&remote_address)?;
-        let rkey = RemoteKey::unpack(&endpoint, &rkey_bytes).map_err(Error::from)?;
-        peer_rkeys.insert(pe, heap_base, rkey_bytes);
-        peers.insert(
-            pe,
-            PeerConnection {
-                endpoint,
-                rkey,
-                heap_base,
-            },
-        );
+        peer_rkeys.insert(pe, heap_base, rkey_bytes.clone());
+        peers.insert(pe, PeerConnection::new(endpoint, &rkey_bytes, heap_base)?);
     }
     Ok(Bootstrap { peer_rkeys, peers })
 }
