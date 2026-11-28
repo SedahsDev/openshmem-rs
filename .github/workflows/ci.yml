@@ -4,23 +4,200 @@ on:
   push:
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+  # OpenPMIx 5.0.7 — pmix-rs main requires PMIx >= 5 and Ubuntu 24.04's
+  # libpmix-dev is 4.x, so every job that compiles the pmix path builds
+  # OpenPMIx from source (mirrors pmix-rs's own ci.yml, cached).
+  OPENPMIX_VERSION: "5.0.7"
+  # UCC 1.9.0 — the version ucc-rs master's committed bindings were
+  # generated from. openucx publishes no release-tarball assets, so the
+  # auto-generated tag archive is pinned by sha256 (mirrors ucc-rs's
+  # ci.yml).
+  UCC_VER: "1.9.0"
+  UCC_SHA256: 88f9d6049f80b7215cc21e2c1be04bab8bf5cc8aac39fa42d1927995b0f8fb4a
+  # Bump when the build commands below change, so a stale install is
+  # never restored from the cache.
+  UCC_BUILD_REV: "1"
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: fmt / clippy / check / test (default features)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libpmix-dev libucx-dev libclang-dev clang pkg-config
+
+      # Path dependencies: each sibling repo's DEFAULT branch (plain clone,
+      # no --branch), so CI tracks the same moving HEAD the crate is developed
+      # against locally.
       - name: Check out path dependencies
         run: |
           git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
           git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
           git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --lib
-      - run: cargo clippy --lib -- -D warnings
-      - run: cargo test --tests
 
-      # Hosted runners do not provide UCC. Collectives are verified locally
-      # with an installed UCC development package instead of pretending this
-      # job exercises that feature.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential wget pkg-config \
+            autoconf automake libtool \
+            libevent-dev libhwloc-dev \
+            libucx-dev libclang-dev clang
+
+      - name: Cache OpenPMIx ${{ env.OPENPMIX_VERSION }}
+        id: cache-openpmix
+        uses: actions/cache@v4
+        with:
+          path: ~/openpmix-${{ env.OPENPMIX_VERSION }}
+          key: openpmix-${{ env.OPENPMIX_VERSION }}-ubuntu-24.04-v1
+
+      - name: Build OpenPMIx ${{ env.OPENPMIX_VERSION }}
+        if: steps.cache-openpmix.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/openpmix-${OPENPMIX_VERSION}"
+          cd /tmp
+          git clone --depth 1 --branch "v${OPENPMIX_VERSION}" --recurse-submodules \
+            https://github.com/openpmix/openpmix.git "openpmix-${OPENPMIX_VERSION}"
+          cd "openpmix-${OPENPMIX_VERSION}"
+          ./autogen.pl
+          ./configure --prefix="$PREFIX" --disable-debug CFLAGS="-O2"
+          make -j"$(nproc)"
+          make install
+
+      - name: Export PMIX_PREFIX
+        run: |
+          PREFIX="$HOME/openpmix-${OPENPMIX_VERSION}"
+          echo "PMIX_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          test -f "$PREFIX/include/pmix.h"
+          grep -E 'PMIX_VERSION_MAJOR[[:space:]]+5' "$PREFIX/include/pmix_version.h"
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      # ucc is not linked here (clippy/check do not link), so no UCC install
+      # is needed for the --features collectives gates in this job; the
+      # collectives job below links the real UCC 1.9.0.
+      - name: clippy (default)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: clippy (collectives)
+        run: cargo clippy --all-targets --features collectives -- -D warnings
+
+      - name: check (lib)
+        run: cargo check --lib
+      - name: check (lib, collectives)
+        run: cargo check --lib --features collectives
+
+      - name: test (lib)
+        run: cargo test --lib
+
+  collectives:
+    name: test --features collectives against UCC 1.9.0 built from source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out path dependencies
+        run: |
+          git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
+          git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
+          git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # libucx-dev satisfies UCC's mandatory UCX dependency (>= 1.11;
+      # Ubuntu 24.04 ships 1.16). autoconf/automake/libtool: the UCC tag
+      # archive is a raw source tree, autogen.sh produces ./configure.
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential wget pkg-config \
+            autoconf automake libtool \
+            libevent-dev libhwloc-dev \
+            libucx-dev libclang-dev clang
+
+      - name: Cache OpenPMIx ${{ env.OPENPMIX_VERSION }}
+        id: cache-openpmix
+        uses: actions/cache@v4
+        with:
+          path: ~/openpmix-${{ env.OPENPMIX_VERSION }}
+          key: openpmix-${{ env.OPENPMIX_VERSION }}-ubuntu-24.04-v1
+
+      - name: Build OpenPMIx ${{ env.OPENPMIX_VERSION }}
+        if: steps.cache-openpmix.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/openpmix-${OPENPMIX_VERSION}"
+          cd /tmp
+          git clone --depth 1 --branch "v${OPENPMIX_VERSION}" --recurse-submodules \
+            https://github.com/openpmix/openpmix.git "openpmix-${OPENPMIX_VERSION}"
+          cd "openpmix-${OPENPMIX_VERSION}"
+          ./autogen.pl
+          ./configure --prefix="$PREFIX" --disable-debug CFLAGS="-O2"
+          make -j"$(nproc)"
+          make install
+
+      - name: Export PMIX_PREFIX
+        run: |
+          PREFIX="$HOME/openpmix-${OPENPMIX_VERSION}"
+          echo "PMIX_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          test -f "$PREFIX/include/pmix.h"
+          grep -E 'PMIX_VERSION_MAJOR[[:space:]]+5' "$PREFIX/include/pmix_version.h"
+
+      - name: Cache UCC ${{ env.UCC_VER }}
+        id: ucc-cache
+        uses: actions/cache@v4
+        with:
+          path: ucc-${{ env.UCC_VER }}
+          key: ucc-${{ runner.os }}-${{ runner.arch }}-${{ env.UCC_VER }}-${{ env.UCC_SHA256 }}-rev${{ env.UCC_BUILD_REV }}
+
+      - name: Build UCC ${{ env.UCC_VER }} from source (cache miss)
+        if: steps.ucc-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          wget -q "https://github.com/openucx/ucc/archive/refs/tags/v${UCC_VER}.tar.gz" -O "ucc-${UCC_VER}.tar.gz"
+          echo "${UCC_SHA256}  ucc-${UCC_VER}.tar.gz" | sha256sum -c -
+          tar -xzf "ucc-${UCC_VER}.tar.gz"
+          cd "ucc-${UCC_VER}"
+          ./autogen.sh
+          ./configure --prefix="$GITHUB_WORKSPACE/ucc-${UCC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      # build.rs resolves UCC_PREFIX first (then UCC_INCLUDE_DIR +
+      # UCC_LIB_DIR); the explicit pair is belt-and-braces for any step
+      # that reads them directly.
+      - name: Set UCC env to the built ${{ env.UCC_VER }}
+        run: |
+          echo "UCC_PREFIX=$GITHUB_WORKSPACE/ucc-${UCC_VER}" >> "$GITHUB_ENV"
+          echo "UCC_INCLUDE_DIR=$GITHUB_WORKSPACE/ucc-${UCC_VER}/include" >> "$GITHUB_ENV"
+          echo "UCC_LIB_DIR=$GITHUB_WORKSPACE/ucc-${UCC_VER}/lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/ucc-${UCC_VER}/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      # Fail fast if the restored or built install is not the pinned version.
+      - name: Check the UCC version
+        shell: bash -eo pipefail {0}
+        run: |
+          "$UCC_PREFIX/bin/ucc_info" -v | tee /tmp/ucc_info.txt
+          grep -q "UCC version=${UCC_VER}" /tmp/ucc_info.txt
+
+      # Collectives compile gates against the real libucc, then the unit
+      # suite. Tests that need a live PMIx daemon (DVM) are #[ignore]d and
+      # are not run here; see tests/collectives.rs.
+      - name: check (lib, collectives)
+        run: cargo check --lib --features collectives
+      - name: test (lib, collectives)
+        run: cargo test --lib --features collectives
