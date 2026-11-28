@@ -330,13 +330,29 @@ pub fn finalize() -> Result<()> {
 
     // Out-of-band barrier: every PE has closed its endpoints before any
     // PE destroys its worker.
-    let wildcard = shmem_state
+    //
+    // A `?` here would be a trap: the error return would drop
+    // `shmem_state` in declaration order, destroying the worker WITHOUT a
+    // completed fence — the resets this sequence exists to prevent — and
+    // leave STATE empty so a later `finalize()` silently returned Ok
+    // without disconnecting. Instead, put the state back and report the
+    // error: the endpoints are already closed, so a retried `finalize()`
+    // re-runs as a no-op drain and re-attempts the fence. (Peers already
+    // inside their fence keep waiting until PMIx resolves — the retry is
+    // their only chance to complete it.)
+    let fenced = shmem_state
         .client
         .proc_with_nspace(RANK_WILDCARD)
-        .map_err(Error::from)?;
-    pmix::fence(&wildcard, None).map_err(|status| {
-        Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
-    })?;
+        .map_err(Error::from)
+        .and_then(|wildcard| {
+            pmix::fence(&wildcard, None).map_err(|status| {
+                Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
+            })
+        });
+    if let Err(error) = fenced {
+        state.replace(shmem_state);
+        return Err(error);
+    }
 
     // Dismantle in explicit order: heap (registered segments need the live
     // context), then the transport (worker before context), then the PMIx
