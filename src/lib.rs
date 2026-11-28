@@ -38,6 +38,8 @@
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
+#[cfg(feature = "device")]
+pub mod device;
 pub mod error;
 pub mod init;
 pub mod rma;
