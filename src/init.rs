@@ -53,6 +53,7 @@ static STATE: OnceLock<Mutex<Option<ShmemState>>> = OnceLock::new();
 /// How long [`finalize`] waits for outstanding non-blocking RMA requests to
 /// be dropped before refusing to tear down with [`Error::Usage`] (nothing
 /// is destroyed on the refusal; see [`finalize`]'s documentation).
+const EP_CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FINALIZE_REQUEST_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Poll interval for the [`finalize`] outstanding-request drain.
@@ -254,7 +255,123 @@ pub fn finalize() -> Result<()> {
         }
         std::thread::sleep(FINALIZE_REQUEST_DRAIN_POLL);
     }
-    shmem_state.client.disconnect(None).map_err(|status| {
+    // ── Graceful, fence-ordered teardown (classic UCX discipline) ──
+    //
+    // Remote workers must not be torn down before their peers' endpoints
+    // have finished disconnecting, or the kernel resets the connections
+    // (the `Connection reset by remote peer` noise) and a peer mid-close
+    // can hit a freed worker. The proven sequence:
+    //
+    //   1. drop the UCC runtime first — its tl/ucp component holds this
+    //      worker's endpoint handles;
+    //   2. close every peer endpoint (flush + disconnect), progressing
+    //      until every close completes;
+    //   3. PMIx fence: an out-of-band barrier — no PE proceeds until
+    //      every PE has finished closing its endpoints;
+    //   4. only then destroy the worker and context; the PMIx client
+    //      disconnects last.
+    let mut shmem_state = shmem_state;
+    // UCC holds this worker's endpoint handles (team ep params) — its
+    // runtime must die before the endpoints close.
+    #[cfg(feature = "collectives")]
+    drop(shmem_state.collectives.take());
+    shmem_state.transport.with_worker(|worker| {
+        let peers: Vec<PeerConnection> = std::mem::take(&mut shmem_state.peers)
+            .into_values()
+            .collect();
+        // In-flight close requests (OwningRequest<()>), polled below.
+        let mut in_flight: Vec<ucx_sys::OwningRequest<'_, ()>> = Vec::new();
+        for peer in peers {
+            // PeerConnection implements Drop (its drop order IS the
+            // invariant), so move the fields out through a ManuallyDrop:
+            // the rkey is destroyed explicitly first, then the endpoint is
+            // closed gracefully; the wrapper's Drop never runs.
+            // ManuallyDrop + ptr::read: move both fields out without
+            // running PeerConnection's Drop (which exists only to pin the
+            // field order; here the order is honored manually).
+            let peer = std::mem::ManuallyDrop::new(peer);
+            let rkey =
+                unsafe { std::ptr::read(std::ptr::addr_of!((*std::ptr::from_ref(&*peer)).rkey)) };
+            let endpoint = unsafe {
+                std::ptr::read(std::ptr::addr_of!((*std::ptr::from_ref(&*peer)).endpoint))
+            };
+            drop(rkey);
+            match endpoint.close(worker, ucx_sys::ep::CloseMode::Flush) {
+                Ok(ucx_sys::Completion::Immediate(())) => {} // closed inline
+                Ok(ucx_sys::Completion::Pending(request)) => in_flight.push(request),
+                Err(error) => {
+                    eprintln!("openshmem: endpoint close failed at finalize: {error:?}")
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + EP_CLOSE_DRAIN_TIMEOUT;
+        while !in_flight.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                eprintln!(
+                    "openshmem: endpoint close drain timed out at finalize; \
+                     proceeding with worker teardown"
+                );
+                break;
+            }
+            worker.progress();
+            let mut still_open = Vec::with_capacity(in_flight.len());
+            for request in std::mem::take(&mut in_flight) {
+                match request.try_complete() {
+                    // Completed — the close request frees itself.
+                    Ok(_) => {}
+                    Err(still) => still_open.push(still),
+                }
+            }
+            in_flight = still_open;
+        }
+        // Any leftover close requests drop here: OwningRequest's Drop is
+        // the audited cancel + leak-on-timeout fail-safe.
+    });
+
+    // Out-of-band barrier: every PE has closed its endpoints before any
+    // PE destroys its worker.
+    //
+    // A `?` here would be a trap: the error return would drop
+    // `shmem_state` in declaration order, destroying the worker WITHOUT a
+    // completed fence — the resets this sequence exists to prevent — and
+    // leave STATE empty so a later `finalize()` silently returned Ok
+    // without disconnecting. Instead, put the state back and report the
+    // error: the endpoints are already closed, so a retried `finalize()`
+    // re-runs as a no-op drain and re-attempts the fence. (Peers already
+    // inside their fence keep waiting until PMIx resolves — the retry is
+    // their only chance to complete it.)
+    let fenced = shmem_state
+        .client
+        .proc_with_nspace(RANK_WILDCARD)
+        .map_err(Error::from)
+        .and_then(|wildcard| {
+            pmix::fence(&wildcard, None).map_err(|status| {
+                Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
+            })
+        });
+    if let Err(error) = fenced {
+        state.replace(shmem_state);
+        return Err(error);
+    }
+
+    // Dismantle in explicit order: heap (registered segments need the live
+    // context), then the transport (worker before context), then the PMIx
+    // client.
+    let crate::init::ShmemState {
+        peers,
+        heap,
+        transport,
+        client,
+        rank: _,
+        size: _,
+        peer_rkeys,
+        ..
+    } = shmem_state;
+    drop(peer_rkeys);
+    drop(peers);
+    drop(heap);
+    drop(transport);
+    client.disconnect(None).map_err(|status| {
         Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
     })?;
     Ok(())
