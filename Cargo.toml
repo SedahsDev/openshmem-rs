@@ -8,10 +8,17 @@ license = "MIT"
 
 [dependencies]
 pmix = { path = "../pmix-rs" }
-# Sibling SedahsDev bindings; master @ d03d4c58 carries the PR #234 AMO post
-# family whose honest local-completion semantics motivated this crate's
-# request-ledger post design (see `atomic_add_post` in `src/rma.rs`).
-ucx-sys = { path = "/home/bzf/projects/ucx-rs" }
+# Sibling SedahsDev bindings, checked out next to this crate by CI
+# (.github/workflows/ci.yml clones ../ucx-rs, ../pmix-rs, ../ucc-rs), so
+# the path must stay RELATIVE — an absolute home path breaks the
+# resolve step on every CI runner.
+#
+# The posted-AMO ledger in src/rma.rs assumes ucx-rs master at or after
+# d03d4c58 (PR #234, the honest post-semantics AMO post family this
+# design is built on). A path dependency CANNOT enforce a revision —
+# this is a stated assumption, not a pin; a real rev pin would be a
+# git dependency plus a workflow change.
+ucx-sys = { path = "../ucx-rs" }
 ucc = { path = "../ucc-rs", optional = true }
 
 [features]

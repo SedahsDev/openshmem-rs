@@ -412,6 +412,12 @@ impl UcxTransport {
     /// Front-poll the posted-AMO ledger: free every request that has
     /// completed, draining from the front while the head keeps completing.
     ///
+    /// The caller holds the LEDGER mutex and the WORKER lock: the status
+    /// checks go through `poll_raw` (`ucp_request_check_status`/
+    /// `ucp_request_free`), which may only touch the raw handle under the
+    /// same lock `PutmemRequest::test`/`Drop` use — `AmoPostRequest`'s
+    /// `unsafe impl Send` relies on that discipline.
+    ///
     /// This is deliberately NOT a full pass with worker progress: measured
     /// on the 2-PE DVM, a progress round per post cost more than the
     /// per-operation spin this ledger exists to remove (the strict family
@@ -443,23 +449,35 @@ impl UcxTransport {
     ///
     /// With `only_pe`, blocks only on entries posted to that PE (a
     /// `quiet_pe` flushed that endpoint, so its requests are complete once
-    /// observed); entries for other PEs are freed opportunistically but
-    /// never waited on. With `deadline`, exceeding it while entries remain
-    /// returns [`Error::Usage`] with nothing freed beyond what completed.
+    /// observed). The scoped pass is a MASKED sweep, not a front drain:
+    /// after the progress round it polls every entry once, freeing
+    /// completed entries wherever they sit and keeping the loop alive
+    /// only while an entry for the target PE is still in flight. A
+    /// still-pending post to another PE ahead of a completed post to the
+    /// target must not make `quiet_pe(X)` wait on it (the front-only
+    /// drain coupled them: A posts to B then C, and `quiet_pe(C)` spun
+    /// on B's head). Foreign completions are freed opportunistically;
+    /// foreign heads never gate the return. The sweep is O(ledger) per
+    /// round, but it runs only at `quiet_pe` — a completion point, not
+    /// the per-post fast path. With `deadline`, exceeding it while
+    /// entries remain returns [`Error::Usage`] with nothing freed beyond
+    /// what completed.
     ///
-    /// Each round drives one worker progress pass, then pops completed
-    /// entries from the FRONT while the head keeps completing — requests
+    /// Without `only_pe` (the `quiet`/backpressure/`finalize` path) the
+    /// drain is FRONT-ONLY and returns only when the ledger is empty:
+    /// each round drives one worker progress pass, then pops completed
+    /// entries from the front while the head keeps completing — requests
     /// complete in roughly posting order, so every entry is handled once
-    /// (a whole-ledger scan per round would be O(rounds × n) and is exactly
-    /// the per-op tax this design removes). `quiet`/`quiet_pe` call this
-    /// after their endpoint flush, which has already completed every
-    /// outstanding operation remotely — the loop therefore only observes
-    /// completions, like `drive_owned`'s unbounded progress wait.
-    /// `finalize` calls it with a deadline before checking the teardown
-    /// ledger (a posted entry holds a teardown slot, so an undrained ledger
-    /// would otherwise look like a held request). The backpressure drain in
-    /// [`amo_nb`] uses it too, when the ledger reaches
-    /// [`AMO_LEDGER_HIGH_WATER`].
+    /// (a whole-ledger scan per round would be O(rounds × n) and is
+    /// exactly the per-op tax this design removes). `quiet`/`quiet_pe`
+    /// call this after their endpoint flush, which has already
+    /// completed every outstanding operation remotely — the loop
+    /// therefore only observes completions, like `drive_owned`'s
+    /// unbounded progress wait. `finalize` calls it with a deadline
+    /// before checking the teardown ledger (a posted entry holds a
+    /// teardown slot, so an undrained ledger would otherwise look like
+    /// a held request). The backpressure drain in [`amo_nb`] uses it
+    /// too, when the ledger reaches [`AMO_LEDGER_HIGH_WATER`].
     pub(crate) fn drain_amo_ledger(
         &self,
         only_pe: Option<u32>,
@@ -471,19 +489,60 @@ impl UcxTransport {
                 return Ok(());
             }
             let mut failure = None;
+            // Set by the masked sweep: an entry for the quiet target is
+            // still in flight, so the scoped drain must keep looping.
+            let mut target_pending = false;
             let drained_empty = self.worker.with_worker(|worker| {
                 worker.progress();
-                // Front-drain: pop while the head keeps completing.
-                while let Some(front) = ledger.front_mut() {
-                    match front.poll_locked() {
-                        Ok(true) => {
-                            ledger.pop_front();
+                match only_pe {
+                    Some(pe) => {
+                        // Masked sweep (quiet_pe): poll every entry once.
+                        // Completed entries are freed wherever they sit —
+                        // a completed post to the target must be reclaimed
+                        // even when a foreign pending entry sits ahead of
+                        // it — and only a still-pending entry for `pe`
+                        // keeps this drain looping. Entries for other PEs
+                        // are NEVER waited on.
+                        let mut index = 0;
+                        while index < ledger.len() {
+                            let own = ledger[index].destination_pe() == pe;
+                            match ledger[index].poll_locked() {
+                                Ok(true) => {
+                                    // Free the completed entry in place;
+                                    // the next entry slides into `index`,
+                                    // so do not advance.
+                                    ledger.remove(index);
+                                }
+                                Ok(false) => {
+                                    if own {
+                                        target_pending = true;
+                                    }
+                                    index += 1;
+                                }
+                                Err(error) => {
+                                    ledger.remove(index);
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
                         }
-                        Ok(false) => break,
-                        Err(error) => {
-                            ledger.pop_front();
-                            failure = Some(error);
-                            break;
+                    }
+                    None => {
+                        // Front-drain: pop while the head keeps completing.
+                        // This drain returns only when the ledger is
+                        // empty, so front-only is correct here.
+                        while let Some(front) = ledger.front_mut() {
+                            match front.poll_locked() {
+                                Ok(true) => {
+                                    ledger.pop_front();
+                                }
+                                Ok(false) => break,
+                                Err(error) => {
+                                    ledger.pop_front();
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -495,14 +554,12 @@ impl UcxTransport {
             if drained_empty {
                 return Ok(());
             }
-            if let Some(pe) = only_pe {
-                // Scoped drain: this PE's flush completed its posts; the
-                // exit condition is that no entry for it remains anywhere
-                // (a completed entry can sit behind a still-in-flight head
-                // for another PE).
-                if !ledger.iter().any(|entry| entry.destination_pe() == pe) {
-                    return Ok(());
-                }
+            if only_pe.is_some() && !target_pending {
+                // Scoped exit: every entry for the quiet target has been
+                // reclaimed. Other PEs' in-flight heads stay in the ledger
+                // for a later post's front-poll, a full `quiet`, or
+                // `finalize` — they do not gate `quiet_pe`.
+                return Ok(());
             }
             if let Some(deadline) = deadline {
                 if std::time::Instant::now() >= deadline {
@@ -521,6 +578,21 @@ impl UcxTransport {
         self.posted_amos
             .lock()
             .map(|ledger| ledger.len())
+            .unwrap_or(0)
+    }
+
+    /// Number of ledger entries still outstanding for one destination PE
+    /// (test observability for `quiet_pe`'s masked scoped drain).
+    #[cfg(test)]
+    pub(crate) fn posted_amo_count_for(&self, pe: u32) -> usize {
+        self.posted_amos
+            .lock()
+            .map(|ledger| {
+                ledger
+                    .iter()
+                    .filter(|entry| entry.destination_pe() == pe)
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -591,12 +663,30 @@ impl UcxTransport {
             self.outstanding_requests(),
         );
         let mut ledger = self.lock_posted_amos()?;
-        // Free what has already completed (cheap front-poll; see
-        // `front_poll_amo_ledger`).
-        Self::front_poll_amo_ledger(&mut ledger)?;
         let at_high_water = ledger.len() >= AMO_LEDGER_HIGH_WATER;
+        // Register the entry BEFORE polling the front: if an older post's
+        // failure surfaces below, this just-posted AMO is already
+        // ledger-owned — a later post's front-poll, a `quiet`, or
+        // `finalize` completes it — instead of being drop-cancelled
+        // mid-flight by the error return.
         ledger.push_back(entry);
+        // Free what has already completed (cheap front-poll; see
+        // `front_poll_amo_ledger`). The status checks run under the worker
+        // lock — `poll_raw` dereferences the raw request handle
+        // (`ucp_request_check_status`/`ucp_request_free`), the same
+        // operations `PutmemRequest::test`/`Drop` serialize through
+        // `with_worker`, and `AmoPostRequest`'s `unsafe impl Send` relies
+        // on handle-deref-only-under-that-lock — but still NO progress
+        // round: the lock is cheap, the per-post progress call was the
+        // measured cost (the 833 vs 400 ns lesson).
+        let front_error = self
+            .worker
+            .with_worker(|_| Self::front_poll_amo_ledger(&mut ledger))
+            .err();
         drop(ledger);
+        if let Some(error) = front_error {
+            return Err(error);
+        }
         if at_high_water {
             // Backpressure: the ledger is full, so this post completes the
             // backlog (progress rounds) before it returns. Bounded memory —
@@ -1244,6 +1334,129 @@ mod tests {
         crate::init::finalize().expect("PMIx finalize");
     }
 
+    /// Run under a PMIx DVM with at least 3 AMO-capable PEs. Exercises
+    /// `quiet_pe`'s masked scoped drain with MIXED-PE ledger entries:
+    /// PE0 posts a burst to PE1 and then ONE post to PE2, so PE2's
+    /// entry sits at the BACK of the ledger, behind every PE1 entry;
+    /// `quiet_pe(2)` must reclaim PE2's entry WITHOUT waiting on PE1's
+    /// in-flight heads. The front-only drain this replaces coupled
+    /// `quiet_pe(X)` to any pending entry ahead of it, whatever its
+    /// destination (grok's A→B→C scenario: A posts to B then C, and
+    /// `quiet_pe(C)` spun on B's head — a cross-PE deadlock).
+    ///
+    /// Transport honesty, as the microbenchmark below records: on the sm
+    /// transport these AMOs complete inline, so the ledger is empty by
+    /// the time `quiet_pe(2)` runs and the foreign-pending-head state
+    /// never materializes — the test prints which case it observed.
+    /// What it PROVES on sm is the scoped contract: after a burst to
+    /// PE1, `quiet_pe(2)` returns with no PE2 entry outstanding and
+    /// PE2's slot already holds the posted value (remote completion).
+    /// Where posts DO stay pending (`ucp_atomic_op_nbx` returns a
+    /// request — the np16/rc transports this PR targets), the old
+    /// front-only drain fails here by hanging on PE1's head, which is
+    /// exactly the deadlock the masked drain removes.
+    #[test]
+    #[ignore = "requires a PMIx DVM with at least 3 AMO-capable PEs"]
+    fn dvm_quiet_pe_ignores_foreign_ledger_heads() {
+        crate::init::init().expect("PMIx init");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        if n < 3 {
+            // The mixed-PE case needs two distinct foreign PEs; below 3
+            // there is nothing to mask (every post is same-PE or
+            // loopback), so skip instead of proving a weaker claim.
+            eprintln!(
+                "dvm_quiet_pe_ignores_foreign_ledger_heads: needs >= 3 PEs, \
+                 skipping (saw {n})"
+            );
+            crate::init::finalize().expect("PMIx finalize");
+            return;
+        }
+        // Just UNDER the high-water mark: a backpressure drain at 1024
+        // would empty the whole ledger and erase the mixed-PE state
+        // this test needs to observe before quiet_pe runs.
+        const BURST: usize = AMO_LEDGER_HIGH_WATER - 1;
+        // Same allocation sequence on every PE so the offsets match.
+        let ptr = crate::symheap::malloc(8).expect("symmetric target");
+        let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
+            .expect("offset");
+        let counter = crate::symheap::malloc(8).expect("symmetric barrier counter");
+        let counter_offset =
+            crate::symheap::SymPtr::offset_from(counter, crate::symheap::heap_base().unwrap())
+                .expect("counter offset");
+        // Zero the local slot first so the expected values are exact.
+        let local = crate::symheap::malloc_local_ptr(ptr).expect("local target pointer");
+        unsafe { (local as *mut u64).write(0) };
+
+        if pe == 0 {
+            // Burst to PE1 first, then ONE post to PE2: PE2's entry is
+            // behind every PE1 entry in the ledger.
+            for _ in 0..BURST {
+                crate::rma::atomic_add_post::<u64>(1, offset, 1).expect("burst post to PE1");
+            }
+            crate::rma::atomic_add_post::<u64>(2, offset, 1).expect("post to PE2");
+            let (for_pe1, for_pe2) = crate::init::with_state(|state| {
+                Ok((
+                    state.transport.posted_amo_count_for(1),
+                    state.transport.posted_amo_count_for(2),
+                ))
+            })
+            .expect("state");
+            eprintln!(
+                "ledger before quiet_pe(2): {for_pe1} PE1 entries + {for_pe2} PE2 entries \
+                 (0/0 = sm completed them inline)"
+            );
+            // The assertion under test: quiet_pe(2) must not wait on
+            // PE1's entries. If entries are pending (non-sm transports),
+            // the old front-only drain hangs HERE on PE1's head — that
+            // hang is the failure mode; on sm this still proves the
+            // reclaim contract below.
+            let started = std::time::Instant::now();
+            crate::rma::quiet_pe(2).expect("quiet_pe(2) ignores PE1's heads");
+            eprintln!("quiet_pe(2) returned in {:?}", started.elapsed());
+            let remaining_for_pe2 =
+                crate::init::with_state(|state| Ok(state.transport.posted_amo_count_for(2)))
+                    .expect("state");
+            assert_eq!(
+                remaining_for_pe2, 0,
+                "quiet_pe(2) reclaimed PE2's entry even with PE1 entries ahead of it"
+            );
+            // Remote completion of the single post: quiet_pe(2)'s flush
+            // guarantees it, so a get through the library must see it.
+            let observed = crate::rma::get::<u64>(2, offset, 1).expect("read PE2 slot");
+            assert_eq!(observed[0], 1, "PE2's posted add landed remotely");
+        }
+
+        // Every PE settles: drain the rest and prove where the adds
+        // landed. After the settled barrier all posts are complete
+        // everywhere, so the local reads are deterministic: PE1's slot
+        // received the BURST, PE2's slot the single add, PE0's nothing.
+        crate::rma::quiet().expect("quiet drains the rest");
+        dvm_all_pes_settled(counter_offset);
+        let expected: u64 = if pe == 1 {
+            BURST as u64
+        } else if pe == 2 {
+            1
+        } else {
+            0
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let observed = unsafe { *(local as *const u64) };
+            if observed == expected {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "posted adds never landed on PE{pe} (saw {observed}, want {expected})"
+            );
+            progress_transport_once();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // No PE may finalize while a peer still holds ops for it.
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
     /// Micro-benchmark for the PR's claim: the per-operation spin in the
     /// strict `atomic_*` family is the cost, the `_post` family removes it.
     /// Run under a PMIx DVM with 2 PEs and `--nocapture`:
@@ -1798,7 +2011,8 @@ impl Drop for GetmemRequest {
 ///
 /// Unlike `PutmemRequest`/`GetmemRequest`, this type never reaches the
 /// caller: the ledger itself completes it — every subsequent post polls
-/// ([`UcxTransport::poll_amo_ledger`], which keeps the ledger bounded) and
+/// ([`UcxTransport::front_poll_amo_ledger`], which keeps the ledger
+/// bounded) and
 /// `quiet`/`quiet_pe`/`finalize` drain it
 /// ([`UcxTransport::drain_amo_ledger`]).
 #[derive(Debug)]
@@ -2629,6 +2843,10 @@ atomic_op_post!(atomic_or_post, Or, false);
 /// [`atomic_add_post`] for the completion contract. The remote value is
 /// replaced with `replacement` only when it equals `expected`; the old
 /// value is discarded (the reply slot is owned by the ledger entry).
+/// The fetched old value is never observable: the reply slot stays
+/// ledger-owned until the request completes and is then dropped with
+/// the entry — there is no fetch surface after `quiet`, same as the
+/// strict `atomic_cswap` (which returns `Result<()>`).
 pub fn atomic_cswap_post<T: AtomicValue>(
     pe: usize,
     offset: usize,
