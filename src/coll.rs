@@ -178,6 +178,10 @@ impl Runtime {
         params
             .with_team_size(size as u64)
             .with_oob(ucc_oob(&oob, rank, size));
+        // UCC 1.9 validates the team's `ep` against the OOB's `oob_ep` (the
+        // local rank): the default of 0 only matches rank 0, and any other
+        // rank fails team creation with an endpoint-mismatch error.
+        params.with_ep(rank as u64);
         let team = UccTeam::with_params(context.clone(), params).map_err(map_ucc)?;
         Ok(Self {
             team,
@@ -213,6 +217,56 @@ fn runtime(state: &crate::init::ShmemState) -> Result<&Runtime> {
 fn team_size(runtime: &Runtime) -> Result<usize> {
     Ok(runtime.team.size().map_err(map_ucc)? as usize)
 }
+
+/// The `(src count, dst count)` pair UCC expects for each of the new typed
+/// collectives, as verified against UCC 1.9's algorithm sources in the gate
+/// review:
+///
+/// * gather: `src` = per-rank contribution, `dst` = total
+///   (`ucc_tl_ucp_gather_knomial_init_common` patterns off `src * size`).
+/// * scatter: `src` = total, `dst` = per-rank block (the segment math in
+///   `ucc_tl_ucp_scatter_knomial.c` is driven by `src.info.count` on every
+///   rank).
+/// * alltoall: `src` = `dst` = total (`ucc_tl_ucp_alltoall_bruck.c` uses
+///   `count / team_size` for the per-peer block).
+/// * reduce-scatter: `src` = total, `dst` = per-rank block.
+/// * rooted reduce: `src` = `dst` = count.
+///
+/// Every builder call site for those ops derives its counts through these
+/// helpers, and
+/// `new_collective_count_contracts_are_pinned_to_distinct_ucc_types`
+/// asserts the pairings, so a mis-wired op fails a unit test instead of a
+/// live DVM run.
+fn gather_counts(contribution: usize, ranks: usize) -> Result<(u64, u64)> {
+    let total = (contribution as u64)
+        .checked_mul(ranks as u64)
+        .ok_or(Error::Usage("gather receive buffer overflow"))?;
+    Ok((contribution as u64, total))
+}
+
+/// [`gather_counts`]' scatter counterpart: `(total, block)`.
+fn scatter_counts(block: usize, ranks: usize) -> Result<(u64, u64)> {
+    let total = (block as u64)
+        .checked_mul(ranks as u64)
+        .ok_or(Error::Usage("scatter buffer overflow"))?;
+    Ok((total, block as u64))
+}
+
+/// [`gather_counts`]' alltoall counterpart: both counts are the total.
+fn alltoall_counts(total: usize) -> (u64, u64) {
+    (total as u64, total as u64)
+}
+
+/// [`gather_counts`]' reduce-scatter counterpart: `(total, block)`.
+fn reduce_scatter_counts(total: usize, block: usize) -> (u64, u64) {
+    (total as u64, block as u64)
+}
+
+/// [`gather_counts`]' rooted-reduce counterpart: both counts are the count.
+fn reduce_counts(count: usize) -> (u64, u64) {
+    (count as u64, count as u64)
+}
+
 /// Wait for a posted UCC collective to complete.
 ///
 /// Delegates the status policy to ucc-rs's `UccCollective::test()` (ucc-rs#17):
@@ -551,9 +605,7 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
         if root >= ranks {
             return Err(Error::Usage("gather root is outside the UCC team"));
         }
-        let total = (values.len() as u64)
-            .checked_mul(ranks as u64)
-            .ok_or(Error::Usage("gather receive buffer overflow"))?;
+        let (src_count, dst_count) = gather_counts(values.len(), ranks)?;
         let is_root = state.rank as usize == root;
         // Non-roots never receive: UCC gather writes `dst` only on the root,
         // so a non-root passes an empty (dangling, aligned) destination and
@@ -571,8 +623,8 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
         let op = CollectiveBuilder::new(UccCollectiveType::Gather)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
-            .with_dst_count(total)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
             .init(&runtime.team)
@@ -605,11 +657,9 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
-        let total = (count as u64)
-            .checked_mul(ranks as u64)
-            .ok_or(Error::Usage("scatter buffer overflow"))?;
+        let (src_count, dst_count) = scatter_counts(count, ranks)?;
         let is_root = state.rank as usize == root;
-        if is_root && values.len() as u64 != total {
+        if is_root && values.len() as u64 != src_count {
             return Err(Error::Usage(
                 "scatter source must hold exactly team-size x count elements",
             ));
@@ -622,8 +672,8 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
         let op = CollectiveBuilder::new(UccCollectiveType::Scatter)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(total)
-            .with_dst_count(count as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
             .init(&runtime.team)
@@ -658,10 +708,12 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
         }
         let is_root = state.rank as usize == root;
         let mut recv = vec![0u8; bytes.len()];
+        let (src_count, dst_count) = reduce_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Reduce)
             .with_src(&bytes)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
             .with_root(root as u64)
@@ -697,10 +749,12 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             ));
         }
         let mut recv = vec![0u8; send.len()];
+        let (src_count, dst_count) = alltoall_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Alltoall)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .init(&runtime.team)
             .map_err(map_ucc)?;
@@ -747,11 +801,12 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
         let mut recv = vec![0u8; block_bytes];
+        let (src_count, dst_count) = reduce_scatter_counts(values.len(), block);
         let op = CollectiveBuilder::new(UccCollectiveType::ReduceScatter)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
-            .with_dst_count(block as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
             .init(&runtime.team)
@@ -926,9 +981,7 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
         if root >= ranks {
             return Err(Error::Usage("gather root is outside the UCC team"));
         }
-        let total = (values.len() as u64)
-            .checked_mul(ranks as u64)
-            .ok_or(Error::Usage("gather receive buffer overflow"))?;
+        let (src_count, dst_count) = gather_counts(values.len(), ranks)?;
         let is_root = state.rank as usize == root;
         let mut recv = if is_root {
             vec![
@@ -943,8 +996,8 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
         let op = CollectiveBuilder::new(UccCollectiveType::Gather)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
-            .with_dst_count(total)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
             .init(&runtime.team)
@@ -979,11 +1032,9 @@ pub fn scatter_nb<T: Pod>(
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
-        let total = (count as u64)
-            .checked_mul(ranks as u64)
-            .ok_or(Error::Usage("scatter buffer overflow"))?;
+        let (src_count, dst_count) = scatter_counts(count, ranks)?;
         let is_root = state.rank as usize == root;
-        if is_root && values.len() as u64 != total {
+        if is_root && values.len() as u64 != src_count {
             return Err(Error::Usage(
                 "scatter source must hold exactly team-size x count elements",
             ));
@@ -996,8 +1047,8 @@ pub fn scatter_nb<T: Pod>(
         let op = CollectiveBuilder::new(UccCollectiveType::Scatter)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(total)
-            .with_dst_count(count as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
             .init(&runtime.team)
@@ -1047,10 +1098,12 @@ pub fn reduce_rooted_nb<T: Pod>(
                 decode_to::<T> as fn(&[u8], *mut u8, usize) -> Result<()>,
             )
         });
+        let (src_count, dst_count) = reduce_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Reduce)
             .with_src(&bytes)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
             .with_root(root as u64)
@@ -1085,10 +1138,12 @@ pub fn alltoall_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
             ));
         }
         let mut recv = vec![0u8; send.len()];
+        let (src_count, dst_count) = alltoall_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Alltoall)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .init(&runtime.team)
             .map_err(map_ucc)?;
@@ -1133,11 +1188,12 @@ pub fn reduce_scatter_nb<T: Pod>(
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
         let mut recv = vec![0u8; block_bytes];
+        let (src_count, dst_count) = reduce_scatter_counts(values.len(), block);
         let op = CollectiveBuilder::new(UccCollectiveType::ReduceScatter)
             .with_src(&send)
             .with_dst(&mut recv)
-            .with_count(values.len() as u64)
-            .with_dst_count(block as u64)
+            .with_count(src_count)
+            .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
             .init(&runtime.team)
