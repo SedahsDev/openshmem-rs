@@ -1556,6 +1556,13 @@ mod tests {
         let collected = collect_request.result::<u8>().unwrap();
         assert_eq!(collected.len(), n);
         assert_eq!(collected, (0..n).map(|pe| pe as u8 + 1).collect::<Vec<_>>());
+        // finalize() requires every nb request to be dropped first: a live
+        // request co-owns the UCX worker, and finalize tears the transport
+        // (worker, then context) down — see `finalize`'s documentation.
+        drop(barrier_request);
+        drop(broadcast_request);
+        drop(reduce_request);
+        drop(collect_request);
         crate::init::finalize().unwrap();
     }
 
@@ -1581,6 +1588,9 @@ mod tests {
         follow_up.wait().unwrap();
         let collected = follow_up.result::<u8>().unwrap();
         assert_eq!(collected.len(), crate::init::n_pes().unwrap());
+        // finalize() requires every nb request to be dropped first (see
+        // `finalize`'s documentation).
+        drop(follow_up);
         crate::init::finalize().unwrap();
     }
 
@@ -1667,6 +1677,13 @@ mod tests {
         assert_eq!(rs_request.result::<u64>().unwrap(), expected_block);
         assert_eq!(reduce_scatter_block(Sum, &full).unwrap(), expected_block);
 
+        // finalize() requires every nb request to be dropped first: live
+        // requests co-own the UCX worker, and finalize tears the transport
+        // (worker, then context) down — see `finalize`'s documentation.
+        drop(gather_request);
+        drop(scatter_request);
+        drop(alltoall_request);
+        drop(rs_request);
         crate::init::finalize().unwrap();
     }
 }

@@ -3,7 +3,10 @@
 //! A process must call [`init`] before [`my_pe`] or [`n_pes`], and should call
 //! [`finalize`] exactly once when it is done. The latter is safe to call more
 //! than once. This module explicitly calls `PmixClient::disconnect`: dropping a
-//! `pmix-rs` client does not finalize the PMIx session.
+//! `pmix-rs` client does not finalize the PMIx session. Non-blocking RMA
+//! requests ([`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`])
+//! co-own the UCX worker and must be dropped or completed before
+//! [`finalize`]; see its documentation for the bounded-wait teardown barrier.
 //!
 //! PMIx's FFI is serialized by the mutex protecting the process-global state.
 //! A successful initialization stores the PMIx client and cached rank and job
@@ -19,8 +22,14 @@ use crate::rma::UcxTransport;
 use crate::symheap::SymHeap;
 
 pub(crate) struct ShmemState {
-    // Fields are dropped in declaration order. Drop peer UCX handles first,
-    // then the heap, and finally the transport that owns their worker/context.
+    // Fields are dropped in declaration order — the ordering `finalize`
+    // relies on for sound teardown. Drop peer UCX handles first, then the
+    // heap (its UCX-allocated segments and keys need the live context), and
+    // finally the transport that owns their worker/context (the worker
+    // field drops before the context field: `ucp_worker_destroy` runs
+    // before `ucp_cleanup`). `finalize` only drops this state once the
+    // transport's outstanding-request ledger has drained, so no request's
+    // `MtWorker` clone can outlive the context.
     #[allow(dead_code)]
     pub(crate) peers: std::collections::BTreeMap<u32, PeerConnection>,
     pub(crate) heap: SymHeap,
@@ -40,6 +49,14 @@ pub(crate) struct ShmemState {
 }
 
 static STATE: OnceLock<Mutex<Option<ShmemState>>> = OnceLock::new();
+
+/// How long [`finalize`] waits for outstanding non-blocking RMA requests to
+/// be dropped before refusing to tear down with [`Error::Usage`] (nothing
+/// is destroyed on the refusal; see [`finalize`]'s documentation).
+const FINALIZE_REQUEST_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Poll interval for the [`finalize`] outstanding-request drain.
+const FINALIZE_REQUEST_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn state() -> &'static Mutex<Option<ShmemState>> {
     STATE.get_or_init(|| Mutex::new(None))
@@ -187,13 +204,57 @@ pub fn n_pes() -> Result<usize> {
 ///
 /// Finalization is idempotent. The stored client is explicitly disconnected
 /// before the state is cleared because `pmix-rs` does not finalize on `Drop`.
+///
+/// ## Teardown ordering (nb-RMA requests)
+///
+/// Every [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] co-owns
+/// the UCX worker through an `MtWorker` `Arc` clone, and the LAST clone to
+/// drop runs `ucp_worker_destroy`. The UCX context is destroyed when this
+/// function drops the transport — after its worker, which is only sound once
+/// no request clone can outlive the context: a worker destroy after
+/// `ucp_cleanup` reads the freed context (the live-found SEGV in
+/// `uct_mm_iface_query`).
+///
+/// The contract is therefore explicit: **all non-blocking RMA requests must
+/// be dropped or completed before `finalize` is called.** Before tearing
+/// anything down, `finalize` waits (bounded, see
+/// `FINALIZE_REQUEST_DRAIN_TIMEOUT`) for the transport's outstanding-request
+/// ledger to drain — a request dropped concurrently by another thread is
+/// waited for, not raced. If requests are still held when the wait expires
+/// (a single-threaded caller holding a request can never observe the count
+/// fall), `finalize` returns [`Error::Usage`] without having destroyed
+/// anything, and can be retried once the requests are dropped. Only at a
+/// zero count does teardown proceed: the state drops its fields in
+/// declaration order (peer endpoints, heap, then the transport's worker
+/// followed by its context), so `ucp_worker_destroy` always runs before
+/// `ucp_cleanup`.
 pub fn finalize() -> Result<()> {
     let mut state = lock_state()?;
-    if let Some(shmem_state) = state.take() {
-        shmem_state.client.disconnect(None).map_err(|status| {
-            Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
-        })?;
+    let Some(shmem_state) = state.take() else {
+        return Ok(());
+    };
+    // Teardown barrier: no nb request's worker clone may outlive the UCX
+    // context this function is about to destroy. The ledger is polled
+    // through an `Arc` so a request dropped on another thread is observed
+    // here without needing the lifecycle lock the holder cannot take.
+    let outstanding = shmem_state.transport.outstanding_requests();
+    let deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
+    while outstanding.count() > 0 {
+        if std::time::Instant::now() >= deadline {
+            // Nothing has been torn down yet: put the state back untouched
+            // and report the contract violation instead of racing the held
+            // requests' `MtWorker` drops against the freed context.
+            *state = Some(shmem_state);
+            return Err(Error::Usage(
+                "finalize() called while non-blocking RMA requests are still held; \
+                 drop or complete them first",
+            ));
+        }
+        std::thread::sleep(FINALIZE_REQUEST_DRAIN_POLL);
     }
+    shmem_state.client.disconnect(None).map_err(|status| {
+        Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
+    })?;
     Ok(())
 }
 
