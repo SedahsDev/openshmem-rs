@@ -52,8 +52,9 @@ use pmix::{PmixClient, RANK_WILDCARD, get_value};
 
 use crate::bootstrap::{PeerConnection, handshake};
 use crate::error::{Error, Result};
-use crate::rma::UcxTransport;
 use crate::symheap::SymHeap;
+use crate::transport::Transport;
+use crate::transport::ucx::UcxTransport;
 
 pub(crate) struct ShmemState {
     // Fields are dropped in declaration order — the ordering `finalize`

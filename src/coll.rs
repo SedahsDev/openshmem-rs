@@ -14,6 +14,7 @@
 use crate::{
     error::{Error, Result},
     rma::Pod,
+    transport::Transport,
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
 use std::{ffi::c_void, ptr};
@@ -316,11 +317,7 @@ fn reduce_counts(count: usize) -> (u64, u64) {
 /// lifecycle mutex exists anywhere on the collective path, so the #43
 /// self-deadlock class (a wait loop re-entering the lifecycle state) cannot
 /// occur by construction.
-fn wait(
-    transport: &crate::rma::UcxTransport,
-    context: &UccContext,
-    mut op: UccCollective,
-) -> Result<()> {
+fn wait<T: Transport>(transport: &T, context: &UccContext, mut op: UccCollective) -> Result<()> {
     loop {
         match op.test().map_err(map_ucc)? {
             true => return op.finalize().map_err(map_ucc),
@@ -576,7 +573,7 @@ pub fn barrier() -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)
+        wait(hot.transport.as_ref(), &runtime.context, op)
     })
 }
 /// Broadcast a typed buffer from `root`.
@@ -601,7 +598,7 @@ pub fn broadcast<T: Pod>(root: usize, values: &mut [T]) -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)
+        wait(hot.transport.as_ref(), &runtime.context, op)
     })?;
     decode(&bytes, values)
 }
@@ -640,7 +637,7 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)?;
+        wait(hot.transport.as_ref(), &runtime.context, op)?;
         recv.chunks_exact(send.len())
             .map(|chunk| chunk.chunks_exact(T::SIZE).map(T::decode).collect())
             .collect::<Result<Vec<Vec<T>>>>()
@@ -672,7 +669,7 @@ pub fn reduce<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<()> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         operation.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, operation)
+        wait(hot.transport.as_ref(), &runtime.context, operation)
     })?;
     decode(&bytes, values)
 }
@@ -721,7 +718,7 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)?;
+        wait(hot.transport.as_ref(), &runtime.context, op)?;
         if is_root {
             recv.chunks_exact(T::SIZE).map(T::decode).collect()
         } else {
@@ -791,7 +788,7 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)?;
+        wait(hot.transport.as_ref(), &runtime.context, op)?;
         // This PE's uniform block, sliced per the ScatterV displacements.
         let start = usize::try_from(displacements[hot.rank as usize])
             .map_err(|_| Error::Usage("scatter buffer overflow"))?
@@ -843,7 +840,7 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)?;
+        wait(hot.transport.as_ref(), &runtime.context, op)?;
         if is_root {
             decode(&recv, values)?;
         }
@@ -882,7 +879,7 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)?;
+        wait(hot.transport.as_ref(), &runtime.context, op)?;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -935,7 +932,7 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
             .init(&runtime.team)
             .map_err(map_ucc)?;
         op.post().map_err(map_ucc)?;
-        wait(&hot.transport, &runtime.context, op)?;
+        wait(hot.transport.as_ref(), &runtime.context, op)?;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
