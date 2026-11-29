@@ -63,6 +63,15 @@
 // the single narrow `SymHeap` Send implementation required by global state;
 // all other library code remains safe Rust.
 
+// Pre-existing public docs deliberately cross-reference crate-internal
+// items (the `HotContext` snapshot, the `HOT` static, `with_hot`, the
+// transport's worker handling) — these are internal architecture notes on
+// the public API surface, and the links resolve for any reader of the
+// source. Allowed at crate level so a `RUSTDOCFLAGS=-D warnings` doc gate
+// reports real breakage (unresolved links, malformed docs) instead of
+// these intentional cross-references.
+#![allow(rustdoc::private_intra_doc_links)]
+
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
@@ -72,3 +81,4 @@ pub mod error;
 pub mod init;
 pub mod rma;
 pub mod symheap;
+pub mod transport;

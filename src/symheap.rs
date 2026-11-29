@@ -11,7 +11,7 @@ use ucx_sys::{context::Context, memh};
 
 use crate::{
     error::{Error, Result},
-    rma::UcxTransport,
+    transport::Transport,
 };
 
 const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
@@ -187,7 +187,10 @@ impl SymHeap {
     /// the allocation mode from `SHMEM_SYMMETRIC_HEAP_ALLOCATE` (see
     /// [`AllocMode`]). Both are job-wide properties; every PE must agree, and
     /// the bootstrap exchange enforces it.
-    pub fn new(transport: &UcxTransport) -> Result<Self> {
+    // Sealed crate-internal bound on a `pub` constructor: see the matching
+    // note on `crate::bootstrap::handshake`. Reachability is unchanged.
+    #[allow(private_bounds)]
+    pub fn new<T: Transport>(transport: &T) -> Result<Self> {
         let size = std::env::var("SHMEM_SYMMETRIC_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -467,7 +470,10 @@ pub fn malloc_local_ptr(ptr: SymPtr) -> Result<*mut u8> {
 pub struct SymAlloc(std::sync::Mutex<SymHeap>);
 
 impl SymAlloc {
-    pub fn new(transport: &UcxTransport) -> Result<Self> {
+    // Sealed crate-internal bound on a `pub` constructor: see the matching
+    // note on `crate::bootstrap::handshake`. Reachability is unchanged.
+    #[allow(private_bounds)]
+    pub fn new<T: Transport>(transport: &T) -> Result<Self> {
         Ok(Self(std::sync::Mutex::new(SymHeap::new(transport)?)))
     }
     pub fn malloc(&self, size: usize) -> Result<SymPtr> {
@@ -494,7 +500,7 @@ impl SymAlloc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rma::UcxTransport;
+    use crate::transport::ucx::UcxTransport;
 
     #[test]
     fn alloc_mode_parses_the_documented_values() {

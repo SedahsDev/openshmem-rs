@@ -3,12 +3,12 @@
 use std::{collections::BTreeMap, ffi::CStr};
 
 use pmix::{PmixClient, PmixScope, PmixValueBuilder, get_value, put_value};
-use ucx_sys::{ep::Ep, rma::RemoteKey, worker::RemoteWorkerAddress};
+use ucx_sys::{ep::Ep, rma::RemoteKey};
 
 use crate::{
     error::{Error, Result},
-    rma::UcxTransport,
     symheap::{PeerRkeys, SymHeap},
+    transport::Transport,
 };
 
 pub static WORKER_ADDR_KEY: &CStr = c"shmem.worker.addr";
@@ -165,9 +165,16 @@ fn get_u64(peer_proc: &pmix::Proc, get_key: &[u8]) -> Result<u64> {
 /// initialization instead of producing a silently misaligned heap: symmetric
 /// offsets only denote the same range on every PE when the mode and size
 /// match everywhere.
-pub fn handshake(
+// The bound is the sealed crate-internal transport trait on purpose: the
+// bootstrap must be backend-agnostic, and no backend exists outside this
+// crate. `private_bounds` fires because the function is `pub` while the
+// bound is not — externally this was never callable with a caller-chosen
+// type (the concrete `UcxTransport` parameter was the only option), so the
+// reachable surface is unchanged.
+#[allow(private_bounds)]
+pub fn handshake<T: Transport>(
     client: &PmixClient,
-    transport: &UcxTransport,
+    transport: &T,
     heap: &SymHeap,
     size: usize,
 ) -> Result<Bootstrap> {
@@ -218,8 +225,7 @@ pub fn handshake(
                  SHMEM_SYMMETRIC_HEAP_ALLOCATE",
             ));
         }
-        let remote_address = RemoteWorkerAddress::new(address);
-        let endpoint = transport.create_endpoint(&remote_address)?;
+        let endpoint = transport.create_endpoint(&address)?;
         peer_rkeys.insert(pe, heap_base, rkey_bytes.clone());
         peers.insert(
             pe,
@@ -304,6 +310,7 @@ mod tests {
     #[test]
     #[ignore = "requires DVM-launched process"]
     fn dvm_exchanges_worker_heap_metadata() {
+        use crate::transport::ucx::UcxTransport;
         let client = PmixClient::connect_new(None).expect("PMIx init");
         let transport = UcxTransport::new(2).expect("UCX worker");
         let heap = SymHeap::new(&transport).expect("symmetric heap");
