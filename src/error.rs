@@ -3,15 +3,22 @@
 use std::fmt;
 
 use pmix::PmixError;
-use ucx_sys::Status;
 
-/// Unified error type across the PMIx / UCX / UCC layers.
+/// Unified error type across the crate's bootstrap and transport
+/// layers (PMIx, plus UCX or libfabric per the compile-time transport
+/// option, plus optional UCC).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// An error surfaced from the PMIx bootstrap layer.
     Pmix(PmixError),
-    /// An error surfaced from the UCX RMA/atomics layer.
-    Ucx(Status),
+    /// An error surfaced from the UCX RMA/atomics layer (the `ucx`
+    /// transport feature).
+    #[cfg(feature = "ucx")]
+    Ucx(ucx_sys::Status),
+    /// An error surfaced from the libfabric layer (the `libfabric`
+    /// transport feature) — the negative `fi_*` return value.
+    #[cfg(feature = "libfabric")]
+    Libfabric(libfabric_rs::Error),
     /// An error surfaced from the UCC collective layer.
     #[cfg(feature = "collectives")]
     Ucc(ucc::UccStatus),
@@ -37,13 +44,21 @@ impl From<PmixError> for Error {
     }
 }
 
-impl From<Status> for Error {
-    fn from(status: Status) -> Self {
+#[cfg(feature = "ucx")]
+impl From<ucx_sys::Status> for Error {
+    fn from(status: ucx_sys::Status) -> Self {
         if status.is_err() {
             Self::Ucx(status)
         } else {
             Self::Internal("UCX success was returned where an error was expected")
         }
+    }
+}
+
+#[cfg(feature = "libfabric")]
+impl From<libfabric_rs::Error> for Error {
+    fn from(error: libfabric_rs::Error) -> Self {
+        Self::Libfabric(error)
     }
 }
 
@@ -62,7 +77,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pmix(error) => write!(f, "pmix error: {error}"),
+            #[cfg(feature = "ucx")]
             Self::Ucx(status) => write!(f, "ucx error: {status}"),
+            #[cfg(feature = "libfabric")]
+            Self::Libfabric(error) => write!(f, "libfabric error: {error}"),
             #[cfg(feature = "collectives")]
             Self::Ucc(error) => write!(f, "ucc error: {error} (code {})", error.to_raw()),
             Self::Usage(message) => write!(f, "usage error: {message}"),
@@ -86,11 +104,20 @@ mod tests {
         assert!(error.to_string().contains("pmix error"));
     }
 
+    #[cfg(feature = "ucx")]
     #[test]
     fn ucx_error_converts_and_displays_status_code() {
         let status = ucx_sys::Status::INVALID_PARAM;
         let error = Error::from(status);
         assert!(matches!(&error, Error::Ucx(_)));
         assert!(error.to_string().contains("ucx error"));
+    }
+
+    #[cfg(feature = "libfabric")]
+    #[test]
+    fn libfabric_error_converts_and_displays() {
+        let error = Error::from(libfabric_rs::Error(-11));
+        assert!(matches!(&error, Error::Libfabric(_)));
+        assert!(error.to_string().contains("libfabric error"));
     }
 }

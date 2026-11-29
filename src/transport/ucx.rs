@@ -11,20 +11,37 @@
 //!
 //! Transport selection and cross-node endpoint exchange are intentionally
 //! left to the bootstrap ([`crate::bootstrap`]); the address blob the
-//! exchange carries is [`UcxTransport`]'s own packed
-//! worker address. A successful `UcxTransport::new` only claims that UCX
-//! accepted the RMA context features on this process.
+//! exchange carries is [`UcxTransport`]'s own packed worker address (the
+//! heap's remote-access record travels through the exchange's separate
+//! descriptor publication). A successful `UcxTransport::new` only claims
+//! that UCX accepted the RMA context features on this process.
 
 use std::sync::Arc;
 
 use ucx_sys::context;
 use ucx_sys::context::Context;
 use ucx_sys::ep;
+use ucx_sys::ep::Ep;
 use ucx_sys::worker::{RemoteWorkerAddress, StWorker};
 use ucx_sys::{Completion, RequestParamBuilder};
 
 use crate::error::{Error, Result};
-use crate::transport::{OutstandingRequests, Transport, TransportCapabilities};
+use crate::symheap::AllocMode;
+use crate::transport::{
+    AmoOp, AmoPostOp, AmoWidth, FetchAmoOp, HeapSegment, OutstandingRequests, PutOpHandle,
+    Transport, TransportCapabilities, WorkerProgress,
+};
+
+/// `UCP_MEM_MAP_ALLOCATE` (`ucp_mem_map` flag; value 2, UCP 1.x ABI): UCX
+/// allocates the region instead of registering caller memory.
+///
+/// Defined locally because ucx-sys does not re-export the flag constants;
+/// gups-rs passes the same literal (`flags(2 | 8)`).
+const UCP_MEM_MAP_ALLOCATE: u32 = 2;
+/// `UCP_MEM_MAP_SYMMETRIC_RKEY` (value 8): rkeys packed for this region are
+/// symmetric, so peers can reach a UCX-allocated (shared) segment on
+/// transports without RDMA registration, via sysv/posix.
+const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
 
 /// An owned UCX context and single-thread worker for one OpenSHMEM PE.
 ///
@@ -32,8 +49,8 @@ use crate::transport::{OutstandingRequests, Transport, TransportCapabilities};
 ///
 /// The worker is created and wrapped as a ucx-rs `StWorker`: UCX granted
 /// `ThreadMode::Single`, so the worker has NO internal locking and the
-/// binding adds none — [`Self::with_worker`] is a plain reference handout,
-/// zero locks per call. Soundness rests entirely on SHMEM's
+/// binding adds none — [`Transport::with_worker`] is a plain reference
+/// handout, zero locks per call. Soundness rests entirely on SHMEM's
 /// `SHMEM_THREAD_SINGLE` semantics: **every** interaction with this
 /// transport — posts, gets, quiet/quiet_pe, held-request `test`/`wait`/drop,
 /// `finalize`, and collectives progress — happens on ONE thread per PE,
@@ -61,6 +78,12 @@ use crate::transport::{OutstandingRequests, Transport, TransportCapabilities};
 /// use openshmem::transport::ucx::UcxTransport;
 /// fn assert_send<T: Send>() {}
 /// assert_send::<UcxTransport>();
+/// ```
+///
+/// ```compile_fail
+/// use openshmem::transport::ucx::UcxTransport;
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<UcxTransport>();
 /// ```
 #[derive(Debug)]
 pub struct UcxTransport {
@@ -92,15 +115,29 @@ pub struct UcxTransport {
 // contract. Held nb requests (`PutmemRequest`/`GetmemRequest`) embed
 // the `StWorker` clone directly and correctly stay `!Send`.
 
-// Sealing: the only backend this crate compiles today. Closing the impl set
-// keeps the trait's surface an internal contract (see the `transport`
-// module docs); the upcoming compile-time transport option widens it.
+// Sealing: the UCX arm of the compile-time transport option. Closing the
+// impl set keeps the trait's surface an internal contract (see the
+// `transport` module docs).
 impl crate::transport::private::Sealed for UcxTransport {}
+
+/// The UCX progress surface: the crate's `WorkerProgress` maps straight
+/// onto the worker's own `progress` (one `ucp_worker_progress` round).
+impl WorkerProgress for ucx_sys::worker::Worker {
+    fn progress(&self) {
+        ucx_sys::worker::Worker::progress(self);
+    }
+}
 
 impl UcxTransport {
     /// Return the capability decision made during construction.
     pub fn capabilities(&self) -> TransportCapabilities {
         self.capabilities
+    }
+
+    /// Borrow the UCX context for registration and key packing (used by
+    /// the heap registration path and the UCX-specific tests).
+    pub fn context(&self) -> &context::Context {
+        &self.context
     }
 
     /// Create an endpoint addressed to this worker, useful for PE-0 loopback.
@@ -113,9 +150,99 @@ impl UcxTransport {
             .create_ep(ep::ParamsBuilder::new().address(&address).build())
             .map_err(Error::from)
     }
+
+    /// The remote address UCX addresses the peer's heap with: the peer's
+    /// heap base plus the symmetric offset (UCX rkeys refer to the peer's
+    /// own registration, which covers the region starting at its base).
+    fn heap_address(peer: &UcxPeerEndpoint, offset: u64) -> Result<u64> {
+        peer.heap_base
+            .checked_add(offset)
+            .ok_or(Error::Usage("RMA address overflow"))
+    }
+
+    /// Post an ownership-transferring UCX operation and drive it to
+    /// completion on the owning thread.
+    ///
+    /// Current ucx-rs has no single-request wait: an operation hands back a
+    /// [`Completion`] whose pending arm owns the data, and the caller
+    /// progresses the worker and polls `try_complete`. The closure receives
+    /// the [`ucx_sys::worker::Worker`] directly (no lock is taken — the
+    /// single-thread contract on [`UcxTransport`] is what makes the whole
+    /// drive loop sound), so posting and completion happen inside one
+    /// `with_worker` closure. The loop is unbounded, like the previous
+    /// `wait_request` retry wrapper: RMA completion is guaranteed once the
+    /// peer endpoint is healthy.
+    fn drive_owned<D>(
+        &self,
+        post: impl for<'w> FnOnce(
+            &'w ucx_sys::worker::Worker,
+        ) -> std::result::Result<
+            Completion<D, ucx_sys::OwningRequest<'w, D>>,
+            ucx_sys::Status,
+        >,
+    ) -> Result<D> {
+        self.worker.with(|worker| {
+            let mut request = match post(worker).map_err(Error::from)? {
+                Completion::Immediate(data) => return Ok(data),
+                Completion::Pending(request) => request,
+            };
+            loop {
+                worker.progress();
+                match request.try_complete() {
+                    Ok(Ok(data)) => return Ok(data),
+                    Ok(Err(failed)) => return Err(Error::from(failed.status)),
+                    Err(still) => request = still,
+                }
+            }
+        })
+    }
+}
+
+/// Drive a pending UCX AMO completion request to completion.
+fn complete_amo(
+    worker: &ucx_sys::worker::Worker,
+    completion: ucx_sys::rma::AmoCompletion<'_>,
+) -> Result<()> {
+    let Completion::Pending(mut request) = completion else {
+        return Ok(());
+    };
+    loop {
+        worker.progress();
+        match request.try_complete() {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(status)) => return Err(Error::from(status)),
+            Err(still) => request = still,
+        }
+    }
+}
+
+/// Drive a pending UCX fetch-AMO completion request, returning the
+/// pre-operation value.
+fn complete_fetch<T: ucx_sys::rma::AmoWord>(
+    worker: &ucx_sys::worker::Worker,
+    completion: ucx_sys::rma::FetchAmoCompletion<'_, T>,
+) -> Result<T> {
+    let mut request = match completion {
+        Completion::Immediate(old) => return Ok(old),
+        Completion::Pending(request) => request,
+    };
+    loop {
+        worker.progress();
+        match request.try_complete() {
+            Ok(Ok(old)) => return Ok(old),
+            Ok(Err(status)) => return Err(Error::from(status)),
+            Err(still) => request = still,
+        }
+    }
 }
 
 impl Transport for UcxTransport {
+    type Heap = UcxHeap;
+    type Ep = UcxPeerEndpoint;
+    type PutOp = UcxPutOp;
+    type GetOp = UcxGetOp;
+    type Worker = ucx_sys::worker::Worker;
+
     /// Create a context requesting RMA, exported-memory-handle, and 64-bit
     /// AMO support.
     ///
@@ -168,20 +295,34 @@ impl Transport for UcxTransport {
         })
     }
 
-    /// The packed worker address for the bootstrap exchange; the blob format
-    /// is UCX's own (see the [`crate::transport`] module docs).
-    fn packed_address(&self) -> &[u8] {
-        &self.packed_address
+    /// The packed worker address for the bootstrap exchange; the blob
+    /// format is UCX's own (see the [`crate::transport`] module docs).
+    /// UCX's heap record travels through the exchange's separate heap
+    /// descriptor, so the heap need not be registered first.
+    fn packed_address(&self) -> Result<&[u8]> {
+        Ok(&self.packed_address)
     }
 
-    /// Create an endpoint addressed to a peer's packed worker address (the
-    /// opaque blob [`Self::packed_address`] published through the bootstrap
-    /// channel).
-    fn create_endpoint(&self, address: &[u8]) -> Result<ep::Ep> {
+    /// Connect a peer: create the endpoint from its packed worker address
+    /// and unpack the heap rkey on it.
+    fn create_endpoint(
+        &self,
+        address: &[u8],
+        heap_descriptor: &[u8],
+        heap_base: u64,
+    ) -> Result<Self::Ep> {
         let address = RemoteWorkerAddress::new(address.to_vec());
-        self.worker
+        let endpoint = self
+            .worker
             .create_ep(ep::ParamsBuilder::new().address(&address).build())
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        UcxPeerEndpoint::new(endpoint, heap_descriptor, heap_base)
+    }
+
+    /// Register the symmetric heap on the UCX context — the former
+    /// `SymHeap::with_mode` body, now the backend's heap segment.
+    fn register_heap(&self, size: usize, mode: AllocMode) -> Result<Self::Heap> {
+        UcxHeap::with_mode(&self.context, size, mode)
     }
 
     /// The transport's outstanding-nb-request ledger.
@@ -191,11 +332,6 @@ impl Transport for UcxTransport {
     /// request's `StWorker` clone outlives the UCX context.
     fn outstanding_requests(&self) -> Arc<OutstandingRequests> {
         Arc::clone(&self.outstanding)
-    }
-
-    /// Borrow the UCX context for registration and key packing.
-    fn context(&self) -> &context::Context {
-        &self.context
     }
 
     /// Run `operation` against the underlying worker — **no lock**.
@@ -212,155 +348,746 @@ impl Transport for UcxTransport {
         self.worker.with(operation)
     }
 
-    /// Post an ownership-transferring UCX operation and drive it to completion
-    /// on the owning thread.
+    /// Blocking put: the owned-RMA API takes the source by value, so the
+    /// borrowed slice is copied for the duration of the drive loop and the
+    /// borrow ends when the operation completes.
+    fn put_blocking(&self, peer: &Self::Ep, data: &[u8], offset: u64) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let params = RequestParamBuilder::new().build();
+        let address = Self::heap_address(peer, offset)?;
+        self.drive_owned(|worker| {
+            peer.endpoint
+                .rma_put(worker, data.to_vec(), address, &peer.rkey, &params)
+        })?;
+        Ok(())
+    }
+
+    /// Blocking get: decode only after request completion.
+    fn get_blocking(&self, peer: &Self::Ep, buf: &mut [u8], offset: u64) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let params = RequestParamBuilder::new().build();
+        let address = Self::heap_address(peer, offset)?;
+        let observed = self.drive_owned(|worker| {
+            peer.endpoint
+                .rma_get(worker, vec![0_u8; buf.len()], address, &peer.rkey, &params)
+        })?;
+        buf.copy_from_slice(&observed);
+        Ok(())
+    }
+
+    /// Post an ownership-transferring non-blocking put on `peer`.
     ///
-    /// Current ucx-rs has no single-request wait: an operation hands back a
-    /// [`Completion`] whose pending arm owns the data, and the caller
-    /// progresses the worker and polls `try_complete`. The closure receives
-    /// the [`ucx_sys::worker::Worker`] directly (no lock is taken — the
-    /// single-thread contract on [`UcxTransport`] is what makes the whole
-    /// drive loop sound), so posting and completion happen inside one
-    /// `with_worker` closure. The loop is
-    /// unbounded, like the previous `wait_request` retry wrapper: RMA
-    /// completion is guaranteed once the peer endpoint is healthy.
-    fn drive_owned<D>(
-        &self,
-        post: impl for<'w> FnOnce(
-            &'w ucx_sys::worker::Worker,
-        ) -> std::result::Result<
-            Completion<D, ucx_sys::OwningRequest<'w, D>>,
-            ucx_sys::Status,
-        >,
-    ) -> Result<D> {
-        self.worker.with(|worker| {
-            let mut request = match post(worker).map_err(Error::from)? {
-                Completion::Immediate(data) => return Ok(data),
-                Completion::Pending(request) => request,
-            };
-            loop {
-                worker.progress();
-                match request.try_complete() {
-                    Ok(Ok(data)) => return Ok(data),
-                    Ok(Err(failed)) => return Err(Error::from(failed.status)),
-                    Err(still) => request = still,
-                }
-            }
+    /// An empty `data` is never posted (the caller short-circuits,
+    /// mirroring `putmem`'s empty no-op). The returned request owns the
+    /// source buffer until completion; an inline (immediate) UCX
+    /// completion is reported as an already-complete request.
+    fn put_nb(&self, peer: &Self::Ep, data: Vec<u8>, offset: u64) -> Result<Self::PutOp> {
+        if data.is_empty() {
+            return Ok(UcxPutOp {
+                request: None,
+                buffer: data,
+                worker: self.worker.clone(),
+            });
+        }
+        let params = RequestParamBuilder::new().build();
+        let address = Self::heap_address(peer, offset)?;
+        // Post on the owning thread and keep only the RAW request handle.
+        // ucx-rs's `OwningRequest` stores the `&Worker` reborrow of the
+        // `with_worker` closure, so it cannot leave this closure soundly
+        // (its own compile_fail doctest pins exactly that escape); a
+        // request that must survive between polls holds the plain handle
+        // instead, and every later touch (poll, progress, cancel, free)
+        // runs inside `with_worker` again on the same owning thread — see
+        // `UcxPutOp`. The closure's `_worker` binding exists for the
+        // single-thread contract, not to be used.
+        let request = self.worker.with(|_worker| {
+            // SAFETY: this closure runs on the PE's owning thread
+            // (single-thread contract); `data` is owned below at a stable
+            // heap address for as long as the request may be in flight, and
+            // the endpoint/rkey belong to this worker.
+            unsafe { post_raw_put(&peer.endpoint, &data, address, &peer.rkey, &params) }
+        })?;
+        Ok(UcxPutOp {
+            request,
+            buffer: data,
+            worker: self.worker.clone(),
         })
     }
 
-    /// Clone the single-thread worker handle.
+    /// Post an ownership-transferring non-blocking get on `peer`.
     ///
-    /// An [`StWorker`] clone co-owns the underlying UCX worker (it is an
-    /// `Arc`), so the raw request handles held by
-    /// [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] keep referring to a live worker
-    /// allocation for as long as the requests exist. The handles themselves
-    /// are only ever used inside `with_worker` closures on that clone, on
-    /// the PE's one owning thread (the single-thread contract — there is no
-    /// lock, so cross-thread request access is UB; see
-    /// [`crate::rma::PutmemRequest`]'s contract note).
-    fn clone_worker(&self) -> ucx_sys::worker::StWorker {
-        self.worker.clone()
-    }
-
-    /// Post an ownership-transferring non-blocking put on `endpoint`.
-    ///
-    /// An empty `data` short-circuits to an already-complete request (no UCX
-    /// operation is posted), mirroring `putmem`'s empty no-op. The returned
-    /// request owns the source buffer until completion; an inline (immediate)
-    /// UCX completion is reported as an already-complete request.
-    fn put_nb(
-        &self,
-        endpoint: &ep::Ep,
-        rkey: &ucx_sys::rma::RemoteKey,
-        data: Vec<u8>,
-        address: u64,
-    ) -> Result<crate::rma::PutmemRequest> {
-        let worker = self.clone_worker();
-        let outstanding = self.outstanding_requests();
-        if data.is_empty() {
-            return Ok(crate::rma::PutmemRequest::new(
-                None,
-                Vec::new(),
-                worker,
-                outstanding,
-            ));
-        }
-        let params = RequestParamBuilder::new().build();
-        // Post on the owning thread and keep only the RAW request handle.
-        // ucx-rs's `OwningRequest` stores the `&Worker` reborrow of the
-        // `with_worker` closure, so it cannot leave this closure soundly (its
-        // own compile_fail doctest pins exactly that escape); a request that
-        // must survive between polls holds the plain handle instead, and
-        // every later touch (poll, progress, cancel, free) runs inside
-        // `with_worker` again on the same owning thread — see
-        // `crate::rma::PutmemRequest`. The closure's `_worker`
-        // binding exists for the single-thread contract, not to be used.
-        let request = self.worker.with(|_worker| {
-            // SAFETY: this closure runs on the PE's owning thread
-            // (single-thread contract); `data` is
-            // owned below at a stable heap address for as long as the request
-            // may be in flight, and `endpoint`/`rkey` belong to this worker.
-            unsafe { post_raw_put(endpoint, &data, address, rkey, &params) }
-        })?;
-        Ok(crate::rma::PutmemRequest::new(
-            request,
-            data,
-            worker,
-            outstanding,
-        ))
-    }
-
-    /// Post an ownership-transferring non-blocking get on `endpoint`.
-    ///
-    /// A zero `len` short-circuits to an already-complete request holding an
-    /// empty buffer, mirroring `getmem`. An inline (immediate) UCX completion
-    /// stores the received bytes directly.
-    fn get_nb(
-        &self,
-        endpoint: &ep::Ep,
-        rkey: &ucx_sys::rma::RemoteKey,
-        len: usize,
-        address: u64,
-    ) -> Result<crate::rma::GetmemRequest> {
-        let worker = self.clone_worker();
-        let outstanding = self.outstanding_requests();
+    /// A zero `len` is never posted (the caller short-circuits,
+    /// mirroring `getmem`). An inline (immediate) UCX completion hands
+    /// the filled buffer back on the first poll.
+    fn get_nb(&self, peer: &Self::Ep, len: usize, offset: u64) -> Result<Self::GetOp> {
         if len == 0 {
-            return Ok(crate::rma::GetmemRequest::new(
-                None,
-                None,
-                Some(Vec::new()),
-                worker,
-                outstanding,
-            ));
+            return Ok(UcxGetOp {
+                request: None,
+                buffer: Some(Vec::new()),
+                worker: self.worker.clone(),
+            });
         }
         let params = RequestParamBuilder::new().build();
+        let address = Self::heap_address(peer, offset)?;
         let mut bytes = vec![0_u8; len];
         // As `put_nb`: post on the owning thread, keep only the raw handle.
         let request = self.worker.with(|_worker| {
             // SAFETY: as the put path — the owning thread runs this closure,
-            // `bytes` is owned below at a stable heap address for the life of
-            // the request, and `endpoint`/`rkey` belong to this worker.
-            unsafe { post_raw_get(endpoint, &mut bytes, address, rkey, &params) }
+            // `bytes` is owned below at a stable heap address for the life
+            // of the request, and the endpoint/rkey belong to this worker.
+            unsafe { post_raw_get(&peer.endpoint, &mut bytes, address, &peer.rkey, &params) }
         })?;
-        let (buffer, data) = if request.is_some() {
-            (Some(bytes), None)
-        } else {
-            (None, Some(bytes))
-        };
-        Ok(crate::rma::GetmemRequest::new(
+        Ok(UcxGetOp {
             request,
-            buffer,
-            data,
-            worker,
-            outstanding,
-        ))
+            buffer: Some(bytes),
+            worker: self.worker.clone(),
+        })
     }
 
-    /// Order UCX operations issued before this call before operations issued
-    /// afterward (worker-scoped `ucp_worker_fence`).
+    /// Complete all outstanding RMA operations on every connected PE:
+    /// each endpoint flush waits until prior RMA has completed remotely
+    /// (origin AND target — the documented UCX flush contract, which is
+    /// also the completion point for posted AMOs).
+    fn quiet(&self, eps: &[&Self::Ep]) -> Result<()> {
+        self.worker.with(|worker| {
+            for peer in eps {
+                flush_endpoint(&peer.endpoint, worker)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Complete outstanding RMA operations for one PE: the per-endpoint
+    /// flush waits only on that endpoint's outstanding set, so it
+    /// cannot block on work destined for another PE.
+    fn quiet_ep(&self, peer: &Self::Ep) -> Result<()> {
+        self.worker.with(|worker| {
+            flush_endpoint(&peer.endpoint, worker)?;
+            Ok(())
+        })
+    }
+
+    /// Order UCX operations issued before this call before operations
+    /// issued afterward (worker-scoped `ucp_worker_fence`).
     fn fence(&self) -> Result<()> {
         self.worker.fence().map_err(Error::from)
+    }
+
+    /// Strict AMO: post the request and drive it to completion inside
+    /// the call.
+    fn amo(
+        &self,
+        peer: &Self::Ep,
+        op: AmoOp,
+        width: AmoWidth,
+        operand: u64,
+        offset: u64,
+    ) -> Result<()> {
+        let addr = Self::heap_address(peer, offset)?;
+        let params = RequestParamBuilder::new().build();
+        self.worker.with(|worker| {
+            let completion = match (op, width) {
+                (AmoOp::Add, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_add32(worker, operand as u32, addr, &peer.rkey, &params)
+                }
+                (AmoOp::Add, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_add64(worker, operand, addr, &peer.rkey, &params),
+                (AmoOp::Xor, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_xor32(worker, operand as u32, addr, &peer.rkey, &params)
+                }
+                (AmoOp::Xor, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_xor64(worker, operand, addr, &peer.rkey, &params),
+                (AmoOp::And, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_and32(worker, operand as u32, addr, &peer.rkey, &params)
+                }
+                (AmoOp::And, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_and64(worker, operand, addr, &peer.rkey, &params),
+                (AmoOp::Or, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_or32(worker, operand as u32, addr, &peer.rkey, &params)
+                }
+                (AmoOp::Or, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_or64(worker, operand, addr, &peer.rkey, &params),
+                (AmoOp::Swap, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_swap32(worker, operand as u32, addr, &peer.rkey, &params)
+                }
+                (AmoOp::Swap, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_swap64(worker, operand, addr, &peer.rkey, &params),
+            }
+            .map_err(Error::from)?;
+            complete_amo(worker, completion)
+        })
+    }
+
+    /// Post AMO with SHMEM semantics through `ucp_atomic_post`
+    /// (ucx-rs's `amo_*_post`): operand by value, local completion inside
+    /// libucp, no request handle; remote completion is `quiet`/`quiet_ep`'s
+    /// endpoint flush.
+    fn amo_post(
+        &self,
+        peer: &Self::Ep,
+        op: AmoPostOp,
+        width: AmoWidth,
+        operand: u64,
+        offset: u64,
+    ) -> Result<()> {
+        let addr = Self::heap_address(peer, offset)?;
+        self.worker.with(|worker| {
+            match (op, width) {
+                (AmoPostOp::Add, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_add32_post(worker, operand as u32, addr, &peer.rkey)
+                }
+                (AmoPostOp::Add, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_add64_post(worker, operand, addr, &peer.rkey),
+                (AmoPostOp::Xor, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_xor32_post(worker, operand as u32, addr, &peer.rkey)
+                }
+                (AmoPostOp::Xor, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_xor64_post(worker, operand, addr, &peer.rkey),
+                (AmoPostOp::And, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_and32_post(worker, operand as u32, addr, &peer.rkey)
+                }
+                (AmoPostOp::And, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_and64_post(worker, operand, addr, &peer.rkey),
+                (AmoPostOp::Or, AmoWidth::W32) => {
+                    peer.endpoint
+                        .amo_or32_post(worker, operand as u32, addr, &peer.rkey)
+                }
+                (AmoPostOp::Or, AmoWidth::W64) => peer
+                    .endpoint
+                    .amo_or64_post(worker, operand, addr, &peer.rkey),
+            }
+            .map_err(Error::from)
+        })
+    }
+
+    /// Fetching AMO: complete the fetch request, returning the
+    /// pre-operation value (32-bit results are zero-extended into the
+    /// `u64` the surface exchanges).
+    fn amo_fetch(
+        &self,
+        peer: &Self::Ep,
+        op: FetchAmoOp,
+        width: AmoWidth,
+        operand: u64,
+        offset: u64,
+    ) -> Result<u64> {
+        let addr = Self::heap_address(peer, offset)?;
+        self.worker.with(|worker| match (op, width) {
+            (FetchAmoOp::Add, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fadd32(worker, operand as u32, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::Add, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fadd64(worker, operand, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
+            (FetchAmoOp::Xor, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fxor32(worker, operand as u32, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::Xor, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fxor64(worker, operand, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
+            (FetchAmoOp::Swap, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fswap32(worker, operand as u32, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::Swap, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fswap64(worker, operand, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
+        })
+    }
+
+    /// Compare-and-swap (strict): complete in-call, return the
+    /// pre-operation value. UCX's plain `amo_cswap*` discards the old
+    /// value (`AmoCompletion<()>`), so this posts the fetch-cswap
+    /// (`amo_fcswap*`) — the same remote compare-and-swap with the old
+    /// value handed back — which is what the surface's return contract
+    /// needs.
+    fn amo_cswap(
+        &self,
+        peer: &Self::Ep,
+        width: AmoWidth,
+        expected: u64,
+        replacement: u64,
+        offset: u64,
+    ) -> Result<u64> {
+        let addr = Self::heap_address(peer, offset)?;
+        self.worker.with(|worker| match width {
+            AmoWidth::W32 => {
+                let completion = peer
+                    .endpoint
+                    .amo_fcswap32(
+                        worker,
+                        expected as u32,
+                        replacement as u32,
+                        addr,
+                        &peer.rkey,
+                    )
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            AmoWidth::W64 => {
+                let completion = peer
+                    .endpoint
+                    .amo_fcswap64(worker, expected, replacement, addr, &peer.rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
+        })
+    }
+
+    /// Graceful, fence-ordered peer teardown (the `finalize` sequence):
+    /// rkey destroyed first, then every endpoint closed with flush,
+    /// progressing until each close completes. `finalize`'s PMIx fence
+    /// follows, so no PE destroys its worker before every PE closed its
+    /// endpoints.
+    fn close_peers(&self, peers: Vec<Self::Ep>) {
+        self.worker.with(|worker| {
+            // In-flight close requests (OwningRequest<()>), polled below.
+            let mut in_flight: Vec<ucx_sys::OwningRequest<'_, ()>> = Vec::new();
+            for peer in peers {
+                // `UcxPeerEndpoint` implements Drop (its field order IS the
+                // destroy-order invariant), so move the fields out through
+                // a ManuallyDrop: the rkey is destroyed explicitly first,
+                // then the endpoint is closed gracefully; the wrapper's
+                // Drop never runs. The Arc-shared peer VALUE the fields
+                // were moved out of is never dropped afterwards (the
+                // leaked snapshot holds a live clone of every peer Arc, so
+                // its refcount never reaches zero) — see
+                // `crate::init::leak_hot`.
+                let peer = std::mem::ManuallyDrop::new(peer);
+                let peer: &UcxPeerEndpoint = &peer;
+                // SAFETY: `peer` is a ManuallyDrop wrapper, so the
+                // ptr::read values below are the ONLY owners of these
+                // handles; the wrapper's drop never runs.
+                let rkey = unsafe { std::ptr::read(std::ptr::addr_of!(peer.rkey)) };
+                let endpoint = unsafe { std::ptr::read(std::ptr::addr_of!(peer.endpoint)) };
+                drop(rkey);
+                match endpoint.close(worker, ucx_sys::ep::CloseMode::Flush) {
+                    Ok(ucx_sys::Completion::Immediate(())) => {} // closed inline
+                    Ok(ucx_sys::Completion::Pending(request)) => in_flight.push(request),
+                    Err(error) => {
+                        eprintln!("openshmem: endpoint close failed at finalize: {error:?}")
+                    }
+                }
+            }
+            let deadline = std::time::Instant::now() + EP_CLOSE_DRAIN_TIMEOUT;
+            while !in_flight.is_empty() {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "openshmem: endpoint close drain timed out at finalize; \
+                         proceeding with worker teardown"
+                    );
+                    break;
+                }
+                worker.progress();
+                let mut still_open = Vec::with_capacity(in_flight.len());
+                for request in std::mem::take(&mut in_flight) {
+                    match request.try_complete() {
+                        // Completed — the close request frees itself.
+                        Ok(_) => {}
+                        Err(still) => still_open.push(still),
+                    }
+                }
+                in_flight = still_open;
+            }
+            // Any leftover close requests drop here: OwningRequest's Drop is
+            // the audited cancel + leak-on-timeout fail-safe.
+        });
+    }
+}
+
+/// How long `close_peers`' flush-drain waits before proceeding to the
+/// worker teardown (mirrors the `finalize` constant it absorbed).
+const EP_CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A fully-addressed UCX connection to one peer: the endpoint plus the
+/// remote key for that peer's symmetric heap (and the peer's heap base,
+/// which turns symmetric offsets into virtual addresses).
+///
+/// ## Field drop order is load-bearing
+///
+/// `rkey` is destroyed FIRST (ucx-rs's `RemoteKey::drop` runs
+/// `ucp_rkey_destroy` under the assumption that the endpoint the key was
+/// unpacked on is still alive), then the `endpoint`. The `Drop` impl keeps
+/// the pair from being separated; the bootstrap constructs this type on
+/// the PE's owning thread and the crate's hot path only reads it.
+pub struct UcxPeerEndpoint {
+    rkey: ucx_sys::rma::RemoteKey<'static>,
+    endpoint: Ep,
+    heap_base: u64,
+}
+
+impl Drop for UcxPeerEndpoint {
+    /// Destroy the pair in the required order: `rkey` first, then
+    /// `endpoint`.
+    ///
+    /// The sequencing itself is carried by field declaration order — fields
+    /// drop after this method returns, in declaration order — but this impl
+    /// is required to keep that guarantee: a type with `Drop` cannot be
+    /// partially moved out of, so `rkey` and `endpoint` can never be
+    /// separated, which would break the destroy-order rule the
+    /// `RemoteKey<'static>` transmute in [`UcxPeerEndpoint::new`] relies on.
+    fn drop(&mut self) {
+        // Field drop order after this method: `rkey` (destroys the UCX rkey
+        // while its endpoint and worker are still alive), then `endpoint`.
+    }
+}
+
+impl UcxPeerEndpoint {
+    /// Unpack a framed rkey on `endpoint`.
+    ///
+    /// `RemoteKey` borrows the endpoint it was unpacked on; this struct owns
+    /// that endpoint for exactly as long, so the borrow is extended to
+    /// `'static` and made sound by the field order above (`rkey` is
+    /// declared and destroyed before `endpoint`) plus the `Drop` impl that
+    /// prevents the pair from being separated, rather than by a lifetime in
+    /// the struct type.
+    fn new(endpoint: Ep, rkey_bytes: &[u8], heap_base: u64) -> Result<Self> {
+        // SAFETY: the lifetime parameter of `RemoteKey` is `PhantomData` over
+        // the endpoint reference — the handle itself is a raw UCX rkey with
+        // no stored reference. The endpoint this key borrows is owned by the
+        // struct being constructed, which declares `rkey` before `endpoint`
+        // and implements `Drop`, so the key is always destroyed before the
+        // endpoint (ucx-rs's `RemoteKey::drop` requires its endpoint to be
+        // alive when `ucp_rkey_destroy` runs); the UCX destroy-order rule
+        // the lifetime encodes cannot be violated.
+        let rkey: ucx_sys::rma::RemoteKey<'static> = unsafe {
+            std::mem::transmute::<ucx_sys::rma::RemoteKey<'_>, ucx_sys::rma::RemoteKey<'static>>(
+                ucx_sys::rma::RemoteKey::unpack(&endpoint, rkey_bytes).map_err(Error::from)?,
+            )
+        };
+        Ok(Self {
+            rkey,
+            endpoint,
+            heap_base,
+        })
+    }
+}
+
+/// The UCX symmetric-heap segment: the registration (and, in
+/// [`AllocMode::Allocate`], the mapping) UCX owns on this PE's behalf,
+/// plus the packed rkey peers reach the heap through.
+///
+/// The allocator metadata lives above this in
+/// [`crate::symheap::SymHeap`]; this type is the registration itself.
+pub struct UcxHeap {
+    /// Declared first so UCX unmaps before the backing region is dropped.
+    /// In [`AllocMode::Allocate`] UCX owns the memory and `region` is
+    /// `None`; the handle is what unmaps (and frees) the segment.
+    #[allow(dead_code)]
+    memh: ucx_sys::memh::MemHandle,
+    /// The registered backing storage. `None` in [`AllocMode::Allocate`],
+    /// where UCX allocated the segment and owns the pages. Never read: the
+    /// field exists to own (and keep at a stable address) the registered
+    /// memory until the heap drops, after `memh` unmaps it.
+    #[allow(dead_code)]
+    region: Option<Vec<u64>>,
+    alloc_mode: AllocMode,
+    local_base: u64,
+    packed_rkey: Vec<u8>,
+}
+
+impl HeapSegment for UcxHeap {
+    fn local_base(&self) -> u64 {
+        self.local_base
+    }
+
+    fn packed_descriptor(&self) -> &[u8] {
+        &self.packed_rkey
+    }
+}
+
+impl UcxHeap {
+    /// Create and register a heap of exactly `size` bytes (8-byte rounded
+    /// up) using the given allocation mode — the former
+    /// `SymHeap::with_mode` body, unchanged.
+    ///
+    /// ## Modes
+    ///
+    /// - [`AllocMode::Private`] (the original behavior): the heap is a
+    ///   private `Vec` registered with UCX at its own address. RDMA
+    ///   transports reach it through the packed rkey.
+    /// - [`AllocMode::Allocate`]: the segment is mapped with
+    ///   `UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY` and a null
+    ///   address, so UCX allocates the memory and hands the base back
+    ///   through `MemHandle::query` (`field_mask = ADDRESS | LENGTH |
+    ///   MEM_TYPE`, set by ucx-rs's `query`). That UCX-returned base
+    ///   becomes `local_base()` — the local write pointer for direct
+    ///   table updates and the address peers address through
+    ///   `heap_base + offset`. On no-RDMA hosts UCX backs such segments
+    ///   with sysv/posix shared memory, which is what makes cross-process
+    ///   RMA work where a private `Vec` registration cannot.
+    pub fn with_mode(context: &Context, size: usize, mode: AllocMode) -> Result<Self> {
+        use ucx_sys::memh;
+        if size < crate::symheap::HEAP_ALIGNMENT {
+            return Err(Error::Usage("symmetric heap is too small"));
+        }
+        let words = size
+            .checked_add(std::mem::size_of::<u64>() - 1)
+            .ok_or(Error::Usage("symmetric heap size overflow"))?
+            / std::mem::size_of::<u64>();
+        let capacity = words * std::mem::size_of::<u64>();
+        let (memh, local_base, region) = match mode {
+            AllocMode::Private => {
+                let mut region = vec![0_u64; words];
+                let local_base = region.as_mut_ptr() as u64;
+                let mut params = memh::MemMapParamsBuilder::new();
+                params
+                    .address(region.as_mut_ptr() as *mut std::ffi::c_void)
+                    .length(capacity);
+                let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
+                (memh, local_base, Some(region))
+            }
+            AllocMode::Allocate => {
+                let mut params = memh::MemMapParamsBuilder::new();
+                params
+                    .address(std::ptr::null_mut())
+                    .length(capacity)
+                    .flags(UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY);
+                let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
+                // MemHandle::query sets field_mask = ADDRESS | LENGTH |
+                // MEM_TYPE, so this reads the UCX-returned base, the actual
+                // mapped length, and the memory type in one call.
+                let attr = memh.query().map_err(Error::from)?;
+                let base = attr.address();
+                if base.is_null() {
+                    return Err(Error::Internal(
+                        "UCX returned a null base for the allocated symmetric heap",
+                    ));
+                }
+                if attr.length() < capacity {
+                    return Err(Error::Internal(
+                        "UCX allocated less than the requested symmetric heap size",
+                    ));
+                }
+                if attr.mem_type() != ucx_sys::MemoryType::Host {
+                    return Err(Error::Internal(
+                        "UCX allocated the symmetric heap in non-host memory",
+                    ));
+                }
+                (memh, base as u64, None)
+            }
+        };
+        let packed_rkey = memh::pack_rkey(context, &memh)
+            .map_err(Error::from)?
+            .as_bytes()
+            .to_vec();
+        Ok(Self {
+            memh,
+            region,
+            alloc_mode: mode,
+            local_base,
+            packed_rkey,
+        })
+    }
+
+    /// The allocation mode this heap segment was created with.
+    pub fn alloc_mode(&self) -> AllocMode {
+        self.alloc_mode
+    }
+}
+
+/// The UCX handle behind a posted non-blocking `putmem`: the raw UCX
+/// request, the owned source buffer, and the co-owning `StWorker` clone
+/// every request-handle use runs through.
+pub struct UcxPutOp {
+    /// The in-flight put. `None` once complete (or when the post
+    /// short-circuited: empty payload or inline UCX completion). Only
+    /// touched inside `with_worker` on the owning thread.
+    request: Option<ucx_sys::Request>,
+    /// The source bytes, read by UCX until the request completes.
+    buffer: Vec<u8>,
+    /// Co-owns the UCX worker; every request-handle use runs through this.
+    worker: StWorker,
+}
+
+impl PutOpHandle for UcxPutOp {
+    /// Poll once, driving one round of worker progress first (the
+    /// progress guarantee: a poll loop can never starve the transport).
+    fn poll(&mut self) -> Result<bool> {
+        let Some(request) = self.request.take() else {
+            return Ok(true);
+        };
+        // SAFETY of the handle touch: this closure runs on the PE's owning
+        // thread (the single-thread contract — no lock exists or is
+        // needed); the request was posted on this worker, whose
+        // allocation this request co-owns.
+        let (still, outcome) = self.worker.with(|worker| {
+            // Progress guarantee: every poll advances the worker first, so a
+            // poll loop can never starve the transport (SOS complete_op
+            // model; see the crate-level docs).
+            worker.progress();
+            poll_raw(request)
+        });
+        self.request = still;
+        outcome
+    }
+
+    /// Fail-safe for an in-flight put: run ucx-rs's `OwningRequest::drop`
+    /// semantics (cancel, bounded progress, leak on timeout) on the owning
+    /// thread — no lock exists to hold (the single-thread contract is what
+    /// makes the cancel/progress loop sound). This is the path a panic
+    /// during `wait` unwinds into.
+    fn abandon(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let buffer = std::mem::take(&mut self.buffer);
+        self.worker.with(|worker| {
+            // Hand the live handle and the buffer to a fresh `OwningRequest`
+            // bound to THIS closure's worker borrow, then let its Drop
+            // fail-safe run: ucp_request_cancel + up to
+            // `DROP_PROGRESS_BUDGET` progress rounds, freeing the request
+            // and dropping the buffer on completion, leaking both on
+            // timeout. Nothing escapes the closure.
+            //
+            // SAFETY: `handle` is the return value of the `ucp_put_nbx` post
+            // that created this request (kept in the `Request` wrapper,
+            // never freed), it was posted on this worker, and it accesses
+            // only `buffer`'s stable heap storage, which is exactly the
+            // `data` handed over here. Forgetting the wrapper first leaves
+            // the handle with a single owner: the `OwningRequest` this call
+            // constructs.
+            let handle = request.as_ptr();
+            std::mem::forget(request);
+            debug_assert!(!handle.is_null(), "in-flight request handle is live");
+            let _ = unsafe { ucx_sys::completion::status_ptr_with_data(handle, buffer, worker) };
+        });
+    }
+}
+
+/// The UCX handle behind a posted non-blocking `getmem`: the raw request,
+/// the owned destination buffer, and the co-owning `StWorker` clone.
+pub struct UcxGetOp {
+    /// The in-flight get. Only touched inside `with_worker` on the owning
+    /// thread.
+    request: Option<ucx_sys::Request>,
+    /// The in-flight destination buffer (UCX writes into it); handed back
+    /// on completion.
+    buffer: Option<Vec<u8>>,
+    /// Co-owns the UCX worker; every request-handle use runs through this.
+    worker: StWorker,
+}
+
+impl crate::transport::GetOpHandle for UcxGetOp {
+    /// Poll once, driving one round of worker progress first; the
+    /// completing poll hands the filled buffer back.
+    fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(request) = self.request.take() else {
+            // Inline completion at post time, or a completed poll: the
+            // buffer is handed back exactly once (this `take`).
+            return Ok(self.buffer.take());
+        };
+        // SAFETY of the handle touch: as in `UcxPutOp::poll` — the
+        // closure runs on the PE's owning thread (no lock exists; the
+        // single-thread contract is the safety story) and the worker
+        // outlives this request.
+        let (still, outcome) = self.worker.with(|worker| {
+            // Progress guarantee: every poll advances the worker first.
+            worker.progress();
+            poll_raw(request)
+        });
+        match outcome {
+            Ok(true) => {
+                self.request = still;
+                Ok(self.buffer.take())
+            }
+            Ok(false) => {
+                self.request = still;
+                Ok(None)
+            }
+            Err(error) => {
+                // Completed with an error: UCX is done writing the buffer,
+                // so it is dropped rather than kept in flight.
+                self.request = still;
+                self.buffer = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Fail-safe for an in-flight get: as `UcxPutOp::abandon`, on the
+    /// owning thread — cancel, bounded progress, leak request and buffer
+    /// on timeout.
+    fn abandon(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let Some(buffer) = self.buffer.take() else {
+            return;
+        };
+        self.worker.with(|worker| {
+            // SAFETY: as in `UcxPutOp::abandon` — `handle` is the
+            // `ucp_get_nbx` return value, posted on this worker and never
+            // freed, and it accesses only `buffer`'s stable heap storage,
+            // which is handed over as the `OwningRequest`'s data. The
+            // wrapper is forgotten first so the handle has one owner.
+            let handle = request.as_ptr();
+            std::mem::forget(request);
+            debug_assert!(!handle.is_null(), "in-flight request handle is live");
+            let _ = unsafe { ucx_sys::completion::status_ptr_with_data(handle, buffer, worker) };
+        });
+    }
+}
+
+/// Flush one endpoint to remote completion on the caller's owning
+/// thread (no lock exists under the Single-mode worker; the flush is
+/// what `quiet_ep` completes posted AMOs with — the flush contract
+/// covers all outstanding operations at origin and target).
+fn flush_endpoint(endpoint: &ep::Ep, worker: &ucx_sys::worker::Worker) -> Result<()> {
+    let params = RequestParamBuilder::new().build();
+    match endpoint.flush(worker, &params).map_err(Error::from)? {
+        Completion::Immediate(()) => Ok(()), // flushed inline
+        Completion::Pending(mut request) => loop {
+            worker.progress();
+            match request.try_complete() {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(failed)) => return Err(Error::from(failed.status)),
+                Err(still) => request = still,
+            }
+        },
     }
 }
 
@@ -374,13 +1101,13 @@ impl Transport for UcxTransport {
 ///
 /// This uses ucx-rs's deprecated raw-pointer entry point deliberately: the
 /// owned API's `OwningRequest` stores the `&Worker` reborrow of the
-/// `with_worker` closure and cannot leave the closure it was created in, while
-/// a request that must survive between polls needs a handle-only
-/// representation. With the empty `RequestParam` used by
-/// `PutmemRequest`/`GetmemRequest` (field mask 0), the raw call passes
-/// UCX exactly the parameters the owned API would derive for it; the only
-/// difference is the absent `Host` memory-type hint, which leaves UCX to
-/// detect host memory itself, as every raw C-API call does.
+/// `with_worker` closure and cannot leave the closure it was created in,
+/// while a request that must survive between polls needs a handle-only
+/// representation. With the empty `RequestParam` used by the nb requests
+/// (field mask 0), the raw call passes UCX exactly the parameters the
+/// owned API would derive for it; the only difference is the absent
+/// `Host` memory-type hint, which leaves UCX to detect host memory
+/// itself, as every raw C-API call does.
 ///
 /// # Safety
 ///
@@ -444,17 +1171,43 @@ pub(crate) unsafe fn post_raw_get(
     })
 }
 
+/// Poll a raw request handle once; the caller must be on the PE's owning
+/// thread — the single-thread contract is the safety story (there is no
+/// lock; this is only called inside `with_worker`).
+///
+/// On completion (success or error) UCX is done with the request's buffer,
+/// so the request handle is freed and `None` is handed back with the
+/// outcome; while still in flight the handle is returned for the next poll.
+fn poll_raw(request: ucx_sys::Request) -> (Option<ucx_sys::Request>, Result<bool>) {
+    match request.check_finished() {
+        // Still in flight: hand the handle back for the next poll.
+        Ok(false) => (Some(request), Ok(false)),
+        // Completed successfully: free the request; the buffer is no longer
+        // read by UCX.
+        Ok(true) => {
+            request.free();
+            (None, Ok(true))
+        }
+        // Completed with an error (including cancellation): UCX is also
+        // finished with the buffer, so the request can be freed.
+        Err(status) => {
+            request.free();
+            (None, Err(Error::from(status)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rma::PutmemRequest;
+    use crate::transport::GetOpHandle;
 
     #[test]
     fn creates_rma_worker_and_loopback_capability() {
         let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
         assert!(transport.capabilities().rma);
         assert!(transport.capabilities().loopback);
-        assert!(!transport.packed_address().is_empty());
+        assert!(!transport.packed_address().expect("blob").is_empty());
     }
 
     /// The transport must run its worker in `ThreadMode::Single` after init
@@ -481,47 +1234,124 @@ mod tests {
         assert_eq!(mode, ucx_sys::ThreadMode::Single);
     }
 
+    /// Test scaffolding: a fully-addressed loopback peer — the endpoint
+    /// addressed to this worker, with a locally-registered target the
+    /// transport's own registration path owns.
+    ///
+    /// Declaration order is the teardown order: `peer` (its rkey was
+    /// unpacked on the context `transport` owns) drops first, then the
+    /// registration and its target, and the transport (context + worker)
+    /// last — the same UCX close-order discipline `ShmemState` follows.
+    struct Loopback {
+        peer: UcxPeerEndpoint,
+        #[allow(dead_code)]
+        memh: ucx_sys::memh::MemHandle,
+        target: Vec<u8>,
+        transport: UcxTransport,
+    }
+
+    /// Build the loopback pair the transport tests use: a registered 4 KiB
+    /// target, its rkey unpacked on a self-endpoint, with the peer's heap
+    /// base set to the target's own base (offsets then address the target
+    /// directly, as the hot path's `heap_base + offset` does).
+    fn loopback(transport: UcxTransport) -> Loopback {
+        let mut target = vec![0_u8; 4096];
+        // The owned-registration path `UcxHeap::with_mode`'s Private arm
+        // uses (an owned `MemHandle`, no borrow of `target` — the struct
+        // keeps the registration alive past the registration's target
+        // through field order).
+        let mut params = ucx_sys::memh::MemMapParamsBuilder::new();
+        params
+            .address(target.as_mut_ptr() as *mut std::ffi::c_void)
+            .length(target.len());
+        let memh = ucx_sys::memh::MemHandle::map(transport.context(), &mut params)
+            .expect("registered heap");
+        let packed_rkey = ucx_sys::memh::pack_rkey(transport.context(), &memh)
+            .expect("pack heap rkey")
+            .as_bytes()
+            .to_vec();
+        let endpoint = transport.loopback_endpoint().expect("self endpoint");
+        let base = target.as_ptr() as u64;
+        let peer = UcxPeerEndpoint::new(endpoint, &packed_rkey, base).expect("loopback peer");
+        Loopback {
+            transport,
+            memh,
+            target,
+            peer,
+        }
+    }
+
+    /// Drive an owned RMA request to completion inside a `with_worker`
+    /// closure — the test twin of `drive_owned`'s inner loop.
+    fn complete_owned<D>(
+        worker: &ucx_sys::worker::Worker,
+        posted: std::result::Result<
+            ucx_sys::Completion<D, ucx_sys::OwningRequest<'_, D>>,
+            ucx_sys::Status,
+        >,
+    ) -> Result<D> {
+        let mut request = match posted.map_err(Error::from)? {
+            ucx_sys::Completion::Immediate(data) => return Ok(data),
+            ucx_sys::Completion::Pending(request) => request,
+        };
+        loop {
+            worker.progress();
+            match request.try_complete() {
+                Ok(Ok(data)) => return Ok(data),
+                Ok(Err(failed)) => return Err(Error::from(failed.status)),
+                Err(still) => request = still,
+            }
+        }
+    }
+
     #[test]
     fn loopback_rma_put_get_roundtrip_uses_real_completion_path() {
-        use ucx_sys::rma::RemoteKey;
-
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mut target = vec![0_u8; 4096];
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
-            .expect("registered heap");
-        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("pack heap rkey");
-        let endpoint = transport.loopback_endpoint().expect("self endpoint");
-        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
         // NO_IMM_CMPL defers the operation so the test exercises the pending
         // completion path, not UCX's inline short-put fast path.
         let params = RequestParamBuilder::new().no_imm_cmpl().build();
         let source = b"loopback RMA".to_vec();
-        let target_addr = target.as_ptr() as u64;
+        let target_addr = lb.target.as_ptr() as u64;
 
-        transport
-            .drive_owned(|worker| {
-                endpoint.rma_put(worker, source.clone(), target_addr, &rkey, &params)
+        lb.transport
+            .with_worker(|worker| {
+                let completion = lb.peer.endpoint.rma_put(
+                    worker,
+                    source.clone(),
+                    target_addr,
+                    &lb.peer.rkey,
+                    &params,
+                );
+                complete_owned(worker, completion).map(|_| ())
             })
             .expect("loopback put");
-        transport.fence().expect("ordering fence");
-        transport
-            .drive_owned(|worker| {
-                endpoint.rma_put(worker, source.clone(), target_addr, &rkey, &params)
+        lb.transport.fence().expect("ordering fence");
+        lb.transport
+            .with_worker(|worker| {
+                let completion = lb.peer.endpoint.rma_put(
+                    worker,
+                    source.clone(),
+                    target_addr,
+                    &lb.peer.rkey,
+                    &params,
+                );
+                complete_owned(worker, completion).map(|_| ())
             })
             .expect("second loopback put");
-        transport
-            .drive_owned(|worker| endpoint.flush(worker, &params))
+        lb.transport
+            .with_worker(|worker| flush_endpoint(&lb.peer.endpoint, worker))
             .expect("endpoint flush");
-        let destination = transport
-            .drive_owned(|worker| {
-                endpoint.rma_get(
+        let destination = lb
+            .transport
+            .with_worker(|worker| {
+                let completion = lb.peer.endpoint.rma_get(
                     worker,
                     vec![0_u8; source.len()],
                     target_addr,
-                    &rkey,
+                    &lb.peer.rkey,
                     &params,
-                )
+                );
+                complete_owned(worker, completion)
             })
             .expect("loopback get");
 
@@ -530,74 +1360,66 @@ mod tests {
 
     #[test]
     fn loopback_nb_put_get_roundtrip_completes_via_polling() {
-        use ucx_sys::rma::RemoteKey;
-
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mut target = vec![0_u8; 4096];
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
-            .expect("registered heap");
-        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("pack heap rkey");
-        let endpoint = transport.loopback_endpoint().expect("self endpoint");
-        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
-        let target_addr = target.as_ptr() as u64;
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
         let source: Vec<u8> = (0..64u8).collect();
 
         // Post a put window; it must NOT complete the transfer synchronously
         // (the caller is expected to poll).
-        let mut put = transport
-            .put_nb(&endpoint, &rkey, source.clone(), target_addr)
+        let mut put = lb
+            .transport
+            .put_nb(&lb.peer, source.clone(), 0)
             .expect("post nb put");
-        // test() drives progress itself; poll to completion.
+        // poll() drives progress itself; poll to completion.
         let mut polls = 0;
-        while !put.test().expect("poll nb put") {
+        while !put.poll().expect("poll nb put") {
             polls += 1;
             assert!(polls < 10_000, "nb put did not complete");
         }
-        // test() stays true after completion.
-        assert!(put.test().expect("re-poll completed put"));
-        put.wait().expect("wait on completed put");
+        // poll() stays true after completion.
+        assert!(put.poll().expect("re-poll completed put"));
 
         // A concurrent get window reads the bytes back.
-        let mut get = transport
-            .get_nb(&endpoint, &rkey, source.len(), target_addr)
+        let mut get = lb
+            .transport
+            .get_nb(&lb.peer, source.len(), 0)
             .expect("post nb get");
-        let observed = get.wait().expect("nb get completes");
+        let observed = loop {
+            if let Some(bytes) = get.poll().expect("nb get poll") {
+                break bytes;
+            }
+            std::thread::yield_now();
+        };
         assert_eq!(observed, source);
-        assert!(get.test().expect("poll completed get"));
     }
 
     #[test]
     fn nb_requests_short_circuit_empty_transfers() {
-        use ucx_sys::rma::RemoteKey;
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
 
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mut target = vec![0_u8; 64];
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
-            .expect("registered heap");
-        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("pack heap rkey");
-        let endpoint = transport.loopback_endpoint().expect("self endpoint");
-        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
-
-        // Empty payload: already complete, no UCX request posted.
-        let mut put = transport
-            .put_nb(&endpoint, &rkey, Vec::new(), target.as_ptr() as u64)
+        // Empty payload: never posted, already complete.
+        let mut put = lb
+            .transport
+            .put_nb(&lb.peer, Vec::new(), 0)
             .expect("empty nb put");
-        assert!(put.test().expect("empty put is complete"));
-        put.wait().expect("empty put wait");
-
-        // Zero length: already complete with an empty buffer.
-        let mut get = transport
-            .get_nb(&endpoint, &rkey, 0, target.as_ptr() as u64)
+        assert!(put.poll().expect("empty put is complete"));
+        // Zero length: never posted, hands back an empty buffer.
+        let mut get = lb
+            .transport
+            .get_nb(&lb.peer, 0, 0)
             .expect("zero-length nb get");
-        assert!(get.test().expect("zero-length get is complete"));
-        assert_eq!(get.wait().expect("zero-length get wait"), Vec::<u8>::new());
+        let bytes = loop {
+            if let Some(bytes) = get.poll().expect("zero-length get poll") {
+                break bytes;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(bytes, Vec::<u8>::new());
     }
-    /// Dropping an in-flight request must run the cancel + bounded-progress
-    /// fail-safe entirely on the owning thread and still free the request
-    /// (not leak it) when the operation completes. This is the path a panic
-    /// during `wait()` unwinds into.
+
+    /// Dropping an in-flight put request must run the cancel +
+    /// bounded-progress fail-safe entirely on the owning thread and still
+    /// free the request (not leak it) when the operation completes. This is
+    /// the path a panic during a `wait` unwinds into.
     ///
     /// `put_nb` posts with default parameters, which let UCX complete a
     /// small loopback put inline — so the in-flight state is forced the same
@@ -606,77 +1428,180 @@ mod tests {
     /// ucx-rs's owned API derives for `NO_IMM_CMPL` posts.
     #[test]
     fn dropping_an_in_flight_nb_put_runs_the_thread_local_fail_safe() {
-        use ucx_sys::rma::RemoteKey;
-
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mut target = vec![0_u8; 4096];
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
-            .expect("registered heap");
-        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("pack heap rkey");
-        let endpoint = transport.loopback_endpoint().expect("self endpoint");
-        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
-        let target_addr = target.as_ptr() as u64;
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
+        let target_addr = lb.target.as_ptr() as u64;
         let source: Vec<u8> = (0..64u8).collect();
         let params = RequestParamBuilder::new()
             .no_imm_cmpl()
             .datatype(ucx_sys::dt::dt_make_contig(1))
             .build();
 
-        // Post on the owning thread through the same raw entry point `put_nb`
-        // uses, with the forced-deferred parameters, and hold the request in
-        // flight inside a `PutmemRequest`.
-        let request = transport
+        // Post on the owning thread through the same raw entry point
+        // `put_nb` uses, with the forced-deferred parameters, and wrap the
+        // handle in the same op type `put_nb` returns.
+        let request = lb
+            .transport
             .with_worker(|_worker| {
                 // SAFETY: this runs on the owning thread (single-thread
                 // contract), `source` is owned below at a stable heap
                 // address, and the endpoint/rkey belong to this worker.
-                unsafe { post_raw_put(&endpoint, &source, target_addr, &rkey, &params) }
+                unsafe {
+                    post_raw_put(
+                        &lb.peer.endpoint,
+                        &source,
+                        target_addr,
+                        &lb.peer.rkey,
+                        &params,
+                    )
+                }
             })
             .expect("post deferred nb put");
         assert!(request.is_some(), "NO_IMM_CMPL put must still be in flight");
-        let put = PutmemRequest::new(
+        let mut put = UcxPutOp {
             request,
-            source.clone(),
-            transport.clone_worker(),
-            transport.outstanding_requests(),
-        );
+            buffer: source.clone(),
+            worker: lb.transport.worker.clone(),
+        };
 
         // Drop in flight: the fail-safe cancels and drives the worker until
         // the request completes (RMA requests ignore cancel and complete
         // normally), then frees the request and drops the buffer.
-        drop(put);
+        put.abandon();
 
         // The request was really freed (not leaked): the endpoint still
         // flushes cleanly and the dropped put's bytes are visible locally.
-        transport
-            .drive_owned(|worker| endpoint.flush(worker, &RequestParamBuilder::new().build()))
+        lb.transport
+            .with_worker(|worker| flush_endpoint(&lb.peer.endpoint, worker))
             .expect("endpoint flush after in-flight drop");
-        assert_eq!(&target[..source.len()], &source[..]);
+        assert_eq!(&lb.target[..source.len()], &source[..]);
     }
 
-    /// The get-side twin of the in-flight drop test: dropping an in-flight
-    /// `GetmemRequest` must run the fail-safe on the owning thread and leave the
-    /// worker usable afterwards.
+    /// The public `atomic_*` wrappers and signed bit-pattern casts are
+    /// runtime-untested pending a multi-PE AMO-capable fixture; the
+    /// loopback endpoint cannot exercise UCX atomics (no AM handler).
+    /// This test pins the backend's own AMO surface over a locally
+    /// registered target, kept `#[ignore]`d for the same reason it
+    /// always was: a loopback self transport cannot execute UCX
+    /// atomics, so it only runs where the transport can serve them.
+    #[test]
+    #[ignore = "loopback self transport cannot execute UCX atomics (no AM handler); requires a multi-PE AMO-capable fixture"]
+    fn loopback_integer_atomics_use_real_completion_and_fetch_replies() {
+        let transport = UcxTransport::new(1).expect("UCX transport");
+        let mut target = vec![0_u64; 1];
+        // SAFETY: u64 has no invalid bit patterns and the slice covers exactly
+        // the initialized allocation for the duration of the registered handle.
+        let target_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                target.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(target.as_slice()),
+            )
+        };
+        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), target_bytes, 0)
+            .expect("registered atomic target");
+        let packed = ucx_sys::memh::pack_rkey(transport.context(), memh.mem_handle())
+            .expect("packed target rkey")
+            .as_bytes()
+            .to_vec();
+        let endpoint = transport.loopback_endpoint().expect("loopback endpoint");
+        let rkey = ucx_sys::rma::RemoteKey::unpack(&endpoint, &packed).expect("unpacked rkey");
+        let params = RequestParamBuilder::new().build();
+        let address = target.as_ptr() as u64;
+
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_swap64(worker, 10, address, &rkey, &params)
+                .expect("swap");
+            complete_amo(worker, completion).expect("swap completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_add64(worker, 5, address, &rkey, &params)
+                .expect("add");
+            complete_amo(worker, completion).expect("add completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_xor64(worker, 0b11, address, &rkey, &params)
+                .expect("xor");
+            complete_amo(worker, completion).expect("xor completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_and64(worker, !0b10, address, &rkey, &params)
+                .expect("and");
+            complete_amo(worker, completion).expect("and completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_or64(worker, 0b100, address, &rkey, &params)
+                .expect("or");
+            complete_amo(worker, completion).expect("or completion");
+        });
+        transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_cswap64(worker, 12, 20, address, &rkey, &params)
+                .expect("compare-and-swap");
+            complete_amo(worker, completion).expect("compare-and-swap completion");
+        });
+        assert_eq!(target[0], 20);
+
+        let old = transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_fadd64(worker, 2, address, &rkey)
+                .expect("fetch-add");
+            complete_fetch(worker, completion).expect("fetch-add completion")
+        });
+        assert_eq!(old, 20);
+        assert_eq!(target[0], 22);
+
+        let old = transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_fxor64(worker, 0b11, address, &rkey)
+                .expect("fetch-xor");
+            complete_fetch(worker, completion).expect("fetch-xor completion")
+        });
+        assert_eq!(old, 22);
+        assert_eq!(target[0], 21);
+
+        let old = transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_fswap64(worker, 7, address, &rkey)
+                .expect("fetch-swap");
+            complete_fetch(worker, completion).expect("fetch-swap completion")
+        });
+        assert_eq!(old, 21);
+        assert_eq!(target[0], 7);
+
+        let old = transport.with_worker(|worker| {
+            let completion = endpoint
+                .amo_fcswap64(worker, 7, 9, address, &rkey)
+                .expect("fetch-compare-and-swap");
+            complete_fetch(worker, completion).expect("fetch-compare-and-swap completion")
+        });
+        assert_eq!(old, 7);
+        assert_eq!(target[0], 9);
+    }
+
+    /// The get-side twin of the in-flight drop test: abandoning an
+    /// in-flight get must run the fail-safe on the owning thread and leave
+    /// the worker usable afterwards.
     #[test]
     fn dropping_an_in_flight_nb_get_runs_the_thread_local_fail_safe() {
-        use ucx_sys::rma::RemoteKey;
-
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mut target = vec![0_u8; 4096];
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
-            .expect("registered heap");
-        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("pack heap rkey");
-        let endpoint = transport.loopback_endpoint().expect("self endpoint");
-        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
-        let target_addr = target.as_ptr() as u64;
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
+        let target_addr = lb.target.as_ptr() as u64;
         // Seed the target so the in-flight get has real data to read.
         let seed: Vec<u8> = (0..64u8).collect();
         let put_params = RequestParamBuilder::new().build();
-        transport
-            .drive_owned(|worker| {
-                endpoint.rma_put(worker, seed.clone(), target_addr, &rkey, &put_params)
+        lb.transport
+            .with_worker(|worker| {
+                let completion = lb.peer.endpoint.rma_put(
+                    worker,
+                    seed.clone(),
+                    target_addr,
+                    &lb.peer.rkey,
+                    &put_params,
+                );
+                complete_owned(worker, completion).map(|_| ())
             })
             .expect("seed put");
         let params = RequestParamBuilder::new()
@@ -685,85 +1610,47 @@ mod tests {
             .build();
 
         let mut buffer = vec![0_u8; seed.len()];
-        let request = transport
+        let request = lb
+            .transport
             .with_worker(|_worker| {
                 // SAFETY: this runs on the owning thread (single-thread
                 // contract), `buffer` is owned below at a stable heap
                 // address, and the endpoint/rkey belong to this worker.
-                unsafe { post_raw_get(&endpoint, &mut buffer, target_addr, &rkey, &params) }
+                unsafe {
+                    post_raw_get(
+                        &lb.peer.endpoint,
+                        &mut buffer,
+                        target_addr,
+                        &lb.peer.rkey,
+                        &params,
+                    )
+                }
             })
             .expect("post deferred nb get");
         assert!(request.is_some(), "NO_IMM_CMPL get must still be in flight");
-        let get = crate::rma::GetmemRequest::new(
+        let mut get = UcxGetOp {
             request,
-            Some(buffer),
-            None,
-            transport.clone_worker(),
-            transport.outstanding_requests(),
-        );
+            buffer: Some(buffer),
+            worker: lb.transport.worker.clone(),
+        };
 
-        drop(get);
+        get.abandon();
 
         // The fail-safe completed and freed the request; the worker and
         // endpoint are still usable for new operations.
-        transport
-            .drive_owned(|worker| endpoint.flush(worker, &RequestParamBuilder::new().build()))
+        lb.transport
+            .with_worker(|worker| flush_endpoint(&lb.peer.endpoint, worker))
             .expect("endpoint flush after in-flight drop");
-        let observed = transport
-            .get_nb(&endpoint, &rkey, seed.len(), target_addr)
-            .expect("fresh nb get after drop")
-            .wait()
-            .expect("nb get completes");
+        let mut fresh = lb
+            .transport
+            .get_nb(&lb.peer, seed.len(), 0)
+            .expect("fresh nb get after drop");
+        let observed = loop {
+            if let Some(bytes) = fresh.poll().expect("nb get poll") {
+                break bytes;
+            }
+            std::thread::yield_now();
+        };
         assert_eq!(observed, seed);
-    }
-
-    /// The transport's teardown ledger counts exactly the live nb requests:
-    /// every construction path (posted, inline-complete, empty
-    /// short-circuit) registers, and every drop path releases. A zero count
-    /// is what `finalize` waits on before destroying the UCX context, so a
-    /// mis-wired register/release pair fails here instead of racing at
-    /// teardown.
-    #[test]
-    fn nb_requests_register_with_the_teardown_ledger_until_dropped() {
-        use ucx_sys::rma::RemoteKey;
-
-        let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mut target = vec![0_u8; 64];
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), &mut target, 0)
-            .expect("registered heap");
-        let packed_rkey = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("pack heap rkey");
-        let endpoint = transport.loopback_endpoint().expect("self endpoint");
-        let rkey = RemoteKey::unpack(&endpoint, &packed_rkey).expect("own framed rkey");
-        let target_addr = target.as_ptr() as u64;
-        let ledger = transport.outstanding_requests();
-
-        assert_eq!(ledger.count(), 0, "no requests are live yet");
-        let put = transport
-            .put_nb(&endpoint, &rkey, vec![7_u8; 8], target_addr)
-            .expect("post nb put");
-        assert_eq!(ledger.count(), 1, "a posted put is outstanding");
-        let get = transport
-            .get_nb(&endpoint, &rkey, 8, target_addr)
-            .expect("post nb get");
-        assert_eq!(ledger.count(), 2, "a posted get is outstanding");
-        // The empty short-circuits register too: they still hold a worker
-        // clone for as long as they live.
-        let empty_put = transport
-            .put_nb(&endpoint, &rkey, Vec::new(), target_addr)
-            .expect("empty nb put");
-        assert_eq!(ledger.count(), 3, "the empty short-circuit counts");
-        drop(empty_put);
-        assert_eq!(ledger.count(), 2);
-        drop(put);
-        drop(get);
-        assert_eq!(ledger.count(), 0, "every drop path releases");
-
-        // With the ledger drained, the transport's own scope exit runs the
-        // exact teardown finalize performs — the last worker clone (the
-        // transport's own) drops before the context. The transport is
-        // declared first, so its drop runs after this test's rkey/endpoint
-        // locals; dropping it any earlier would destroy the context under
-        // the still-registered memory region (the rcache holds it).
     }
 }

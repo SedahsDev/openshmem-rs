@@ -22,11 +22,33 @@ pmix = { path = "../pmix-rs" }
 # dependency CANNOT enforce a revision — this is a stated assumption,
 # not a pin; a real rev pin would be a git dependency plus a workflow
 # change.
-ucx-sys = { path = "../ucx-rs" }
+#
+# OPTIONAL since the compile-time transport option: the UCX backend is
+# gated behind the `ucx` feature (the default).
+ucx-sys = { path = "../ucx-rs", optional = true }
+# The libfabric backend's binding crate: libfabric-rs main (494cca0,
+# PR #7 merged) carries the 32-bit + bitwise AMO surfaces the backend
+# maps the SHMEM operations onto (`AtomicOp::Band/Bor/Bxor`,
+# `FetchAtomicOp`, 32-bit `AtomicElem` impls). A git dependency
+# resolves the crate's own `fi-sys` path member inside the checkout,
+# so no sibling clone is needed; a branch pin on a moving default is
+# the same tracked-HEAD discipline the ucx path dependency above
+# documents.
+libfabric-rs = { git = "https://github.com/SedahsDev/libfabric-rs", branch = "main", optional = true }
 ucc = { path = "../ucc-rs", optional = true }
 
 [features]
-default = []
+default = ["ucx"]
+# The compile-time transport option: exactly one of `ucx` (default) or
+# `libfabric` must be selected — src/lib.rs raises a compile_error! for
+# the both/neither cases, and this default is what makes the plain
+# `cargo build` keep the UCX behavior unchanged.
+ucx = ["dep:ucx-sys"]
+libfabric = ["dep:libfabric-rs"]
+# UCC-backed collectives. Requires the `ucx` transport: UCC's tl/ucp
+# component drives a UCX worker, and there is no libfabric tl component
+# in UCC 1.9 — selecting `collectives` together with `libfabric` is a
+# compile_error! (src/lib.rs) with that exact message.
 collectives = ["dep:ucc"]
 # Device-memory seam: a local `MemoryType` enum for future `*_ptr`
 # transfer entry points. Nothing consumes it yet — the gate keeps the

@@ -31,7 +31,9 @@ impl MemoryType {
     ///
     /// Reserved for the `*_ptr` wiring (nothing calls this yet outside
     /// tests); kept next to the enum so the mapping cannot drift from the
-    /// seam's intent.
+    /// seam's intent. UCX-only: the libfabric backend has no
+    /// device-memory seam yet.
+    #[cfg(feature = "ucx")]
     #[allow(dead_code)]
     pub(crate) fn to_ucx(self) -> ucx_sys::MemoryType {
         match self {
@@ -44,7 +46,8 @@ impl MemoryType {
     /// Map a ucx-rs memory type back onto this seam, when it is one the seam
     /// models. Non-CUDA device types (ROCm, oneAPI, RDMA) and UCX's "unknown"
     /// sentinel return `None` — the seam intentionally models only the
-    /// CUDA-host triangle osu uses today.
+    /// CUDA-host triangle osu uses today. UCX-only, as `to_ucx`.
+    #[cfg(feature = "ucx")]
     #[allow(dead_code)]
     pub(crate) fn from_ucx(memory_type: ucx_sys::MemoryType) -> Option<Self> {
         match memory_type {
@@ -60,6 +63,7 @@ impl MemoryType {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "ucx")]
     #[test]
     fn memory_type_maps_round_trip_through_ucx() {
         for local in [MemoryType::Host, MemoryType::Cuda, MemoryType::CudaManaged] {
@@ -68,12 +72,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ucx")]
     #[test]
     fn non_cuda_ucx_types_are_outside_the_seam() {
         assert_eq!(MemoryType::from_ucx(ucx_sys::MemoryType::Rocm), None);
         assert_eq!(MemoryType::from_ucx(ucx_sys::MemoryType::Unknown), None);
     }
 
+    #[cfg(feature = "ucx")]
     #[test]
     fn seam_is_local_and_exhaustive() {
         // Every variant is modeled explicitly - no passthrough default.

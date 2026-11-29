@@ -1,41 +1,72 @@
 //! The transport surface: the sealed set of backend operations every other
 //! module of this crate talks to.
 //!
-//! [`ucx::UcxTransport`] is the only implementation today, wrapping a
-//! UCX context and a `ThreadMode::Single` worker. The trait exists so the
-//! backend can become a **compile-time option**: the next step is a
-//! `libfabric` backend (`fi_getname`/`fi_mr_reg`/`fi_atomic*`) implementing
-//! this same surface, selected instead of UCX. The surface is therefore
-//! shaped by what the crate's modules actually call — put/get (blocking and
-//! windowed), the AMO families at their 32/64-bit widths, `quiet`/`quiet_pe`
-//! flushes, startup and address exchange, and the worker/context handling
-//! that the Single-mode threading contract governs — nothing more.
+//! The backend is a **compile-time option**: the `ucx` feature (the
+//! default) selects `ucx::UcxTransport`, the `libfabric` feature
+//! selects `libfabric::FiTransport`, and the crate refuses to build
+//! with both or neither (the `compile_error!`s in `crate::lib`'s root).
+//! Everything past this module — bootstrap, lifecycle, RMA, AMO,
+//! collectives — talks to the selected backend through [`Transport`]
+//! and its associated types only; the concrete backend is named in one
+//! place, the [`Backend`] alias, which is what `ShmemState` and the hot
+//! snapshot store. Selecting both or neither is rejected at compile
+//! time; the alias cannot name two backends or none.
+//!
+//! The surface is shaped by what the crate's modules actually call —
+//! put/get (blocking and windowed), the AMO families at their 32/64-bit
+//! widths, `quiet`/`quiet_pe` flushes, startup and address exchange,
+//! heap registration, and the progress/worker handling that the
+//! Single-mode threading contract governs — nothing more.
 //!
 //! ## Sealed
 //!
 //! The trait extends `private::Sealed`, which is closed to this crate, so
-//! no backend can be implemented outside it. That keeps the surface free to
-//! evolve with the backends that implement it (the upcoming feature switch
-//! and `libfabric` backend) without it being public API.
+//! no backend can be implemented outside it. That keeps the surface free
+//! to evolve with the backends that implement it without it being public
+//! API.
 //!
 //! ## Bootstrap blob contract
 //!
 //! `Transport::packed_address` and `Transport::create_endpoint` exchange
 //! an **opaque, backend-owned address blob** through the bootstrap channel
-//! ([`crate::bootstrap::handshake`]): UCX packs its worker address, a
-//! `libfabric` backend would publish its own format (e.g. `fi_getname`
-//! strings + memory-region key + heap base) — the bootstrap treats the blob
-//! as bytes, publishes it under `shmem.worker.addr`, and hands it back to
-//! `Transport::create_endpoint` verbatim; it never parses it.
+//! ([`crate::bootstrap::handshake`]): UCX packs its worker address,
+//! libfabric packs `fi_getname` bytes plus the heap's memory-region key
+//! and base (the blob is self-contained there) — the bootstrap treats
+//! the blob as bytes, publishes it under `shmem.worker.addr`, and hands
+//! it back to `Transport::create_endpoint` verbatim alongside the heap
+//! descriptor and base the exchange also publishes; it never parses it.
+//!
+//! ## Addressing contract
+//!
+//! Every data-plane method takes the symmetric-heap byte **offset** (the
+//! distance from the peer's heap base), not a raw virtual address: how a
+//! peer's heap is addressed is backend-owned. UCX translates
+//! `offset` into the peer's virtual address (`heap_base + offset` — the
+//! rkey the exchange carried refers to that registration); libfabric
+//! addresses `(fi_addr, mr_key, offset)` with the offset taken directly
+//! (probed `tcp;ofi_rxm` mr_mode 0: no `FI_MR_VIRT_ADDR`, the requested
+//! key is honored).
 //!
 //! ## Threading contract (the consumer's)
 //!
-//! Every backend runs under the crate's `SHMEM_THREAD_SINGLE` semantics: all
-//! interaction — startup, posts, gets, quiet/quiet_pe, held-request
+//! Every backend runs under the crate's `SHMEM_THREAD_SINGLE` semantics:
+//! all interaction — startup, posts, gets, quiet/quiet_pe, held-request
 //! `test`/`wait`/drop, `finalize` — happens on ONE thread per PE,
 //! externally serialized by the caller. The trait itself adds no
 //! synchronization and promises none; the concrete types carry the
-//! `!Send`/`!Sync` pins (see [`ucx::UcxTransport`]) and the soundness audits.
+//! `!Send`/`!Sync` pins (see `ucx::UcxTransport` and
+//! `libfabric::FiTransport`) and the soundness audits.
+//!
+//! ## Worker/progress mapping
+//!
+//! [`Transport::with_worker`] hands a closure the backend's progress
+//! handle ([`Transport::Worker`], which implements [`WorkerProgress`]).
+//! UCX's handle is the real `ThreadMode::Single` worker (progress =
+//! `ucp_worker_progress`). libfabric has **no worker object** — its
+//! handle is a thin progress surface over the endpoint's bound
+//! completion queue (progress = one `FI_PROGRESS_MANUAL` CQ drain),
+//! handed out directly under the same master-thread-only contract; no
+//! UCX worker concept is faked.
 
 mod private {
     /// Sealing marker: closes the [`Transport`](super::Transport) impl set
@@ -45,21 +76,164 @@ mod private {
 
 use std::sync::Arc;
 
-use ucx_sys::context;
-use ucx_sys::ep;
-
 use crate::error::Result;
+use crate::symheap::AllocMode;
 
+#[cfg(feature = "libfabric")]
+pub mod libfabric;
+#[cfg(feature = "ucx")]
 pub mod ucx;
+
+#[cfg(feature = "libfabric")]
+pub use self::libfabric::FiTransport as Backend;
+/// The transport backend selected at compile time by the crate's
+/// features: `UcxTransport` under the default `ucx` feature,
+/// `FiTransport` under `libfabric`.
+///
+/// This alias is the ONE place the concrete backend is named; every
+/// consumer (`ShmemState`, the hot snapshot, the RMA request wrappers)
+/// stores backend values through it and the associated types below.
+#[cfg(feature = "ucx")]
+pub use self::ucx::UcxTransport as Backend;
+
+/// The AMO operations the crate's SHMEM surface maps onto the backend,
+/// at 32- or 64-bit width ([`AmoWidth`]). Signed values travel as their
+/// two's-complement bit pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmoOp {
+    /// `target += operand` (SHMEM add).
+    Add,
+    /// `target ^= operand` (SHMEM xor).
+    Xor,
+    /// `target &= operand` (SHMEM and).
+    And,
+    /// `target |= operand` (SHMEM or).
+    Or,
+    /// `target = operand` (SHMEM swap; the old value is discarded).
+    Swap,
+}
+
+/// The deferrable AMO subset the `atomic_*_post` family maps onto the
+/// backend. Swap/cswap posts fold onto the strict family (see
+/// `crate::rma`), so they are not represented here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmoPostOp {
+    Add,
+    Xor,
+    And,
+    Or,
+}
+
+/// A fetching AMO: apply the operand, return the pre-operation value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchAmoOp {
+    Add,
+    Xor,
+    Swap,
+}
+
+/// The operand width of a typed AMO. The 32-bit family reinterprets the
+/// low 32 bits of the `u64` operand bits; the 64-bit family uses all 64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmoWidth {
+    W32,
+    W64,
+}
+
+/// The progress surface a backend's `Transport::Worker` exposes.
+///
+/// `progress` drives ONE round of the backend's progress engine; the
+/// crate's "every library call advances pending operations" guarantee
+/// rests on it (polling loops call it before each poll).
+pub(crate) trait WorkerProgress {
+    // Dead in the non-test libfabric build (the UCC collectives wait
+    // loop, this surface's in-crate consumer, is ucx-only); the DVM
+    // test helpers exercise it under both backends.
+    #[allow(dead_code)]
+    fn progress(&self);
+}
+
+/// The registered symmetric-heap segment a backend keeps for this PE's
+/// process lifetime.
+///
+/// The allocator metadata ([`crate::symheap::SymHeap`]) lives above
+/// this; the segment is the registration itself — the local base and
+/// the opaque descriptor the bootstrap publishes to peers
+/// (`shmem.heap.rkey`). Teardown is the backend's `Drop`.
+pub(crate) trait HeapSegment {
+    /// This PE's local heap base (the write pointer symmetric offsets
+    /// are measured from).
+    fn local_base(&self) -> u64;
+    /// The opaque remote-access descriptor peers address this heap
+    /// through: UCX packs its framed rkey; libfabric publishes the
+    /// 8-byte little-endian memory-region key (the same key every PE
+    /// registered, so the descriptor is identical job-wide).
+    fn packed_descriptor(&self) -> &[u8];
+}
+
+/// A posted, ownership-transferring non-blocking put (the handle behind
+/// `crate::rma::PutmemRequest`).
+///
+/// The handle OWNS the source buffer while the operation may be in
+/// flight (the backend may read it lazily until completion).
+pub(crate) trait PutOpHandle {
+    /// Poll once, driving one round of backend progress first (the
+    /// crate's progress guarantee: a poll loop can never starve the
+    /// transport). `Ok(true)` once the put has completed; polling after
+    /// completion keeps returning `Ok(true)`.
+    ///
+    /// Must be called on the PE's owning thread (the single-thread
+    /// contract; the backends take no locks).
+    fn poll(&mut self) -> Result<bool>;
+    /// Drop-time fail-safe for a possibly in-flight put, consuming the
+    /// live handle per the backend's discipline (UCX cancels and
+    /// bounded-progresses, leaking on timeout; libfabric leaks the
+    /// buffer — the provider may still read it). A completed handle is
+    /// a no-op. The source buffer dies with the handle either way; it
+    /// is never freed under the backend.
+    fn abandon(&mut self);
+}
+
+/// A posted, ownership-transferring non-blocking get (the handle behind
+/// `crate::rma::GetmemRequest`).
+///
+/// The handle OWNS the destination buffer while the operation may be
+/// in flight (the backend writes it lazily).
+pub(crate) trait GetOpHandle {
+    /// Poll once, driving one round of backend progress first. Returns
+    /// `Ok(Some(bytes))` exactly once — on the poll that observes
+    /// completion, handing back the filled destination buffer;
+    /// `Ok(None)` while still in flight, and after completion (the
+    /// request wrapper caches the completion). An error completes the
+    /// operation and is returned; the buffer is dropped, not kept.
+    fn poll(&mut self) -> Result<Option<Vec<u8>>>;
+    /// Drop-time fail-safe for a possibly in-flight get, consuming the
+    /// live handle per the backend's discipline (UCX as `PutOpHandle`;
+    /// libfabric leaks the destination buffer — the provider may still
+    /// write it). A completed handle is a no-op.
+    fn abandon(&mut self);
+}
 
 /// The transport surface required by the crate's bootstrap, lifecycle, RMA,
 /// AMO, and collective code.
 ///
 /// Every method here is one of the operations the rest of the crate performs
-/// on the backend; implementations live in this module's submodules ([`ucx`]
-/// today). **Sealed** — see the module docs.
+/// on the backend; implementations live in this module's submodules
+/// ([`ucx`], [`libfabric`]). **Sealed** — see the module docs.
 pub(crate) trait Transport: private::Sealed {
-    /// Startup hook: create the backend's context/worker resources.
+    /// This PE's registered symmetric-heap segment.
+    type Heap: HeapSegment;
+    /// One fully-addressed peer connection: the endpoint/peer handle plus
+    /// everything the backend needs to reach that peer's heap.
+    type Ep;
+    /// A posted non-blocking put.
+    type PutOp: PutOpHandle;
+    /// A posted non-blocking get.
+    type GetOp: GetOpHandle;
+    /// The progress handle `with_worker` closures receive.
+    type Worker: WorkerProgress;
+
+    /// Startup hook: create the backend's context/resources.
     ///
     /// `estimated_num_eps` is a sizing hint for the number of peer
     /// connections this PE will create.
@@ -67,15 +241,31 @@ pub(crate) trait Transport: private::Sealed {
     where
         Self: Sized;
 
-    /// The backend-owned address blob for the bootstrap exchange.
-    ///
-    /// Treated as opaque bytes by [`crate::bootstrap::handshake`]; see the
-    /// module docs (Bootstrap blob contract).
-    fn packed_address(&self) -> &[u8];
+    /// The backend-owned address blob for the bootstrap exchange,
+    /// **including the heap's remote-access record** (libfabric packs
+    /// its `fi_getname` bytes plus the heap MR key and base; UCX packs
+    /// its worker address — its heap record travels through the
+    /// separate descriptor exchange). Requires [`Self::register_heap`]
+    /// to have run where the blob carries heap fields; the bootstrap's
+    /// call order guarantees that.
+    fn packed_address(&self) -> Result<&[u8]>;
 
-    /// Connect to a peer from its exchanged address blob (as published by
-    /// that PE's [`Self::packed_address`] through the bootstrap channel).
-    fn create_endpoint(&self, address: &[u8]) -> Result<ep::Ep>;
+    /// Connect a peer from its exchanged bootstrap records: the address
+    /// blob (that PE's [`Self::packed_address`]) plus the heap
+    /// descriptor and base the exchange publishes separately. The
+    /// returned endpoint is fully addressed: every data-plane method
+    /// below needs only it and a heap offset.
+    fn create_endpoint(
+        &self,
+        address: &[u8],
+        heap_descriptor: &[u8],
+        heap_base: u64,
+    ) -> Result<Self::Ep>;
+
+    /// Register this PE's symmetric heap: `size` bytes, obtained per
+    /// `mode` (a backend may refuse a mode it cannot serve —
+    /// libfabric serves [`AllocMode::Private`] only).
+    fn register_heap(&self, size: usize, mode: AllocMode) -> Result<Self::Heap>;
 
     /// The backend's outstanding-nb-request teardown ledger.
     ///
@@ -84,105 +274,149 @@ pub(crate) trait Transport: private::Sealed {
     /// the resources it was posted on.
     fn outstanding_requests(&self) -> Arc<OutstandingRequests>;
 
-    /// The backend's memory-registration context.
-    ///
-    /// Used by the symmetric heap ([`crate::symheap::SymHeap`]) to register
-    /// its backing region and pack the rkey the bootstrap exchanges.
-    fn context(&self) -> &context::Context;
-
-    /// Run `operation` against the backend's worker — **no lock**.
+    /// Run `operation` against the backend's progress handle — **no
+    /// lock**.
     ///
     /// Sound only under the crate's single-thread contract (the consumer's
-    /// externally-serialized `SHMEM_THREAD_SINGLE` surface; see the module
-    /// docs): calling it from any thread other than the PE's owning thread is
-    /// undefined behavior. The concrete type documents what its worker is
-    /// (for UCX: a lock-free `StWorker` around a `ThreadMode::Single`
-    /// worker).
+    /// externally-serialized `SHMEM_THREAD_SINGLE` surface; see the
+    /// module docs): calling it from any thread other than the PE's owning
+    /// thread is undefined behavior. The concrete type documents what its
+    /// handle is (UCX: a lock-free `StWorker` around a `ThreadMode::Single`
+    /// worker; libfabric: the endpoint's CQ progress surface — there is
+    /// no worker object to hand out).
+    // Dead in the non-test libfabric build, as `WorkerProgress`
+    // above (the ucx-only collectives progress loop is the consumer).
+    #[allow(dead_code)]
     fn with_worker<F, T>(&self, operation: F) -> T
     where
-        F: FnOnce(&ucx_sys::worker::Worker) -> T;
+        F: FnOnce(&Self::Worker) -> T;
 
-    /// Post an ownership-transferring backend operation and drive it to
-    /// completion on the owning thread.
+    /// Blocking put of `data` into the peer's symmetric heap at byte
+    /// `offset`.
     ///
-    /// The closure receives the backend's worker directly (no lock is
-    /// taken; the single-thread contract is what makes the whole drive loop
-    /// sound), so posting and completion happen inside one
-    /// [`Self::with_worker`] closure.
-    fn drive_owned<D>(
-        &self,
-        post: impl for<'w> FnOnce(
-            &'w ucx_sys::worker::Worker,
-        ) -> std::result::Result<
-            ucx_sys::Completion<D, ucx_sys::OwningRequest<'w, D>>,
-            ucx_sys::Status,
-        >,
-    ) -> Result<D>;
+    /// Completes the transfer before returning (the backend's blocking
+    /// window: the source borrow ends at return).
+    fn put_blocking(&self, ep: &Self::Ep, data: &[u8], offset: u64) -> Result<()>;
 
-    /// Clone the single-thread worker handle.
-    ///
-    /// A clone co-owns the backend's worker, so the raw request handles held
-    /// by [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] keep
-    /// referring to a live worker allocation for as long as the requests
-    /// exist. The handles are only ever used inside
-    /// [`Self::with_worker`] closures on that clone, on the PE's one owning
-    /// thread.
-    fn clone_worker(&self) -> ucx_sys::worker::StWorker;
+    /// Blocking get of `buf.len()` bytes from the peer's symmetric heap
+    /// at byte `offset`; the bytes are in `buf` when this returns.
+    fn get_blocking(&self, ep: &Self::Ep, buf: &mut [u8], offset: u64) -> Result<()>;
 
-    /// Post an ownership-transferring non-blocking put on `endpoint`.
+    /// Post an ownership-transferring non-blocking put on `ep`.
     ///
-    /// An empty `data` short-circuits to an already-complete request (no
-    /// backend operation is posted), mirroring `putmem`'s empty no-op. The
-    /// returned request owns the source buffer until completion; an inline
-    /// (immediate) completion is reported as an already-complete request.
-    fn put_nb(
-        &self,
-        endpoint: &ep::Ep,
-        rkey: &ucx_sys::rma::RemoteKey,
-        data: Vec<u8>,
-        address: u64,
-    ) -> Result<crate::rma::PutmemRequest>;
+    /// The returned handle owns the source buffer until completion; the
+    /// backend completes it asynchronously. An empty `data` must not be
+    /// posted (the caller short-circuits, mirroring `putmem`'s empty
+    /// no-op).
+    fn put_nb(&self, ep: &Self::Ep, data: Vec<u8>, offset: u64) -> Result<Self::PutOp>;
 
-    /// Post an ownership-transferring non-blocking get on `endpoint`.
+    /// Post an ownership-transferring non-blocking get on `ep`.
     ///
-    /// A zero `len` short-circuits to an already-complete request holding an
-    /// empty buffer, mirroring `getmem`. An inline (immediate) completion
-    /// stores the received bytes directly.
-    fn get_nb(
-        &self,
-        endpoint: &ep::Ep,
-        rkey: &ucx_sys::rma::RemoteKey,
-        len: usize,
-        address: u64,
-    ) -> Result<crate::rma::GetmemRequest>;
+    /// The returned handle owns the destination buffer and hands it
+    /// back filled on the completing poll. A zero `len` must not be
+    /// posted (the caller short-circuits, mirroring `getmem`).
+    fn get_nb(&self, ep: &Self::Ep, len: usize, offset: u64) -> Result<Self::GetOp>;
 
-    /// Order backend operations issued before this call before operations
-    /// issued afterward.
+    /// Complete every outstanding operation this PE has posted
+    /// (completion, not ordering: posted puts and AMOs are remotely
+    /// complete when this returns, per the backend's own completion
+    /// mechanism — UCX flushes each endpoint; libfabric waits its CQ
+    /// drain count out to the posted count).
+    fn quiet(&self, eps: &[&Self::Ep]) -> Result<()>;
+
+    /// Complete outstanding operations for one PE.
     ///
-    /// Not a completion operation: use `quiet`/`quiet_pe` when remote data
-    /// must be complete before proceeding.
+    /// Must not block on work destined for another PE beyond what the
+    /// backend's mechanism requires (a backend that can only wait a
+    /// shared completion mechanism waits a SUPERSET — stricter, and
+    /// documented as such on the backend).
+    fn quiet_ep(&self, ep: &Self::Ep) -> Result<()>;
+
+    /// Order operations issued before this call before operations issued
+    /// afterward.
+    ///
+    /// Not a completion operation: use `quiet`/`quiet_pe` when remote
+    /// data must be complete before proceeding. Backends may implement
+    /// this stronger than the ordering contract (a completion wait
+    /// implies order); they may not implement it weaker.
     fn fence(&self) -> Result<()>;
+
+    /// Strict AMO: complete the operation at the backend's strict
+    /// completion point before returning (stricter than SHMEM's
+    /// "complete at quiet" lower bound — the guarantee the
+    /// `atomic_*` family makes).
+    fn amo(
+        &self,
+        ep: &Self::Ep,
+        op: AmoOp,
+        width: AmoWidth,
+        operand: u64,
+        offset: u64,
+    ) -> Result<()>;
+
+    /// Post AMO with SHMEM semantics: completion is deferred to the next
+    /// `quiet`/`quiet_ep` — no per-operation wait runs. The operand
+    /// travels by value; the backend owns whatever tracking its
+    /// completion story needs.
+    fn amo_post(
+        &self,
+        ep: &Self::Ep,
+        op: AmoPostOp,
+        width: AmoWidth,
+        operand: u64,
+        offset: u64,
+    ) -> Result<()>;
+
+    /// Fetching AMO: apply the operand, return the pre-operation value
+    /// (the backend's completion point makes the fetched value
+    /// trustworthy).
+    fn amo_fetch(
+        &self,
+        ep: &Self::Ep,
+        op: FetchAmoOp,
+        width: AmoWidth,
+        operand: u64,
+        offset: u64,
+    ) -> Result<u64>;
+
+    /// Compare-and-swap: replace the remote value with `replacement`
+    /// only when it equals `expected`; return the pre-operation value.
+    fn amo_cswap(
+        &self,
+        ep: &Self::Ep,
+        width: AmoWidth,
+        expected: u64,
+        replacement: u64,
+        offset: u64,
+    ) -> Result<u64>;
+
+    /// Pre-teardown at `finalize`: complete every outstanding operation
+    /// this PE has posted (an implicit quiet) and gracefully close the
+    /// peer connections. Runs AFTER the nb-request ledger has drained
+    /// and BEFORE the PMIx fence, with the peer endpoints moved out of
+    /// the Arc-shared connections (the leaked snapshot keeps the
+    /// shells alive; nothing re-drops them).
+    fn close_peers(&self, peers: Vec<Self::Ep>);
 }
 
 /// The capabilities required by the phase-0 transport bootstrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportCapabilities {
-    /// UCP RMA put/get operations are available.
+    /// RMA put/get operations are available.
     pub rma: bool,
-    /// The worker can be used for single-PE loopback addressing.
+    /// The transport can be used for single-PE loopback addressing.
     pub loopback: bool,
 }
 
 /// Outstanding-nb-request ledger, shared between a transport and every
 /// [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] it posted.
 ///
-/// Every request co-owns the transport's UCX worker through an `StWorker`
-/// `Arc` clone, and the LAST clone to drop runs `ucp_worker_destroy` — which
-/// must never execute against a context that already went through
-/// `ucp_cleanup` (the live-found SEGV: worker destroy queried the freed
-/// context's `mm` iface in `uct_mm_iface_query`). Requests register on
-/// construction and release on drop, so a zero count proves to `finalize`
-/// that no worker clone can outlive the context it tears down.
+/// Every request co-owns backend resources the transport owns (UCX: an
+/// `StWorker` `Arc` clone; libfabric: the transport's progress/queue
+/// state), and teardown must never run against resources a live request
+/// still refers to. Requests register on construction and release on
+/// drop, so a zero count proves to `finalize` that no request can
+/// outlive the transport it was posted on.
 ///
 /// The counter is only ever touched through atomics so `finalize` can poll
 /// it after taking the transport out of the lifecycle state. NOTE (contract

@@ -1,66 +1,76 @@
 //! Typed RMA and AMO operations over the transport surface.
 //!
 //! The transport itself is a sealed internal abstraction
-//! ([`crate::transport`], implemented by UCX today); this module is the
-//! crate's RMA/AMO API on top of it and talks to the backend through that
-//! trait only.
+//! ([`crate::transport`], implemented by the compile-time-selected
+//! backend — UCX under the default `ucx` feature, libfabric under
+//! `libfabric`); this module is the crate's RMA/AMO API on top of it
+//! and talks to the backend through that trait only.
 //!
 //! ## Atomic operations
 //!
-//! The typed atomic API follows the AMO surface exposed by `ucx-rs`: 32-bit and
-//! 64-bit integer families (`u32`/`i32` and `u64`/`i64`) support add, xor,
-//! swap, compare-and-swap, and non-fetch and/or. Fetch add, xor, swap, and
-//! compare-and-swap are also provided. Signed values preserve their two's-
-//! complement bit pattern when converted to the unsigned UCX operation.
+//! The typed atomic API follows the AMO surface the backends expose:
+//! 32-bit and 64-bit integer families (`u32`/`i32` and `u64`/`i64`)
+//! support add, xor, swap, compare-and-swap, and non-fetch and/or.
+//! Fetch add, xor, swap, and compare-and-swap are also provided.
+//! Signed values preserve their two's-complement bit pattern when
+//! converted to the unsigned backend operation.
 //!
-//! UCX exposes no 8/16-bit or floating-point AMOs, nor fetch-and/or,
-//! increment/decrement, or fetch-only operations. Those operations are
-//! deliberately not represented rather than emulated with non-atomic RMA.
+//! Neither backend exposes 8/16-bit or floating-point AMOs, nor
+//! fetch-and/or, increment/decrement, or fetch-only operations. Those
+//! operations are deliberately not represented rather than emulated
+//! with non-atomic RMA.
 //!
 //! ## Completion semantics: `atomic_*` vs `atomic_*_post`
 //!
-//! The `atomic_*` family is the strict surface: every call drives its UCX
-//! request to completion before returning. That is over-strict for SHMEM,
-//! which only guarantees an AMO is complete at the next `quiet`/`quiet_pe` —
-//! and the per-operation spin it costs is real (it is the gap behind this
+//! The `atomic_*` family is the strict surface: every call completes
+//! its operation at the backend's strict completion point before
+//! returning. That is over-strict for SHMEM, which only guarantees an
+//! AMO is complete at the next `quiet`/`quiet_pe` — and the
+//! per-operation wait it costs is real (it is the gap behind this
 //! crate's GUPS shootout loss; see the `atomic_*_post` family).
 //!
-//! The `atomic_*_post` family has the SHMEM semantics through UCX's own
-//! completion model: `atomic_add_post` and friends wrap ucx-rs's
-//! `amo_*_post` family (ucx-rs PR #234), which calls `ucp_atomic_post`.
-//! The operand travels BY VALUE — UCX copies it before returning, so there
-//! are no operand buffers to keep alive — and no request handle exists at
-//! all. Since UCX 1.13 the call internally waits for the operation's LOCAL
-//! completion (a `ucp_rma_wait` progress loop inside libucp), which is
-//! exactly OSHMEM's own per-op mechanism. Remote visibility is guaranteed
-//! at `quiet`/`quiet_pe`: the `ucp_ep_flush_nbx` (+ wait) those perform
-//! completes every outstanding operation **both at the origin and at the
-//! target** — the documented UCX flush contract — so after quiet returns,
-//! every posted AMO is remotely complete. There is nothing to track, poll,
-//! or drain: no request ledger, no high-water bound, and `finalize` needs
-//! no implicit posted-AMO quiet beyond the flush its endpoint-close
-//! sequence already performs.
+//! The `atomic_*_post` family has the SHMEM semantics: the operand
+//! travels BY VALUE — the backend copies it before returning, so there
+//! are no operand buffers to keep alive — and no per-operation wait
+//! runs (UCX's `ucp_atomic_post` completes locally inside the call,
+//! exactly OSHMEM's own per-op mechanism; libfabric's `fi_atomic`
+//! queues the operation onto the FI_SEND counter `quiet` waits out).
+//! Remote visibility is guaranteed at `quiet`/`quiet_pe`: the backend's
+//! completion mechanism there (UCX: the `ucp_ep_flush_nbx` + wait each
+//! endpoint performs; libfabric: the transmit-counter wait) completes
+//! every outstanding posted operation, so after quiet returns every
+//! posted AMO is remotely complete. There is nothing to track, poll,
+//! or drain: no request ledger, no high-water bound, and `finalize`
+//! needs no implicit posted-AMO quiet beyond the completion its
+//! peer-close sequence already performs.
 //!
-//! `atomic_swap_post`/`atomic_cswap_post` are the exception: fetch opcodes
-//! are not expressible with `ucp_atomic_post`, so they fold onto the strict
-//! waiting family (`atomic_swap`/`atomic_cswap` — complete-in-call, stricter
-//! than the post contract) rather than keeping operand/reply-slot tracking
-//! machinery alive for two rare operations outside the GUPS hot path.
+//! `atomic_swap_post`/`atomic_cswap_post` are the exception: fetch
+//! opcodes are not expressible with the fire-and-forget post surface,
+//! so they fold onto the strict waiting family (`atomic_swap`/
+//! `atomic_cswap` — complete-in-call, stricter than the post contract)
+//! rather than keeping operand/reply-slot tracking machinery alive for
+//! two rare operations outside the GUPS hot path.
 //!
-//! Loopback/self transport cannot run UCX atomics; its atomic path uses the
-//! active-message interface without an atomic-message handler. Atomic
-//! operations therefore require an AMO-capable transport (`ib`/`rc`,
-//! `rc_verbs`). Cross-PE atomic tests are DVM-gated.
-use ucx_sys::ep;
-use ucx_sys::{Completion, RequestParamBuilder};
-
+//! Loopback/self UCX transport cannot run UCX atomics (its atomic path
+//! uses the active-message interface without an atomic-message
+//! handler); the libfabric loopback can. Atomic operations on
+//! `ib`/`rc`-class transports require an AMO-capable transport.
+//! Cross-PE atomic tests are DVM-gated.
 use crate::error::{Error, Result};
-use crate::transport::{OutstandingRequests, Transport};
+use crate::transport::{
+    AmoOp, AmoPostOp, AmoWidth, Backend, FetchAmoOp, GetOpHandle, OutstandingRequests, PutOpHandle,
+    Transport,
+};
 use std::sync::Arc;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The progress call below needs the worker surface's trait in
+    // scope under libfabric; under ucx the worker's INHERENT progress
+    // method wins resolution, leaving this import unused there.
+    #[allow(unused_imports)]
+    use crate::transport::WorkerProgress;
 
     /// Run under a PMIx DVM: posts several concurrent putmem_nb/getmem_nb
     /// windows against a peer's symmetric heap — the concurrency the osu
@@ -205,27 +215,81 @@ mod tests {
     /// transport progress) until all `n_pes` increments are visible.
     ///
     /// A test must not let one PE reach `finalize` while a slower PE still
-    /// holds operations addressed to it: `finalize` closes this PE's
-    /// endpoints (gracefully, but closed), and the slower PE's subsequent
-    /// `quiet` then faces a closed connection and hangs (observed on the
-    /// 3-PE same-node DVM: one PE sat in `quiet`'s flush forever while a
-    /// peer had already fenced). This barrier is where every PE proves it
-    /// owes nothing before any PE tears down.
+    /// holds operations addressed to it: `finalize` blocks this PE in the
+    /// PMIx fence, and on a backend whose one-sided operations need the
+    /// TARGET PE's application-side progress (the libfabric backend on
+    /// `tcp;ofi_rxm` — same-host UCX jobs hide the same physics behind
+    /// the sm transport's passive service) a fenced PE serves nothing,
+    /// so the slower peer's pending operations can never complete. This
+    /// barrier is where every PE proves it owes nothing AND that no peer
+    /// still owes it anything before any PE tears down.
+    ///
+    /// Two phases, and the second is what makes the exit safe:
+    ///
+    /// 1. every PE adds 1 to PE0's counter and quiets, then polls the
+    ///    counter (each `get` drives the transport) until all `n`
+    ///    increments are visible — the classic settle round; every PE
+    ///    is inside a progress-driving loop here, so peers' in-flight
+    ///    operations complete;
+    /// 2. every PE posts an "exiting" add to every OTHER PE's MARKS
+    ///    slot — the 8 bytes at `counter_offset + 8`, a separate slot
+    ///    so a slow PE's phase-1 polling can never observe phase-2
+    ///    marks — and quiets (the marks are remotely applied), then
+    ///    polls its OWN marks slot — through a self-`get`, which
+    ///    drives progress but needs no peer's service — until it holds
+    ///    all `n - 1` marks. A PE only proceeds to `finalize` once
+    ///    every peer has proven (by a quiet-completed,
+    ///    remotely-visible mark) that it is done with ALL of its
+    ///    traffic, including the phase-1 reads: no peer can still be
+    ///    waiting on this PE's progress when the finalize fence blocks
+    ///    it.
+    ///
+    /// Callers allocate the counter as 16 bytes (the phase-1 counter
+    /// plus the phase-2 marks slot).
     fn dvm_all_pes_settled(counter_offset: usize) {
-        let n = crate::init::n_pes().expect("size") as u64;
+        let marks_offset = counter_offset + 8;
+        let n = crate::init::n_pes().expect("size") as usize;
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        // Phase 1.
         crate::rma::atomic_add::<u64>(0, counter_offset, 1).expect("barrier counter add");
         crate::rma::quiet().expect("barrier quiet completes the counter add");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let count = crate::rma::get::<u64>(0, counter_offset, 1).expect("barrier counter")[0];
-            if count == n {
-                return;
+            if count >= n as u64 {
+                break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
                 "barrier never reached {n} (saw {count})"
             );
             progress_transport_once();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Phase 2: the exit witness (every mark quiet-complete and
+        // remotely visible before this PE starts watching for it).
+        for peer in 0..n {
+            if peer != pe {
+                crate::rma::atomic_add::<u64>(peer, marks_offset, 1)
+                    .expect("exit-witness mark add");
+            }
+        }
+        crate::rma::quiet().expect("exit-witness quiet completes the marks");
+        let expected = n as u64 - 1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            // A self-get: drives this PE's transport progress (it is
+            // still serving peers that are posting marks) and observes
+            // the marks in this PE's OWN slot — no peer's service is
+            // needed, so the poll cannot strand on a fenced peer.
+            let count = crate::rma::get::<u64>(pe, marks_offset, 1).expect("exit witness")[0];
+            if count >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exit witness never reached {expected} (saw {count})"
+            );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
@@ -256,7 +320,8 @@ mod tests {
             .expect("offset");
         // Barrier counter (see `dvm_all_pes_settled`); allocated in the same
         // sequence on every PE so the offsets match.
-        let counter = crate::symheap::malloc(8).expect("symmetric barrier counter");
+        let counter = crate::symheap::malloc(16)
+            .expect("symmetric barrier counter (phase-1 counter + phase-2 marks)");
         let counter_offset =
             crate::symheap::SymPtr::offset_from(counter, crate::symheap::heap_base().unwrap())
                 .expect("counter offset");
@@ -318,7 +383,8 @@ mod tests {
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
             .expect("offset");
         // Barrier counter (see `dvm_all_pes_settled`).
-        let counter = crate::symheap::malloc(8).expect("symmetric barrier counter");
+        let counter = crate::symheap::malloc(16)
+            .expect("symmetric barrier counter (phase-1 counter + phase-2 marks)");
         let counter_offset =
             crate::symheap::SymPtr::offset_from(counter, crate::symheap::heap_base().unwrap())
                 .expect("counter offset");
@@ -392,7 +458,8 @@ mod tests {
         let ptr = crate::symheap::malloc(8).expect("symmetric target");
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
             .expect("offset");
-        let counter = crate::symheap::malloc(8).expect("symmetric barrier counter");
+        let counter = crate::symheap::malloc(16)
+            .expect("symmetric barrier counter (phase-1 counter + phase-2 marks)");
         let counter_offset =
             crate::symheap::SymPtr::offset_from(counter, crate::symheap::heap_base().unwrap())
                 .expect("counter offset");
@@ -501,7 +568,8 @@ mod tests {
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
             .expect("offset");
         // Barrier counter (see `dvm_all_pes_settled`).
-        let counter = crate::symheap::malloc(8).expect("symmetric barrier counter");
+        let counter = crate::symheap::malloc(16)
+            .expect("symmetric barrier counter (phase-1 counter + phase-2 marks)");
         let counter_offset =
             crate::symheap::SymPtr::offset_from(counter, crate::symheap::heap_base().unwrap())
                 .expect("counter offset");
@@ -640,18 +708,23 @@ pod_types!(
     f64 => 8 => ucc::collective::DataType::Float64 => |op| matches!(op, ucc::collective::UccReductionOp::Sum | ucc::collective::UccReductionOp::Min | ucc::collective::UccReductionOp::Max),
 );
 
-/// Resolve a PE and symmetric-heap offset to a peer connection and remote
-/// address, through the immutable hot snapshot.
+/// Resolve a PE and symmetric-heap offset to a peer connection and the
+/// offset the transport's data-plane methods take, through the immutable
+/// hot snapshot.
 ///
 /// Peer lookup is ONE dense-array index (the snapshot's `peers` table is
 /// indexed by PE number), not a `BTreeMap` walk — this helper runs on every
-/// RMA/AMO call.
-fn hot_peer_and_address(
+/// RMA/AMO call. The offset is passed to the backend UNtranslated (how a
+/// peer's heap is addressed from an offset is backend-owned; see the
+/// `crate::transport` module docs); the range checks here are the
+/// backend-independent geometry guarantees (offset and length fit the
+/// offset address space).
+fn hot_peer_and_offset(
     hot: &crate::init::HotContext,
     pe: usize,
     offset: usize,
     len: usize,
-) -> Result<(&crate::bootstrap::PeerConnection, u64)> {
+) -> Result<(&crate::bootstrap::PeerConnection<Backend>, u64)> {
     let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
     let peer = hot
         .peers
@@ -659,51 +732,39 @@ fn hot_peer_and_address(
         .and_then(|peer| peer.as_ref())
         .ok_or(Error::Usage("PE number is not in the job"))?;
     let offset = u64::try_from(offset).map_err(|_| Error::Usage("RMA offset is out of range"))?;
-    let address = peer
-        .heap_base
-        .checked_add(offset)
-        .ok_or(Error::Usage("RMA address overflow"))?;
     offset
         .checked_add(u64::try_from(len).map_err(|_| Error::Usage("RMA length is out of range"))?)
         .ok_or(Error::Usage("RMA range overflow"))?;
-    Ok((peer, address))
+    Ok((peer, offset))
 }
 
 /// Put raw bytes in the destination PE's symmetric heap.
 ///
-/// UCX may defer the transfer. The ucx-rs owned-RMA API takes ownership of
-/// the source buffer and hands it back on completion, so the borrowed slice
-/// is copied into an owned buffer for the duration of the blocking call;
-/// future `quiet` support can return that request to the caller instead.
+/// The backend completes the transfer before returning (its blocking
+/// window: the source borrow ends at return — the UCX owned-RMA API
+/// takes the source by value, so the borrowed slice is copied for the
+/// duration; libfabric posts `fi_write` and waits the per-op
+/// completion).
 pub fn putmem(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
-        let (peer, address) = hot_peer_and_address(hot, dst_pe, dst_offset, bytes.len())?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let params = RequestParamBuilder::new().build();
-        let endpoint = &peer.endpoint;
-        let rkey = &peer.rkey;
-        hot.transport.drive_owned(|worker| {
-            endpoint.rma_put(worker, bytes.to_vec(), address, rkey, &params)
-        })?;
-        Ok(())
+        let (peer, offset) = hot_peer_and_offset(hot, dst_pe, dst_offset, bytes.len())?;
+        hot.transport.put_blocking(&peer.ep, bytes, offset)
     })
 }
 
-/// Get raw bytes, decoding only after UCX request completion.
+/// Get raw bytes from the source PE's symmetric heap.
+///
+/// The bytes are in the returned buffer when this returns (the
+/// backend's blocking window completes the transfer first).
 pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
     crate::init::with_hot(|hot| {
-        let (peer, address) = hot_peer_and_address(hot, src_pe, src_offset, len)?;
-        let bytes = vec![0_u8; len];
+        let (peer, offset) = hot_peer_and_offset(hot, src_pe, src_offset, len)?;
+        let mut bytes = vec![0_u8; len];
         if bytes.is_empty() {
             return Ok(bytes);
         }
-        let params = RequestParamBuilder::new().build();
-        let endpoint = &peer.endpoint;
-        let rkey = &peer.rkey;
-        hot.transport
-            .drive_owned(|worker| endpoint.rma_get(worker, bytes, address, rkey, &params))
+        hot.transport.get_blocking(&peer.ep, &mut bytes, offset)?;
+        Ok(bytes)
     })
 }
 
@@ -730,105 +791,77 @@ impl Drop for LedgerSlot {
 
 /// A posted non-blocking `putmem`, owning its in-flight source buffer.
 ///
-/// Posted by [`putmem_nb`]. The request holds four things:
+/// Posted by [`putmem_nb`]. The request holds two things:
 ///
-/// * the **raw UCX request handle** (`ucx_sys::Request`, a plain pointer
-///   with no stored worker reference),
-/// * the owned source buffer,
-/// * a co-owning handle to the UCX worker
-///   ([`ucx_sys::worker::StWorker`], an `Arc`), and
+/// * the backend's posted-put handle
+///   ([`Transport::PutOp`](crate::transport::Transport) — the raw UCX
+///   request plus the owned source buffer and worker clone, or
+///   libfabric's context-correlated `fi_write`), and
 /// * a clone of the transport's `OutstandingRequests` teardown ledger,
-///   released in `Drop` so [`crate::init::finalize`] can prove no worker
-///   clone outlives the UCX context it destroys.
+///   released in `Drop` so [`crate::init::finalize`] can prove no
+///   request outlives the backend resources it was posted on.
 ///
 /// ## Single-thread contract (BREAKING — supersedes the #45 review)
 ///
-/// The handle is only ever touched inside `with_worker` closures **on the
-/// PE's one owning thread**: the worker runs UCX `ThreadMode::Single`
-/// behind a lock-free `StWorker`, so there is no mutex anywhere on this
-/// path. Testing or dropping this request from another thread is
-/// **undefined behavior** — under Single mode UCX itself has no internal
-/// locking. The pre-Single review invariant that a held request could be
+/// The handle is only ever touched **on the PE's one owning thread**:
+/// the backends run under UCX `ThreadMode::Single` with no mutex
+/// anywhere (or libfabric's master-thread-only handles), so testing or
+/// dropping this request from another thread is **undefined behavior**.
+/// The pre-Single review invariant that a held request could be
 /// tested/dropped from any thread (sound only because the
-/// `Serialized`-mode worker mutex serialized every touch) no longer holds
-/// and is explicitly superseded by this note: post, poll, complete and drop
-/// the request on the thread that created it. The worker allocation itself
-/// outlives the request through the shared [`StWorker`](ucx_sys::worker::StWorker) handle. Poll with
-/// [`Self::test`] or drive to completion with [`Self::wait`].
+/// `Serialized`-mode worker mutex serialized every touch) no longer
+/// holds and is explicitly superseded by this note: post, poll,
+/// complete and drop the request on the thread that created it. Poll
+/// with [`Self::test`] or drive to completion with [`Self::wait`].
 ///
 /// ## Progress guarantee
 ///
-/// [`Self::test`] drives one round of worker progress before polling, so a
-/// plain `while !request.test()? {}` loop can never starve the transport
-/// (the SOS `complete_op` model; see the crate-level docs).
+/// [`Self::test`] drives one round of backend progress before polling,
+/// so a plain `while !request.test()? {}` loop can never starve the
+/// transport (the SOS `complete_op` model; see the crate-level docs).
 ///
 /// ## Dropping in flight
 ///
-/// Dropping an incomplete request runs ucx-rs's own request fail-safe on
-/// the owning thread: the request is canceled and the worker
-/// progressed for a bounded budget; on timeout the request and its buffer
-/// are leaked rather than freed under UCX. Completing requests with
-/// [`Self::wait`] is the supported pattern.
-#[derive(Debug)]
+/// Dropping an incomplete request runs the backend handle's own
+/// fail-safe on the owning thread: UCX cancels the request and
+/// bounded-progresses the worker, leaking both on timeout; libfabric
+/// leaks the source buffer (the provider may still read it). Completing
+/// requests with [`Self::wait`] is the supported pattern.
 pub struct PutmemRequest {
-    /// The in-flight put. `None` once complete (or when the post
-    /// short-circuited: empty payload or inline UCX completion). Only
-    /// touched inside `with_worker` on the owning thread.
-    request: Option<ucx_sys::Request>,
-    /// The source bytes, read by UCX until the request completes.
-    buffer: Vec<u8>,
-    /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: ucx_sys::worker::StWorker,
-    /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field
-    /// drop (declaration order), so a zero count means every request
-    /// worker clone is gone (see [`LedgerSlot`]). Never read directly —
-    /// the field exists for its drop side effect.
+    /// The backend's posted put, owning the source buffer while the
+    /// operation may be in flight.
+    op: <Backend as Transport>::PutOp,
+    /// Teardown ledger slot; its `Drop` runs AFTER the `op` field drop
+    /// (declaration order), so a zero count means every request handle
+    /// is gone (see [`LedgerSlot`]). Never read directly — the field
+    /// exists for its drop side effect.
     #[allow(dead_code)]
     outstanding: LedgerSlot,
 }
 
 impl PutmemRequest {
     /// Assemble a request and register it with the transport's teardown
-    /// ledger — every construction path (posted, inline-complete, and the
-    /// empty short-circuit alike) holds a worker `Arc` clone, so every one
-    /// of them must be counted for [`crate::init::finalize`]'s drain.
+    /// ledger — every construction path (posted, inline-complete, and
+    /// the empty short-circuit alike) holds backend state and must be
+    /// counted for [`crate::init::finalize`]'s drain.
     pub(crate) fn new(
-        request: Option<ucx_sys::Request>,
-        buffer: Vec<u8>,
-        worker: ucx_sys::worker::StWorker,
+        op: <Backend as Transport>::PutOp,
         outstanding: Arc<OutstandingRequests>,
     ) -> Self {
         outstanding.register();
         Self {
-            request,
-            buffer,
-            worker,
+            op,
             outstanding: LedgerSlot(outstanding),
         }
     }
 
-    /// Poll once, driving one round of worker progress first.
+    /// Poll once, driving one round of backend progress first.
     ///
     /// Returns `true` when the put has completed. Polling is safe to call
     /// after completion — from the owning thread (see the type-level
     /// single-thread contract).
     pub fn test(&mut self) -> Result<bool> {
-        let Some(request) = self.request.take() else {
-            return Ok(true);
-        };
-        // SAFETY of the handle touch: this closure runs on the PE's owning
-        // thread (the single-thread contract — no lock exists or is
-        // needed); the request was posted on this worker, whose
-        // allocation this request co-owns.
-        let (still, outcome) = self.worker.with(|worker| {
-            // Progress guarantee: every poll advances the worker first, so a
-            // poll loop can never starve the transport (SOS complete_op
-            // model; see the crate-level docs).
-            worker.progress();
-            poll_raw(request)
-        });
-        self.request = still;
-        outcome
+        self.op.poll()
     }
 
     /// Drive progress until the put completes.
@@ -839,134 +872,88 @@ impl PutmemRequest {
 }
 
 impl Drop for PutmemRequest {
-    /// Fail-safe for an in-flight put: run ucx-rs's `OwningRequest::drop`
-    /// semantics (cancel, bounded progress, leak on timeout) on the owning
-    /// thread — no lock exists to hold (the single-thread contract is what
-    /// makes the cancel/progress loop sound). This is the path a panic
-    /// during [`Self::wait`] unwinds into.
+    /// Fail-safe for an in-flight put: the backend handle's own
+    /// `abandon` discipline runs on the owning thread (see the type
+    /// docs). This is the path a panic during [`Self::wait`] unwinds
+    /// into.
     fn drop(&mut self) {
         // The ledger slot is NOT released here: it lives in the
-        // `outstanding` field, whose own Drop runs after `worker`'s field
-        // drop (declaration order). Releasing here would publish count == 0
-        // while this request's worker clone is still alive, and a
-        // finalize on the owning thread could tear
-        // the context down before the clone dies.
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        let buffer = std::mem::take(&mut self.buffer);
-        self.worker.with(|worker| {
-            // Hand the live handle and the buffer to a fresh `OwningRequest`
-            // bound to THIS closure's worker borrow, then let its Drop
-            // fail-safe run: ucp_request_cancel + up to
-            // `DROP_PROGRESS_BUDGET` progress rounds, freeing the request
-            // and dropping the buffer on completion, leaking both on
-            // timeout. Nothing escapes the closure.
-            //
-            // SAFETY: `handle` is the return value of the `ucp_put_nbx` post
-            // that created this request (kept in the `Request` wrapper,
-            // never freed), it was posted on this worker, and it accesses
-            // only `buffer`'s stable heap storage, which is exactly the
-            // `data` handed over here. Forgetting the wrapper first leaves
-            // the handle with a single owner: the `OwningRequest` this call
-            // constructs.
-            let handle = request.as_ptr();
-            std::mem::forget(request);
-            debug_assert!(!handle.is_null(), "in-flight request handle is live");
-            let _ = unsafe { ucx_sys::completion::status_ptr_with_data(handle, buffer, worker) };
-        });
+        // `outstanding` field, whose own Drop runs after the `op` field
+        // drop (declaration order). Releasing here would publish
+        // count == 0 while this request's backend handle is still
+        // alive, and a finalize on the owning thread could tear the
+        // backend down before the handle dies.
+        self.op.abandon();
     }
 }
 
 /// A posted non-blocking `getmem`, owning its in-flight destination buffer.
 ///
-/// Posted by [`getmem_nb`]. The request owns the destination buffer until
-/// UCX has filled it; [`Self::wait`] hands the bytes back. Poll-only
-/// consumers can use [`Self::test`] and retrieve the data with
-/// [`Self::wait`] (which returns immediately once complete).
+/// Posted by [`getmem_nb`]. The request owns the destination buffer
+/// until the backend has filled it; [`Self::wait`] hands the bytes
+/// back. Poll-only consumers can use [`Self::test`] and retrieve the
+/// data with [`Self::wait`] (which returns immediately once complete).
 ///
-/// Same raw-handle/`with_worker` discipline, progress-guarantee, and
-/// drop-in-flight fail-safe as [`PutmemRequest`]: the request handle is
-/// only touched inside `with_worker` closures **on the PE's one owning
-/// thread** — under the Single-mode worker there is no lock, so
-/// cross-thread `test`/`wait`/drop is undefined behavior (see
-/// [`PutmemRequest`]'s single-thread contract, which this type shares).
-#[derive(Debug)]
+/// Same single-thread contract, progress-guarantee, and drop-in-flight
+/// fail-safe as [`PutmemRequest`] (which this type shares): the handle
+/// is only ever touched on the PE's one owning thread — cross-thread
+/// `test`/`wait`/drop is undefined behavior.
 pub struct GetmemRequest {
-    /// The in-flight get. Only touched inside `with_worker` on the owning
-    /// thread.
-    request: Option<ucx_sys::Request>,
-    /// The in-flight destination buffer (UCX writes into it); moved to
-    /// `data` on completion.
-    buffer: Option<Vec<u8>>,
+    /// The backend's posted get, owning the destination buffer while the
+    /// operation may be in flight.
+    op: <Backend as Transport>::GetOp,
     /// The received bytes, present once the request completes.
     data: Option<Vec<u8>>,
-    /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: ucx_sys::worker::StWorker,
-    /// Teardown ledger slot; its `Drop` runs AFTER the `worker` field
-    /// drop (declaration order), so a zero count means every request
-    /// worker clone is gone (see [`LedgerSlot`]). Never read directly —
-    /// the field exists for its drop side effect.
+    /// Whether the operation has completed (success or error) — an
+    /// error poll completes the request, and later polls must keep
+    /// reporting completion instead of re-issuing in-flight semantics.
+    completed: bool,
+    /// Teardown ledger slot; its `Drop` runs AFTER the `op` field drop
+    /// (declaration order); see [`LedgerSlot`].
     #[allow(dead_code)]
     outstanding: LedgerSlot,
 }
 
 impl GetmemRequest {
     /// Assemble a request and register it with the transport's teardown
-    /// ledger — as [`PutmemRequest::new`], every construction path holds a
-    /// worker `Arc` clone and must be counted for
-    /// [`crate::init::finalize`]'s drain.
+    /// ledger — as [`PutmemRequest::new`].
     pub(crate) fn new(
-        request: Option<ucx_sys::Request>,
-        buffer: Option<Vec<u8>>,
-        data: Option<Vec<u8>>,
-        worker: ucx_sys::worker::StWorker,
+        op: <Backend as Transport>::GetOp,
         outstanding: Arc<OutstandingRequests>,
     ) -> Self {
         outstanding.register();
         Self {
-            request,
-            buffer,
-            data,
-            worker,
+            op,
+            data: None,
+            completed: false,
             outstanding: LedgerSlot(outstanding),
         }
     }
 
-    /// Poll once, driving one round of worker progress first.
+    /// Poll once, driving one round of backend progress first.
     ///
-    /// Returns `true` when the get has completed and [`Self::wait`] can hand
-    /// back the bytes. Polling is safe to call after completion — from the
-    /// owning thread (the single-thread contract shared with
+    /// Returns `true` when the get has completed and [`Self::wait`] can
+    /// hand back the bytes. Polling is safe to call after completion —
+    /// from the owning thread (the single-thread contract shared with
     /// [`PutmemRequest`]).
     pub fn test(&mut self) -> Result<bool> {
-        let Some(request) = self.request.take() else {
+        if self.completed {
             return Ok(true);
-        };
-        // SAFETY of the handle touch: as in `PutmemRequest::test` — the
-        // closure runs on the PE's owning thread (no lock exists; the
-        // single-thread contract is the safety story) and the worker
-        // outlives this request.
-        let (still, outcome) = self.worker.with(|worker| {
-            // Progress guarantee: every poll advances the worker first, so a
-            // poll loop can never starve the transport (SOS complete_op
-            // model; see the crate-level docs).
-            worker.progress();
-            poll_raw(request)
-        });
-        match outcome {
-            Ok(complete) => {
-                self.request = still;
-                if complete {
-                    self.data = self.buffer.take();
-                }
-                Ok(complete)
+        }
+        match self.op.poll() {
+            Ok(Some(bytes)) => {
+                self.completed = true;
+                self.data = Some(bytes);
+                Ok(true)
             }
+            // Still in flight.
+            Ok(None) => Ok(false),
+            // An error completes the operation; the buffer is dropped
+            // by the backend, not kept (the handle contract). The
+            // error surfaces exactly once, and later polls report the
+            // completed state.
             Err(error) => {
-                // Completed with an error: UCX is done writing the buffer,
-                // so it is dropped rather than kept in flight.
-                self.request = still;
-                self.buffer = None;
+                self.completed = true;
                 Err(error)
             }
         }
@@ -982,55 +969,12 @@ impl GetmemRequest {
 }
 
 impl Drop for GetmemRequest {
-    /// Fail-safe for an in-flight get: as `PutmemRequest::drop`, on the
-    /// owning thread (no lock — the single-thread contract) — cancel,
-    /// bounded progress, leak request and buffer on timeout.
+    /// Fail-safe for an in-flight get: the backend handle's own
+    /// `abandon` on the owning thread; the ledger slot releases via its
+    /// own field Drop, after the handle dies — as `PutmemRequest::drop`
+    /// (see [`LedgerSlot`]).
     fn drop(&mut self) {
-        // Ledger slot releases via its own field Drop, after the worker
-        // clone dies — as `PutmemRequest::drop` (see `LedgerSlot`).
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        let Some(buffer) = self.buffer.take() else {
-            return;
-        };
-        self.worker.with(|worker| {
-            // SAFETY: as in `PutmemRequest::drop` — `handle` is the
-            // `ucp_get_nbx` return value, posted on this worker and never
-            // freed, and it accesses only `buffer`'s stable heap storage,
-            // which is handed over as the `OwningRequest`'s data. The
-            // wrapper is forgotten first so the handle has one owner.
-            let handle = request.as_ptr();
-            std::mem::forget(request);
-            debug_assert!(!handle.is_null(), "in-flight request handle is live");
-            let _ = unsafe { ucx_sys::completion::status_ptr_with_data(handle, buffer, worker) };
-        });
-    }
-}
-
-/// Poll a raw request handle once; the caller must be on the PE's owning
-/// thread — the single-thread contract is the safety story (there is no
-/// lock; this is only called inside `with_worker`).
-///
-/// On completion (success or error) UCX is done with the request's buffer,
-/// so the request handle is freed and `None` is handed back with the
-/// outcome; while still in flight the handle is returned for the next poll.
-fn poll_raw(request: ucx_sys::Request) -> (Option<ucx_sys::Request>, Result<bool>) {
-    match request.check_finished() {
-        // Still in flight: hand the handle back for the next poll.
-        Ok(false) => (Some(request), Ok(false)),
-        // Completed successfully: free the request; the buffer is no longer
-        // read by UCX.
-        Ok(true) => {
-            request.free();
-            (None, Ok(true))
-        }
-        // Completed with an error (including cancellation): UCX is also
-        // finished with the buffer, so the request can be freed.
-        Err(status) => {
-            request.free();
-            (None, Err(Error::from(status)))
-        }
+        self.op.abandon();
     }
 }
 
@@ -1047,9 +991,9 @@ fn poll_raw(request: ucx_sys::Request) -> (Option<ucx_sys::Request>, Result<bool
 /// empty no-op.
 pub fn putmem_nb(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<PutmemRequest> {
     crate::init::with_hot(|hot| {
-        let (peer, address) = hot_peer_and_address(hot, dst_pe, dst_offset, bytes.len())?;
-        hot.transport
-            .put_nb(&peer.endpoint, &peer.rkey, bytes.to_vec(), address)
+        let (peer, offset) = hot_peer_and_offset(hot, dst_pe, dst_offset, bytes.len())?;
+        let op = hot.transport.put_nb(&peer.ep, bytes.to_vec(), offset)?;
+        Ok(PutmemRequest::new(op, hot.transport.outstanding_requests()))
     })
 }
 
@@ -1061,9 +1005,9 @@ pub fn putmem_nb(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<Putme
 /// holding an empty buffer, mirroring `getmem`.
 pub fn getmem_nb(src_pe: usize, src_offset: usize, len: usize) -> Result<GetmemRequest> {
     crate::init::with_hot(|hot| {
-        let (peer, address) = hot_peer_and_address(hot, src_pe, src_offset, len)?;
-        hot.transport
-            .get_nb(&peer.endpoint, &peer.rkey, len, address)
+        let (peer, offset) = hot_peer_and_offset(hot, src_pe, src_offset, len)?;
+        let op = hot.transport.get_nb(&peer.ep, len, offset)?;
+        Ok(GetmemRequest::new(op, hot.transport.outstanding_requests()))
     })
 }
 
@@ -1109,522 +1053,128 @@ pub fn get<T: Pod>(src_pe: usize, src_offset: usize, len_elems: usize) -> Result
         .collect()
 }
 
-fn complete_amo(
-    worker: &ucx_sys::worker::Worker,
-    completion: ucx_sys::rma::AmoCompletion<'_>,
-) -> Result<()> {
-    let Completion::Pending(mut request) = completion else {
-        return Ok(());
-    };
-    loop {
-        worker.progress();
-        match request.try_complete() {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(status)) => return Err(Error::from(status)),
-            Err(still) => request = still,
-        }
+/// The AMO width a typed atomic runs at, from the operand's size.
+fn width_of<T: AtomicValue>() -> AmoWidth {
+    if T::SIZE == 4 {
+        AmoWidth::W32
+    } else {
+        AmoWidth::W64
     }
 }
 
-fn complete_fetch<T: ucx_sys::rma::AmoWord>(
-    worker: &ucx_sys::worker::Worker,
-    completion: ucx_sys::rma::FetchAmoCompletion<'_, T>,
-) -> Result<T> {
-    let mut request = match completion {
-        Completion::Immediate(old) => return Ok(old),
-        Completion::Pending(request) => request,
-    };
-    loop {
-        worker.progress();
-        match request.try_complete() {
-            Ok(Ok(old)) => return Ok(old),
-            Ok(Err(status)) => return Err(Error::from(status)),
-            Err(still) => request = still,
-        }
-    }
-}
-
-/// Typed AMO operations supported by UCX's 32/64-bit integer surface.
+/// Typed AMO operations supported by the backends' 32/64-bit integer
+/// surfaces.
 ///
-/// The `T` type parameter is public so callers can use the generated API with
-/// `u32`, `i32`, `u64`, or `i64`; implementations are generated by one macro
-/// per width family. Signed implementations preserve the unsigned
-/// two's-complement bit pattern.
+/// The `T` type parameter is public so callers can use the generated API
+/// with `u32`, `i32`, `u64`, or `i64`; implementations are closed to
+/// those four scalar types. Signed values preserve their two's-complement
+/// bit pattern: `bits`/`from_bits` are bit-pattern conversions, and the
+/// backends apply the operand as the unsigned element whose bits ARE
+/// the SHMEM operand (SUM on two's-complement bits is the same sum;
+/// bitwise ops are identical on either signedness reading).
 pub trait AtomicValue: Copy + 'static {
-    type Bits: Copy + ucx_sys::rma::AmoWord;
+    /// The operand size in bytes (4 or 8) — selects the AMO width.
     const SIZE: usize;
-    fn bits(self) -> Self::Bits;
-    fn from_bits(bits: Self::Bits) -> Self;
-    fn add<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-        p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
-    fn xor<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-        p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
-    fn swap<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-        p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
-    fn and<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-        p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
-    fn or<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-        p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
-    /// `ucp_atomic_post` ADD — operand by value, local completion inside
-    /// the call, no request handle (see the `atomic_*_post` family).
-    fn post_add(
-        ep: &ep::Ep,
-        worker: &ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<(), ucx_sys::Status>;
-    /// `ucp_atomic_post` XOR; see [`AtomicValue::post_add`].
-    fn post_xor(
-        ep: &ep::Ep,
-        worker: &ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<(), ucx_sys::Status>;
-    /// `ucp_atomic_post` AND; see [`AtomicValue::post_add`].
-    fn post_and(
-        ep: &ep::Ep,
-        worker: &ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<(), ucx_sys::Status>;
-    /// `ucp_atomic_post` OR; see [`AtomicValue::post_add`].
-    fn post_or(
-        ep: &ep::Ep,
-        worker: &ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<(), ucx_sys::Status>;
-    fn cswap<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        expected: Self::Bits,
-        replacement: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-        p: &ucx_sys::RequestParam,
-    ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status>;
-    fn fadd<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
-    fn fxor<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
-    fn fswap<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        operand: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
-    fn fcswap<'w>(
-        ep: &ep::Ep,
-        worker: &'w ucx_sys::worker::Worker,
-        expected: Self::Bits,
-        replacement: Self::Bits,
-        addr: u64,
-        key: &ucx_sys::rma::RemoteKey,
-    ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, Self::Bits>, ucx_sys::Status>;
+    /// The operand's bit pattern in the `u64` the transport surface
+    /// exchanges (32-bit values occupy the low 32 bits).
+    fn bits(self) -> u64;
+    /// Rebuild the value from the bit pattern the transport surface
+    /// exchanged (a 32-bit result occupies the low 32 bits).
+    fn from_bits(bits: u64) -> Self;
 }
 
-macro_rules! atomic_family {
-    ($unsigned:ty, $signed:ty, $add:ident, $xor:ident, $swap:ident, $and:ident, $or:ident, $post_add:ident, $post_xor:ident, $post_and:ident, $post_or:ident, $cswap:ident, $fadd:ident, $fxor:ident, $fswap:ident, $fcswap:ident) => {
-        impl AtomicValue for $unsigned {
-            type Bits = $unsigned;
-            const SIZE: usize = std::mem::size_of::<$unsigned>();
-            fn bits(self) -> Self::Bits {
-                self
-            }
-            fn from_bits(v: Self::Bits) -> Self {
-                v
-            }
-            fn add<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                e.$add(w, v, a, k, p)
-            }
-            fn xor<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                e.$xor(w, v, a, k, p)
-            }
-            fn swap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                e.$swap(w, v, a, k, p)
-            }
-            fn and<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                e.$and(w, v, a, k, p)
-            }
-            fn or<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                e.$or(w, v, a, k, p)
-            }
-            fn post_add(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                e.$post_add(w, v, a, k)
-            }
-            fn post_xor(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                e.$post_xor(w, v, a, k)
-            }
-            fn post_and(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                e.$post_and(w, v, a, k)
-            }
-            fn post_or(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                e.$post_or(w, v, a, k)
-            }
-            fn cswap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                x: $unsigned,
-                y: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                e.$cswap(w, x, y, a, k, p)
-            }
-            fn fadd<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                e.$fadd(w, v, a, k)
-            }
-            fn fxor<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                e.$fxor(w, v, a, k)
-            }
-            fn fswap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                e.$fswap(w, v, a, k)
-            }
-            fn fcswap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                x: $unsigned,
-                y: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                e.$fcswap(w, x, y, a, k)
-            }
-        }
-        impl AtomicValue for $signed {
-            type Bits = $unsigned;
-            const SIZE: usize = std::mem::size_of::<$signed>();
-            fn bits(self) -> Self::Bits {
-                self as $unsigned
-            }
-            fn from_bits(v: Self::Bits) -> Self {
-                v as $signed
-            }
-            fn add<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                <$unsigned>::add(e, w, v, a, k, p)
-            }
-            fn xor<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                <$unsigned>::xor(e, w, v, a, k, p)
-            }
-            fn swap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                <$unsigned>::swap(e, w, v, a, k, p)
-            }
-            fn and<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                <$unsigned>::and(e, w, v, a, k, p)
-            }
-            fn or<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                <$unsigned>::or(e, w, v, a, k, p)
-            }
-            fn post_add(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                <$unsigned>::post_add(e, w, v, a, k)
-            }
-            fn post_xor(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                <$unsigned>::post_xor(e, w, v, a, k)
-            }
-            fn post_and(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                <$unsigned>::post_and(e, w, v, a, k)
-            }
-            fn post_or(
-                e: &ep::Ep,
-                w: &ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<(), ucx_sys::Status> {
-                <$unsigned>::post_or(e, w, v, a, k)
-            }
-            fn cswap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                x: $unsigned,
-                y: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-                p: &ucx_sys::RequestParam,
-            ) -> std::result::Result<ucx_sys::rma::AmoCompletion<'w>, ucx_sys::Status> {
-                <$unsigned>::cswap(e, w, x, y, a, k, p)
-            }
-            fn fadd<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                <$unsigned>::fadd(e, w, v, a, k)
-            }
-            fn fxor<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                <$unsigned>::fxor(e, w, v, a, k)
-            }
-            fn fswap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                v: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                <$unsigned>::fswap(e, w, v, a, k)
-            }
-            fn fcswap<'w>(
-                e: &ep::Ep,
-                w: &'w ucx_sys::worker::Worker,
-                x: $unsigned,
-                y: $unsigned,
-                a: u64,
-                k: &ucx_sys::rma::RemoteKey,
-            ) -> std::result::Result<ucx_sys::rma::FetchAmoCompletion<'w, $unsigned>, ucx_sys::Status> {
-                <$unsigned>::fcswap(e, w, x, y, a, k)
-            }
-        }
-    };
+impl AtomicValue for u32 {
+    const SIZE: usize = std::mem::size_of::<u32>();
+    fn bits(self) -> u64 {
+        self as u64
+    }
+    fn from_bits(bits: u64) -> Self {
+        bits as u32
+    }
 }
 
-atomic_family!(
-    u32,
-    i32,
-    amo_add32,
-    amo_xor32,
-    amo_swap32,
-    amo_and32,
-    amo_or32,
-    amo_add32_post,
-    amo_xor32_post,
-    amo_and32_post,
-    amo_or32_post,
-    amo_cswap32,
-    amo_fadd32,
-    amo_fxor32,
-    amo_fswap32,
-    amo_fcswap32
-);
-atomic_family!(
-    u64,
-    i64,
-    amo_add64,
-    amo_xor64,
-    amo_swap64,
-    amo_and64,
-    amo_or64,
-    amo_add64_post,
-    amo_xor64_post,
-    amo_and64_post,
-    amo_or64_post,
-    amo_cswap64,
-    amo_fadd64,
-    amo_fxor64,
-    amo_fswap64,
-    amo_fcswap64
-);
+impl AtomicValue for i32 {
+    const SIZE: usize = std::mem::size_of::<i32>();
+    fn bits(self) -> u64 {
+        self as u32 as u64
+    }
+    fn from_bits(bits: u64) -> Self {
+        bits as u32 as i32
+    }
+}
+
+impl AtomicValue for u64 {
+    const SIZE: usize = std::mem::size_of::<u64>();
+    fn bits(self) -> u64 {
+        self
+    }
+    fn from_bits(bits: u64) -> Self {
+        bits
+    }
+}
+
+impl AtomicValue for i64 {
+    const SIZE: usize = std::mem::size_of::<i64>();
+    fn bits(self) -> u64 {
+        self as u64
+    }
+    fn from_bits(bits: u64) -> Self {
+        bits as i64
+    }
+}
 
 macro_rules! atomic_op {
-    ($name:ident, $method:ident) => {
+    ($name:ident, $variant:ident, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// Completes at the backend's strict completion point before
+        /// returning (stricter than SHMEM's "complete at quiet" lower
+        /// bound — the guarantee the strict family makes).
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
             crate::init::with_hot(|hot| {
-                let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-                // The owned AMO API derives the operand width from the value
-                // itself and controls the datatype request field, so a plain
-                // parameter carries only flags/callbacks here.
-                let params = RequestParamBuilder::new().build();
-                let endpoint = &peer.endpoint;
-                let rkey = &peer.rkey;
-                hot.transport.with_worker(|worker| {
-                    let completion =
-                        T::$method(endpoint, worker, value.bits(), addr, rkey, &params)
-                            .map_err(Error::from)?;
-                    complete_amo(worker, completion)
-                })
+                let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+                hot.transport.amo(
+                    &peer.ep,
+                    AmoOp::$variant,
+                    width_of::<T>(),
+                    value.bits(),
+                    offset,
+                )
             })
         }
     };
 }
-atomic_op!(atomic_add, add);
-atomic_op!(atomic_xor, xor);
-atomic_op!(atomic_swap, swap);
-atomic_op!(atomic_and, and);
-atomic_op!(atomic_or, or);
+atomic_op!(
+    atomic_add,
+    Add,
+    "Atomically add `value` into the 32/64-bit target at `pe`:`offset`."
+);
+atomic_op!(
+    atomic_xor,
+    Xor,
+    "Atomically xor `value` into the 32/64-bit target at `pe`:`offset`."
+);
+atomic_op!(
+    atomic_swap,
+    Swap,
+    "Atomically replace the 32/64-bit target at `pe`:`offset` with `value` (the old value is discarded)."
+);
+atomic_op!(
+    atomic_and,
+    And,
+    "Atomically and `value` into the 32/64-bit target at `pe`:`offset`."
+);
+atomic_op!(
+    atomic_or,
+    Or,
+    "Atomically or `value` into the 32/64-bit target at `pe`:`offset`."
+);
 
+/// Atomically replace the 32/64-bit target at `pe`:`offset` with
+/// `replacement` only when it equals `expected`; the pre-operation
+/// value is discarded (the fetching form is [`atomic_fcswap`]).
+///
+/// Completes at the backend's strict completion point before returning.
 pub fn atomic_cswap<T: AtomicValue>(
     pe: usize,
     offset: usize,
@@ -1632,100 +1182,100 @@ pub fn atomic_cswap<T: AtomicValue>(
     replacement: T,
 ) -> Result<()> {
     crate::init::with_hot(|hot| {
-        let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-        let params = RequestParamBuilder::new().build();
-        let endpoint = &peer.endpoint;
-        let rkey = &peer.rkey;
-        hot.transport.with_worker(|worker| {
-            let completion = T::cswap(
-                endpoint,
-                worker,
+        let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+        hot.transport
+            .amo_cswap(
+                &peer.ep,
+                width_of::<T>(),
                 expected.bits(),
                 replacement.bits(),
-                addr,
-                rkey,
-                &params,
+                offset,
             )
-            .map_err(Error::from)?;
-            complete_amo(worker, completion)
-        })
+            .map(|_| ())
     })
 }
 
 // ── SHMEM post-semantics AMOs ──
 //
 // The `atomic_*` family above is over-strict: SHMEM only guarantees an AMO
-// is complete at the next `quiet`/`quiet_pe`, and the per-operation spin the
-// strict family performs is measurable (the GUPS gap). The `_post` family
-// below wraps ucx-rs's `amo_*_post` (`ucp_atomic_post`, ucx-rs PR #234):
-// the operand travels BY VALUE (no operand slots to keep alive), no
-// request handle exists, and since UCX 1.13 libucp internally waits for
-// LOCAL completion before returning — exactly the per-op mechanism OSHMEM
-// itself uses. Remote completion stays where SHMEM puts it: `quiet`/
-// `quiet_pe` perform `ucp_ep_flush_nbx` (+ wait), which UCX documents as
-// completing every outstanding operation at the origin AND the target, so
-// after the flush returns every posted AMO IS remotely complete. Nothing
-// is tracked: no ledger, no front-poll, no high-water bound, no drain —
-// this deletes the entire #45 ledger subsystem.
+// is complete at the next `quiet`/`quiet_pe`, and the per-operation wait
+// the strict family performs is measurable (the GUPS gap). The `_post`
+// family maps onto the backend's fire-and-forget post surface (UCX:
+// `ucp_atomic_post` — since UCX 1.13 libucp internally waits for the
+// operation's LOCAL completion before returning, exactly OSHMEM's own
+// per-op mechanism; libfabric: a context-less `fi_atomic` the FI_SEND
+// counter counts): the operand travels BY VALUE (no operand slots to
+// keep alive), no request handle exists, and remote completion stays
+// where SHMEM puts it — the next `quiet`/`quiet_pe`, whose backend
+// mechanism completes every outstanding posted operation (see the
+// module docs). Nothing is tracked: no ledger, no front-poll, no
+// high-water bound, no drain — the entire #45 ledger subsystem stays
+// deleted.
 
 macro_rules! atomic_op_post {
-    ($name:ident, $method:ident) => {
-        /// Post `value` into the AMO at `pe`:`offset` with SHMEM post
-        /// semantics: guaranteed remotely complete at
-        /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe).
+    ($name:ident, $variant:ident, $doc:literal) => {
+        #[doc = $doc]
         ///
-        /// The call is a `ucp_atomic_post`: UCX copies the operand by
-        /// value, and the call returns after the operation's LOCAL
-        /// completion (libucp's internal wait — the same per-op mechanism
-        /// OSHMEM uses). No request handle exists, so there is nothing
-        /// to track or drain; remote visibility is the endpoint flush
-        /// `quiet`/`quiet_pe` performs, which completes the operation at
-        /// the target too — exactly SHMEM's "atomic operations are
-        /// guaranteed complete after `shmem_quiet`". Unlike the strict
-        /// [`atomic_add`], no per-operation REQUEST wait or completion
-        /// machinery runs above UCX.
+        /// Post semantics: the call returns without a per-operation wait
+        /// (the operand is copied by value at post time); the operation is
+        /// guaranteed remotely complete at the next
+        /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe). `Err` covers
+        /// immediate rejection (unsupported operation, invalid key, ...)
+        /// and the backend's local-completion status; remote errors
+        /// surface at the next `quiet`/`quiet_pe`.
         ///
-        /// **Do not call from a UCX callback.** The call re-enters
+        /// **Do not call from a UCX callback.** The UCX arm re-enters
         /// `ucp_worker_progress` inside libucp, and UCX forbids driving a
         /// worker's progress from a callback already running in that
         /// worker's progress context (the crate-level callback rules).
         /// Under the Single-mode worker there is no binding lock to
-        /// deadlock on — the rule is now UCX's own re-entrancy contract,
-        /// not a mutex side effect.
-        ///
-        /// `Err` covers both immediate rejection (unsupported
-        /// operation, invalid key, ...) and the LOCAL completion status
-        /// libucp's internal wait returns — a locally-failed post is
-        /// reported here. `Ok` means locally complete, NOT remotely
-        /// visible; remote errors surface at the next
-        /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe) flush.
+        /// deadlock on — the rule is UCX's own re-entrancy contract, not
+        /// a mutex side effect.
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
             crate::init::with_hot(|hot| {
-                let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-                let endpoint = &peer.endpoint;
-                let rkey = &peer.rkey;
-                hot.transport.with_worker(|worker| {
-                    T::$method(endpoint, worker, value.bits(), addr, rkey).map_err(Error::from)
-                })
+                let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+                hot.transport.amo_post(
+                    &peer.ep,
+                    AmoPostOp::$variant,
+                    width_of::<T>(),
+                    value.bits(),
+                    offset,
+                )
             })
         }
     };
 }
-atomic_op_post!(atomic_add_post, post_add);
-atomic_op_post!(atomic_xor_post, post_xor);
-atomic_op_post!(atomic_and_post, post_and);
-atomic_op_post!(atomic_or_post, post_or);
+atomic_op_post!(
+    atomic_add_post,
+    Add,
+    "Post an atomic add of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+);
+atomic_op_post!(
+    atomic_xor_post,
+    Xor,
+    "Post an atomic xor of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+);
+atomic_op_post!(
+    atomic_and_post,
+    And,
+    "Post an atomic and of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+);
+atomic_op_post!(
+    atomic_or_post,
+    Or,
+    "Post an atomic or of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+);
 
 /// Post a swap with SHMEM post semantics; see [`atomic_add_post`].
 ///
-/// `ucp_atomic_post` supports no fetch opcodes, so this folds onto the
-/// strict [`atomic_swap`]: the call completes the swap in-full before
-/// returning, which is STRICTER than the post contract (a guarantee, not
-/// a violation — "complete at quiet" is a lower bound). Swap is rare and
-/// outside the GUPS hot path, so this is the least-machinery choice: it
-/// deletes the operand/reply-slot tracking the #45 ledger existed to
-/// provide for the fetch family. The old value is discarded, same as the
-/// strict `atomic_swap` (which returns `Result<()>`).
+/// The fire-and-forget post surface supports no fetch opcodes, so this
+/// folds onto the strict [`atomic_swap`]: the call completes the swap
+/// in-full before returning, which is STRICTER than the post contract
+/// (a guarantee, not a violation — "complete at quiet" is a lower
+/// bound). Swap is rare and outside the GUPS hot path, so this is the
+/// least-machinery choice: it deletes the operand/reply-slot tracking
+/// the #45 ledger existed to provide for the fetch family. The old
+/// value is discarded, same as the strict `atomic_swap`.
 pub fn atomic_swap_post<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
     atomic_swap(pe, offset, value)
 }
@@ -1733,8 +1283,8 @@ pub fn atomic_swap_post<T: AtomicValue>(pe: usize, offset: usize, value: T) -> R
 /// Post a compare-and-swap with SHMEM post semantics; see
 /// [`atomic_swap_post`] for why this folds onto the strict family.
 /// The remote value is replaced with `replacement` only when it equals
-/// `expected`; the old value is discarded (as the strict `atomic_cswap`,
-/// which returns `Result<()>`).
+/// `expected`; the old value is discarded (as the strict
+/// `atomic_cswap`).
 pub fn atomic_cswap_post<T: AtomicValue>(
     pe: usize,
     offset: usize,
@@ -1745,25 +1295,46 @@ pub fn atomic_cswap_post<T: AtomicValue>(
 }
 
 macro_rules! atomic_fetch {
-    ($name:ident, $method:ident) => {
+    ($name:ident, $variant:ident, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// The pre-operation value is returned (trustworthy at the
+        /// backend's strict completion point the call waits out).
         pub fn $name<T: AtomicValue>(pe: usize, offset: usize, operand: T) -> Result<T> {
             crate::init::with_hot(|hot| {
-                let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-                let endpoint = &peer.endpoint;
-                let rkey = &peer.rkey;
-                hot.transport.with_worker(|worker| {
-                    let completion = T::$method(endpoint, worker, operand.bits(), addr, rkey)
-                        .map_err(Error::from)?;
-                    Ok(T::from_bits(complete_fetch(worker, completion)?))
-                })
+                let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+                let old = hot.transport.amo_fetch(
+                    &peer.ep,
+                    FetchAmoOp::$variant,
+                    width_of::<T>(),
+                    operand.bits(),
+                    offset,
+                )?;
+                Ok(T::from_bits(old))
             })
         }
     };
 }
-atomic_fetch!(atomic_fadd, fadd);
-atomic_fetch!(atomic_fxor, fxor);
-atomic_fetch!(atomic_fswap, fswap);
+atomic_fetch!(
+    atomic_fadd,
+    Add,
+    "Atomically add `operand` into the 32/64-bit target at `pe`:`offset`, returning the pre-operation value."
+);
+atomic_fetch!(
+    atomic_fxor,
+    Xor,
+    "Atomically xor `operand` into the 32/64-bit target at `pe`:`offset`, returning the pre-operation value."
+);
+atomic_fetch!(
+    atomic_fswap,
+    Swap,
+    "Atomically replace the 32/64-bit target at `pe`:`offset` with `operand`, returning the pre-operation value."
+);
 
+/// Atomically replace the 32/64-bit target at `pe`:`offset` with
+/// `replacement` only when it equals `expected`, returning the
+/// pre-operation value (trustworthy at the backend's strict completion
+/// point the call waits out).
 pub fn atomic_fcswap<T: AtomicValue>(
     pe: usize,
     offset: usize,
@@ -1771,104 +1342,69 @@ pub fn atomic_fcswap<T: AtomicValue>(
     replacement: T,
 ) -> Result<T> {
     crate::init::with_hot(|hot| {
-        let (peer, addr) = hot_peer_and_address(hot, pe, offset, T::SIZE)?;
-        let endpoint = &peer.endpoint;
-        let rkey = &peer.rkey;
-        hot.transport.with_worker(|worker| {
-            let completion = T::fcswap(
-                endpoint,
-                worker,
-                expected.bits(),
-                replacement.bits(),
-                addr,
-                rkey,
-            )
-            .map_err(Error::from)?;
-            Ok(T::from_bits(complete_fetch(worker, completion)?))
-        })
+        let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+        let old = hot.transport.amo_cswap(
+            &peer.ep,
+            width_of::<T>(),
+            expected.bits(),
+            replacement.bits(),
+            offset,
+        )?;
+        Ok(T::from_bits(old))
     })
 }
 
 /// Order RMA operations issued before this call before RMA operations issued afterward.
 ///
-/// This uses UCX's worker-scoped `ucp_worker_fence`, because ucx-rs exposes no
-/// per-endpoint fence wrapper. OpenSHMEM defines `shmem_fence` on the default
-/// context, so this process-wide ordering is stronger than per-PE ordering.
-/// It is not a completion operation: use [`quiet`] when remote data must be
-/// complete before proceeding.
+/// This is the backend's fence: UCX's worker-scoped `ucp_worker_fence`
+/// (ucx-rs exposes no per-endpoint fence wrapper — process-wide
+/// ordering, stronger than per-PE ordering); libfabric's
+/// transmit-counter wait (strictly stronger than ordering — a
+/// completion wait implies order; see the backend's docs). OpenSHMEM
+/// defines `shmem_fence` on the default context, so this process-wide
+/// ordering is the honest mapping. It is not a completion operation:
+/// use [`quiet`] when remote data must be complete before proceeding.
 ///
-/// Snapshot read + the fence call: no lock is taken anywhere (the
-/// single-thread contract replaces the old worker mutex).
+/// Snapshot read + the backend fence call: no lock is taken anywhere
+/// (the single-thread contract replaces the old worker mutex).
 pub fn fence() -> Result<()> {
     crate::init::with_hot(|hot| hot.transport.fence())
 }
 
-/// Flush one endpoint to remote completion on the caller's `with_worker`
-/// thread (no lock exists under the Single-mode worker; the flush is
-/// what `quiet`/`quiet_pe` complete posted AMOs with — the flush contract
-/// covers all outstanding operations at origin and target).
-fn flush_endpoint(
-    endpoint: &ep::Ep,
-    worker: &ucx_sys::worker::Worker,
-    params: &ucx_sys::RequestParam,
-) -> Result<()> {
-    match endpoint.flush(worker, params).map_err(Error::from)? {
-        Completion::Immediate(()) => Ok(()), // flushed inline
-        Completion::Pending(mut request) => loop {
-            worker.progress();
-            match request.try_complete() {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(failed)) => return Err(Error::from(failed.status)),
-                Err(still) => request = still,
-            }
-        },
-    }
-}
-
 /// Complete all outstanding RMA operations on every connected PE.
 ///
-/// This is completion, not merely ordering: each endpoint flush waits until
-/// prior RMA has completed remotely. In contrast, [`fence`] only orders RMA
-/// before and after the call. Use quiet before observing remote results or
-/// reusing data that was the source of a put. This loops over endpoints so
-/// PE-specific completion remains explicit.
+/// This is completion, not merely ordering: the backend's quiet waits
+/// until prior RMA has completed remotely (UCX: each endpoint's
+/// `ucp_ep_flush_nbx` + wait, which completes every outstanding
+/// operation at the origin AND the target — the posted-AMO completion
+/// point; libfabric: the TX-CQ drain count waited out to the posted
+/// count — see the backend's docs for why it is a drain count and not
+/// the bound counter). In contrast, [`fence`] only orders RMA before and
+/// after the call. Use quiet before observing remote results or
+/// reusing data that was the source of a put. The endpoint list is
+/// resolved from the snapshot's dense peer table.
 ///
-/// This is also the completion point for posted AMOs
-/// ([`atomic_add_post`] and friends): the
-/// `ucp_ep_flush_nbx` (+ wait) each endpoint performs completes every
-/// outstanding operation **both at the origin and at the target** (the
-/// documented UCX flush contract), so after this returns every posted AMO
-/// is remotely complete — SHMEM's "guaranteed complete after
-/// `shmem_quiet`". With the flush-driven post design there is no ledger to
-/// drain: `ucp_atomic_post` holds no request handle, so the flush IS the
-/// whole completion story.
-///
-/// Lock cost: ZERO — one lock-free snapshot read, then the endpoint flushes
-/// run through the `StWorker`'s plain reference handout (the Single-mode
-/// worker has no mutex, and the binding adds none).
+/// Lock cost: ZERO — one lock-free snapshot read; the backend's own
+/// wait drives its progress mechanism.
 pub fn quiet() -> Result<()> {
     crate::init::with_hot(|hot| {
-        let params = RequestParamBuilder::new().build();
-        let transport = &hot.transport;
-        transport.with_worker(|worker| {
-            for peer in hot.peers.iter().flatten() {
-                flush_endpoint(&peer.endpoint, worker, &params)?;
-            }
-            Ok(())
-        })
+        let endpoints: Vec<&<Backend as Transport>::Ep> =
+            hot.peers.iter().flatten().map(|peer| &peer.ep).collect();
+        hot.transport.quiet(&endpoints)
     })
 }
 
 /// Complete outstanding RMA operations for one PE.
 ///
-/// As [`quiet`], this is the completion point for AMOs posted to `pe`:
-/// the endpoint flush completes them at the origin AND the target, so
-/// every posted AMO addressed to `pe` is remotely complete when this
-/// returns. The flush is per-endpoint and waits only on that endpoint's
-/// outstanding set, so it cannot block on work destined for another PE.
+/// As [`quiet`], this is the completion point for AMOs posted to `pe`.
+/// The backend scopes the wait to that peer where its mechanism allows
+/// (UCX: the per-endpoint flush waits only on that endpoint's
+/// outstanding set); libfabric's shared transmit counter cannot be
+/// scoped per peer, so its `quiet_ep` waits a SUPERSET (all posted
+/// transmits) — strictly stricter than the scoped contract, and the
+/// documented limitation of that young path (see the backend's docs).
 ///
-/// Lock cost: as [`quiet`] — one snapshot read, zero locks (the
-/// Single-mode worker has no mutex).
+/// Lock cost: as [`quiet`] — one snapshot read, zero locks.
 pub fn quiet_pe(pe: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
         let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
@@ -1877,9 +1413,7 @@ pub fn quiet_pe(pe: usize) -> Result<()> {
             .get(pe as usize)
             .and_then(|peer| peer.as_ref())
             .ok_or(Error::Usage("PE number is not in the job"))?;
-        let params = RequestParamBuilder::new().build();
-        let transport = &hot.transport;
-        transport.with_worker(|worker| flush_endpoint(&peer.endpoint, worker, &params))
+        hot.transport.quiet_ep(&peer.ep)
     })
 }
 
@@ -1891,7 +1425,6 @@ pub fn quiet_all() -> Result<()> {
 #[cfg(test)]
 mod pod_tests {
     use super::*;
-    use crate::transport::ucx::UcxTransport;
 
     fn roundtrip<T: Pod + PartialEq + std::fmt::Debug>(value: T) {
         let mut bytes = Vec::new();
@@ -1921,112 +1454,20 @@ mod pod_tests {
     }
 
     #[test]
-    // The public `atomic_*` wrappers and signed bit-pattern casts are runtime-
-    // untested pending a multi-PE AMO-capable fixture; the loopback endpoint cannot
-    // exercise UCX atomics.
-    #[ignore = "loopback self transport cannot execute UCX atomics (no AM handler); requires a multi-PE AMO-capable fixture"]
-    fn loopback_integer_atomics_use_real_completion_and_fetch_replies() {
-        let transport = UcxTransport::new(1).expect("UCX transport");
-        let mut target = vec![0_u64; 1];
-        // SAFETY: u64 has no invalid bit patterns and the slice covers exactly
-        // the initialized allocation for the duration of the registered handle.
-        let target_bytes = unsafe {
-            std::slice::from_raw_parts_mut(
-                target.as_mut_ptr() as *mut u8,
-                std::mem::size_of_val(target.as_slice()),
-            )
-        };
-        let memh = ucx_sys::memh::MemHandle::map_slice(transport.context(), target_bytes, 0)
-            .expect("registered atomic target");
-        let packed = ucx_sys::rma::RemoteKey::pack(transport.context(), memh.mem_handle())
-            .expect("packed target rkey");
-        let endpoint = transport.loopback_endpoint().expect("loopback endpoint");
-        let rkey = ucx_sys::rma::RemoteKey::unpack(&endpoint, &packed).expect("unpacked rkey");
-        let params = RequestParamBuilder::new().build();
-        let address = target.as_ptr() as u64;
-
-        transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_swap64(worker, 10, address, &rkey, &params)
-                .expect("swap");
-            complete_amo(worker, completion).expect("swap completion");
-        });
-        transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_add64(worker, 5, address, &rkey, &params)
-                .expect("add");
-            complete_amo(worker, completion).expect("add completion");
-        });
-        transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_xor64(worker, 0b11, address, &rkey, &params)
-                .expect("xor");
-            complete_amo(worker, completion).expect("xor completion");
-        });
-        transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_and64(worker, !0b10, address, &rkey, &params)
-                .expect("and");
-            complete_amo(worker, completion).expect("and completion");
-        });
-        transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_or64(worker, 0b100, address, &rkey, &params)
-                .expect("or");
-            complete_amo(worker, completion).expect("or completion");
-        });
-        transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_cswap64(worker, 12, 20, address, &rkey, &params)
-                .expect("compare-and-swap");
-            complete_amo(worker, completion).expect("compare-and-swap completion");
-        });
-        assert_eq!(target[0], 20);
-
-        let old = transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_fadd64(worker, 2, address, &rkey)
-                .expect("fetch-add");
-            complete_fetch(worker, completion).expect("fetch-add completion")
-        });
-        assert_eq!(old, 20);
-        assert_eq!(target[0], 22);
-
-        let old = transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_fxor64(worker, 0b11, address, &rkey)
-                .expect("fetch-xor");
-            complete_fetch(worker, completion).expect("fetch-xor completion")
-        });
-        assert_eq!(old, 22);
-        assert_eq!(target[0], 21);
-
-        let old = transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_fswap64(worker, 7, address, &rkey)
-                .expect("fetch-swap");
-            complete_fetch(worker, completion).expect("fetch-swap completion")
-        });
-        assert_eq!(old, 21);
-        assert_eq!(target[0], 7);
-
-        let old = transport.with_worker(|worker| {
-            let completion = endpoint
-                .amo_fcswap64(worker, 7, 9, address, &rkey)
-                .expect("fetch-compare-and-swap");
-            complete_fetch(worker, completion).expect("fetch-compare-and-swap completion")
-        });
-        assert_eq!(old, 7);
-        assert_eq!(target[0], 9);
-    }
-
-    #[test]
-    fn atomic_value_dispatch_preserves_signed_bit_patterns_without_ucx() {
-        assert_eq!(<i32 as AtomicValue>::from_bits(u32::MAX), -1);
+    fn atomic_value_dispatch_preserves_signed_bit_patterns() {
+        // The bit-pattern round trips the transport surface exchanges:
+        // 32-bit values occupy the low 32 bits of the u64 operand.
+        assert_eq!(<i32 as AtomicValue>::from_bits(u32::MAX as u64), -1);
         assert_eq!(<i64 as AtomicValue>::from_bits(u64::MAX), -1);
-        assert_eq!(<i32 as AtomicValue>::bits(-1), u32::MAX);
+        assert_eq!(<i32 as AtomicValue>::bits(-1), u32::MAX as u64);
         assert_eq!(<i64 as AtomicValue>::bits(-1), u64::MAX);
-        assert_eq!(<u32 as AtomicValue>::SIZE, std::mem::size_of::<u32>());
+        assert_eq!(<u32 as AtomicValue>::bits(5), 5);
+        assert_eq!(<u32 as AtomicValue>::from_bits(0x1_0000_0005), 5);
+        assert_eq!(<i32 as AtomicValue>::SIZE, std::mem::size_of::<i32>());
         assert_eq!(<u64 as AtomicValue>::SIZE, std::mem::size_of::<u64>());
+        // The width selector maps the operand size onto the transport's
+        // two AMO widths.
+        assert_eq!(width_of::<u32>(), AmoWidth::W32);
+        assert_eq!(width_of::<i64>(), AmoWidth::W64);
     }
 }
