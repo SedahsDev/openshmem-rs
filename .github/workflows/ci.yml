@@ -30,6 +30,12 @@ env:
   # Bump when the build commands below change, so a stale install is
   # never restored from the cache.
   UCC_BUILD_REV: "1"
+  # libfabric 1.22.0 release tarball (ofiwg) — pinned by sha256,
+  # mirroring libfabric-rs's own ci.yml recipe. The FI_PROVIDER default
+  # (tcp;ofi_rxm) is set in-code when the environment carries none.
+  LIBFABRIC_VER: "1.22.0"
+  LIBFABRIC_SHA256: 485e6cafa66c9e4f6aa688d2c9526e274c47fda3a783cf1dd8f7c69a07e2d5fe
+  LIBFABRIC_BUILD_REV: "1"
 
 jobs:
   check:
@@ -215,3 +221,157 @@ jobs:
         run: cargo check --lib --features collectives
       - name: test (lib, collectives)
         run: cargo test --lib --features collectives
+
+  # The libfabric arm of the compile-time transport option:
+  # --no-default-features --features libfabric against libfabric 1.22.0
+  # built from the sha256-pinned source tarball (libfabric-rs's own CI
+  # recipe). DVM tests stay #[ignore]d (no PMIx server); the lib unit
+  # suite includes the backend's loopback data-plane tests.
+  libfabric:
+    name: libfabric backend (features libfabric, libfabric 1.22.0)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out path dependencies
+        run: |
+          git clone --depth 1 https://github.com/SedahsDev/pmix-rs.git ../pmix-rs
+          git clone --depth 1 https://github.com/SedahsDev/ucx-rs.git ../ucx-rs
+          git clone --depth 1 https://github.com/SedahsDev/ucc-rs.git ../ucc-rs
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential wget pkg-config \
+            autoconf automake libtool \
+            libevent-dev libhwloc-dev \
+            libclang-dev clang
+
+      - name: Cache OpenPMIx ${{ env.OPENPMIX_VERSION }}
+        id: cache-openpmix
+        uses: actions/cache@v4
+        with:
+          path: ~/openpmix-${{ env.OPENPMIX_VERSION }}
+          key: openpmix-${{ env.OPENPMIX_VERSION }}-ubuntu-24.04-v1
+
+      - name: Build OpenPMIx ${{ env.OPENPMIX_VERSION }}
+        if: steps.cache-openpmix.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/openpmix-${OPENPMIX_VERSION}"
+          cd /tmp
+          git clone --depth 1 --branch "v${OPENPMIX_VERSION}" --recurse-submodules \
+            https://github.com/openpmix/openpmix.git "openpmix-${OPENPMIX_VERSION}"
+          cd "openpmix-${OPENPMIX_VERSION}"
+          ./autogen.pl
+          ./configure --prefix="$PREFIX" --disable-debug CFLAGS="-O2"
+          make -j"$(nproc)"
+          make install
+
+      - name: Export PMIX_PREFIX
+        run: |
+          PREFIX="$HOME/openpmix-${OPENPMIX_VERSION}"
+          echo "PMIX_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          test -f "$PREFIX/include/pmix.h"
+          grep -E 'PMIX_VERSION_MAJOR[[:space:]]+5' "$PREFIX/include/pmix_version.h"
+
+      - name: Prepare the libfabric prefix
+        run: |
+          sudo mkdir -p "/opt/libfabric-$LIBFABRIC_VER"
+          sudo chown "$(id -u):$(id -g)" "/opt/libfabric-$LIBFABRIC_VER"
+
+      - name: Cache libfabric ${{ env.LIBFABRIC_VER }}
+        id: libfabric-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/libfabric-${{ env.LIBFABRIC_VER }}
+          key: libfabric-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBFABRIC_VER }}-rev${{ env.LIBFABRIC_BUILD_REV }}
+
+      # No RDMA stack on hosted runners, so configure picks the tcp/shm/util
+      # providers (libfabric-rs's own CI does the same).
+      - name: Build libfabric ${{ env.LIBFABRIC_VER }} from source (cache miss)
+        if: steps.libfabric-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          curl -fsSL -O "https://github.com/ofiwg/libfabric/releases/download/v${LIBFABRIC_VER}/libfabric-${LIBFABRIC_VER}.tar.bz2"
+          echo "${LIBFABRIC_SHA256}  libfabric-${LIBFABRIC_VER}.tar.bz2" | sha256sum -c -
+          tar -xjf "libfabric-${LIBFABRIC_VER}.tar.bz2"
+          cd "libfabric-${LIBFABRIC_VER}"
+          ./configure --prefix="/opt/libfabric-${LIBFABRIC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      - name: Set FI_PREFIX (+ LD_LIBRARY_PATH)
+        run: |
+          echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/libfabric-$LIBFABRIC_VER/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Check the libfabric version
+        shell: bash -eo pipefail {0}
+        run: |
+          "$FI_PREFIX/bin/fi_info" --version | tee /tmp/fi_info_version.txt
+          grep -q "^libfabric: ${LIBFABRIC_VER}$" /tmp/fi_info_version.txt
+
+      # The compile-time transport option's gate: both/neither and
+      # collectives+libfabric must FAIL the build with the intended
+      # compile_error! message (a gate that compiles would link a
+      # broken surface; a gate that fails with the WRONG error is a
+      # regression of the message contract).
+      - name: "Feature gate: both transports must fail"
+        shell: bash -eo pipefail {0}
+        run: |
+          set +e
+          cargo check --lib --no-default-features --features ucx,libfabric > /tmp/gate_both.log 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ] || { echo "gate did NOT fire"; exit 1; }
+          grep -q "mutually exclusive" /tmp/gate_both.log
+          echo "gate fired as expected"
+
+      - name: "Feature gate: no transport must fail"
+        shell: bash -eo pipefail {0}
+        run: |
+          set +e
+          cargo check --lib --no-default-features > /tmp/gate_none.log 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ] || { echo "gate did NOT fire"; exit 1; }
+          grep -q "no transport backend selected" /tmp/gate_none.log
+          echo "gate fired as expected"
+
+      - name: "Feature gate: collectives+libfabric must fail"
+        shell: bash -eo pipefail {0}
+        run: |
+          set +e
+          cargo check --lib --no-default-features --features libfabric,collectives > /tmp/gate_coll.log 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ] || { echo "gate did NOT fire"; exit 1; }
+          grep -q "collectives.*requires the.*ucx.*transport" /tmp/gate_coll.log
+          echo "gate fired as expected"
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy (libfabric)
+        run: cargo clippy --all-targets --no-default-features --features libfabric -- -D warnings
+
+      - name: check (lib, libfabric)
+        run: cargo check --lib --no-default-features --features libfabric
+
+      - name: test (lib, libfabric)
+        run: cargo test --lib --no-default-features --features libfabric -- --test-threads=1
+
+      # The integration suite compiles+links against the backend exactly
+      # as a consumer would (the DVM tests inside stay #[ignore]d).
+      - name: test (gups_smoke, libfabric)
+        run: cargo test --no-default-features --features libfabric --test gups_smoke

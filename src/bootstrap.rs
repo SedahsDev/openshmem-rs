@@ -1,9 +1,8 @@
-//! PMIx KVS bootstrap for UCX worker addresses and symmetric-heap keys.
+//! PMIx KVS bootstrap for transport addresses and symmetric-heap records.
 
 use std::{collections::BTreeMap, ffi::CStr};
 
 use pmix::{PmixClient, PmixScope, PmixValueBuilder, get_value, put_value};
-use ucx_sys::{ep::Ep, rma::RemoteKey};
 
 use crate::{
     error::{Error, Result},
@@ -25,105 +24,56 @@ const HEAP_BASE_GET_KEY: &[u8] = b"shmem.heap.base\0";
 const HEAP_ALLOC_GET_KEY: &[u8] = b"shmem.heap.alloc\0";
 const HEAP_SIZE_GET_KEY: &[u8] = b"shmem.heap.size\0";
 
-pub struct PeerConnection {
-    /// Destroyed FIRST: ucx-rs's `RemoteKey::drop` (ucx-rs
-    /// `src/rma/remote_key.rs`) calls `ucp_rkey_destroy` under the
-    /// assumption that the endpoint the key was unpacked on is still alive —
-    /// exactly the borrow its lifetime parameter encodes. The rkey must
-    /// therefore be destroyed before `endpoint`, which is why it is declared
-    /// first (fields drop in declaration order, mirroring the drop-order rule
-    /// `ShmemState` already follows in init.rs).
-    pub(crate) rkey: RemoteKey<'static>,
-    /// Destroyed SECOND, after `rkey`: UCX requires the endpoint to outlive
-    /// every rkey unpacked on it.
-    pub(crate) endpoint: Ep,
+/// One connected peer: the backend's fully-addressed endpoint plus the
+/// peer's heap base (the geometry the hot path validates offsets
+/// against). The endpoint handle owns its own destroy-order discipline
+/// (see the backend's `Ep` type); this wrapper is plain composition.
+// The sealed crate-internal transport trait bounds a `pub` struct:
+// `private_bounds` fires because the bound is not public — externally
+// only the compile-time `Backend` alias can ever instantiate this
+// type, so the reachable surface is unchanged.
+#[allow(private_bounds)]
+pub struct PeerConnection<T: Transport> {
+    pub(crate) ep: T::Ep,
     pub heap_base: u64,
 }
 
-impl Drop for PeerConnection {
-    /// Destroy the pair in the required order: `rkey` first, then `endpoint`.
-    ///
-    /// The sequencing itself is carried by field declaration order — fields
-    /// drop after this method returns, in declaration order — but this impl
-    /// is required to keep that guarantee: a type with `Drop` cannot be
-    /// partially moved out of, so `rkey` and `endpoint` can never be
-    /// separated (e.g. moved out and dropped independently), which would
-    /// break the destroy-order rule the `RemoteKey<'static>` transmute in
-    /// [`PeerConnection::new`] relies on.
-    fn drop(&mut self) {
-        // Field drop order after this method: `rkey` (destroys the UCX rkey
-        // while its endpoint and worker are still alive), then `endpoint`.
-    }
-}
-
-impl PeerConnection {
-    /// Unpack a framed rkey on `endpoint`.
-    ///
-    /// `RemoteKey` borrows the endpoint it was unpacked on; this struct owns
-    /// that endpoint for exactly as long, so the borrow is extended to
-    /// `'static` and made sound by the field order above (`rkey` is declared
-    /// and destroyed before `endpoint`) plus the `Drop` impl that prevents
-    /// the pair from being separated, rather than by a lifetime in the
-    /// struct type.
-    fn new(endpoint: Ep, rkey_bytes: &[u8], heap_base: u64) -> Result<Self> {
-        // SAFETY: the lifetime parameter of `RemoteKey` is `PhantomData` over
-        // the endpoint reference — the handle itself is a raw UCX rkey with
-        // no stored reference. The endpoint this key borrows is owned by the
-        // struct being constructed, which declares `rkey` before `endpoint`
-        // and implements `Drop`, so the key is always destroyed before the
-        // endpoint (ucx-rs's `RemoteKey::drop` requires its endpoint to be
-        // alive when `ucp_rkey_destroy` runs); the UCX destroy-order rule
-        // the lifetime encodes cannot be violated.
-        let rkey: RemoteKey<'static> = unsafe {
-            std::mem::transmute::<RemoteKey<'_>, RemoteKey<'static>>(
-                RemoteKey::unpack(&endpoint, rkey_bytes).map_err(Error::from)?,
-            )
-        };
-        Ok(Self {
-            rkey,
-            endpoint,
-            heap_base,
-        })
-    }
-}
-
-// SAFETY: `Ep` and `RemoteKey` contain raw UCX handles and are intentionally
-// `!Send`. A `PeerConnection` is constructed only by `handshake` and is kept
+// SAFETY: the backend `Ep` handles may embed raw, intentionally
+// `!Send` handles (UCX does; libfabric's peer record is plain data).
+// A `PeerConnection` is constructed only by `handshake` and is kept
 // in the private `ShmemState` (and `Arc`-shared with the immutable
 // `HotContext` snapshot, which is why `Sync` is required below); every
-// access to those shared references — all RMA/AMO traffic, and the eventual
-// drop of these handles — runs on the PE's ONE owning thread under the
-// crate's single-thread contract (`ThreadMode::Single` worker; see
-// `crate::init`'s module docs — there is no worker mutex anymore, the
-// contract is the entire serialization story).
-// `ShmemState` declares peers before the
-// heap and transport, so endpoints and rkeys are destroyed while their UCX
-// worker/context are still alive; the heap then unmaps while the context
-// remains alive. No handle is moved or accessed concurrently with another
-// thread while live. `Send` is required because the shared state may move
-// between the initializing and finalizing threads. There is no safe
-// alternative that preserves ownership of these opaque UCX handles and the
-// OpenSHMEM process-global lifecycle.
-unsafe impl Send for PeerConnection {}
+// access to those shared references — all RMA/AMO traffic, and the
+// eventual drop of these handles — runs on the PE's ONE owning thread
+// under the crate's single-thread contract (the externally-serialized
+// SHMEM_THREAD_SINGLE surface; see `crate::init`'s module docs —
+// there is no worker mutex, the contract is the entire serialization
+// story).
+// `ShmemState` declares peers before the heap and transport, so
+// endpoints are destroyed while their backend resources are still
+// alive. No handle is moved or accessed concurrently with another
+// thread while live. `Send` is required because the shared state may
+// move between the initializing and finalizing threads. There is no
+// safe alternative that preserves ownership of these opaque handles
+// and the OpenSHMEM process-global lifecycle.
+unsafe impl<T: Transport> Send for PeerConnection<T> {}
 
 // SAFETY: sharing a `&PeerConnection` across threads is sound under the
-// same invariant that makes the `Send` impl above sound: the crate's API is
-// externally serialized per PE (SHMEM_THREAD_SINGLE semantics — see the
-// module docs in `crate::init`). Under the previous `Serialized` mode this
-// audit also leaned on every handle touch running inside a `with_worker`
-// closure behind the worker mutex; Single mode removes that mutex, so the
-// externally-serialized single-thread contract is now the whole
-// justification — nothing dereferences the shared references concurrently.
-// `Sync` is needed because the `HotContext` snapshot
-// `Arc`-shares the peer table for lock-free hot-path reads.
-unsafe impl Sync for PeerConnection {}
+// same invariant that makes the `Send` impl above sound: the crate's
+// API is externally serialized per PE (SHMEM_THREAD_SINGLE semantics —
+// see the module docs in `crate::init`). Nothing dereferences the
+// shared references concurrently. `Sync` is needed because the
+// `HotContext` snapshot `Arc`-shares the peer table for lock-free
+// hot-path reads.
+unsafe impl<T: Transport> Sync for PeerConnection<T> {}
 
 pub struct Bootstrap {
     pub peer_rkeys: PeerRkeys,
     /// `Arc`-shared with the `HotContext` snapshot: the same live
-    /// `PeerConnection` objects (a UCX endpoint/rkey pair cannot have a
-    /// second owner), shared for lock-free dense-peer reads.
-    pub peers: BTreeMap<u32, std::sync::Arc<PeerConnection>>,
+    /// `PeerConnection` objects (backend endpoint/heap-addressing
+    /// records cannot have a second owner), shared for lock-free
+    /// dense-peer reads.
+    pub peers: BTreeMap<u32, std::sync::Arc<PeerConnection<crate::transport::Backend>>>,
 }
 
 fn pmix_error(status: i32) -> Error {
@@ -153,35 +103,32 @@ fn get_u64(peer_proc: &pmix::Proc, get_key: &[u8]) -> Result<u64> {
         .uint64())
 }
 
-/// Publish metadata, fence, then create an endpoint and unpacked rkey per PE.
+/// Publish metadata, fence, then create one fully-addressed endpoint per PE.
 ///
 /// # Symmetry validation
 ///
 /// Every PE publishes its symmetric-heap allocation mode (`shmem.heap.alloc`)
-/// and capacity (`shmem.heap.size`) alongside the address/rkey/base triple,
-/// and each PE verifies every peer published the same values before an
-/// endpoint is created. A job that disagrees on
+/// and capacity (`shmem.heap.size`) alongside the address/heap-descriptor/
+/// base triple, and each PE verifies every peer published the same values
+/// before an endpoint is created. A job that disagrees on
 /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE` or `SHMEM_SYMMETRIC_SIZE` fails
 /// initialization instead of producing a silently misaligned heap: symmetric
 /// offsets only denote the same range on every PE when the mode and size
 /// match everywhere.
-// The bound is the sealed crate-internal transport trait on purpose: the
-// bootstrap must be backend-agnostic, and no backend exists outside this
-// crate. `private_bounds` fires because the function is `pub` while the
-// bound is not — externally this was never callable with a caller-chosen
-// type (the concrete `UcxTransport` parameter was the only option), so the
-// reachable surface is unchanged.
+/// The bound notes in `SymHeap::new` apply here too: the backend alias is
+/// the compile-time-selected concrete type, so this stays backend-agnostic
+/// across builds while resolving to one transport per build.
 #[allow(private_bounds)]
-pub fn handshake<T: Transport>(
+pub fn handshake(
     client: &PmixClient,
-    transport: &T,
+    transport: &crate::transport::Backend,
     heap: &SymHeap,
     size: usize,
 ) -> Result<Bootstrap> {
     if size == 0 {
         return Err(Error::Usage("bootstrap job size must be nonzero"));
     }
-    put_bytes(WORKER_ADDR_KEY, transport.packed_address())?;
+    put_bytes(WORKER_ADDR_KEY, transport.packed_address()?)?;
     put_bytes(HEAP_RKEY_KEY, heap.packed_rkey())?;
     let mut base = PmixValueBuilder::new()
         .uint64(heap.local_base())
@@ -225,12 +172,9 @@ pub fn handshake<T: Transport>(
                  SHMEM_SYMMETRIC_HEAP_ALLOCATE",
             ));
         }
-        let endpoint = transport.create_endpoint(&address)?;
-        peer_rkeys.insert(pe, heap_base, rkey_bytes.clone());
-        peers.insert(
-            pe,
-            std::sync::Arc::new(PeerConnection::new(endpoint, &rkey_bytes, heap_base)?),
-        );
+        let ep = transport.create_endpoint(&address, &rkey_bytes, heap_base)?;
+        peer_rkeys.insert(pe, heap_base, rkey_bytes);
+        peers.insert(pe, std::sync::Arc::new(PeerConnection { ep, heap_base }));
     }
     Ok(Bootstrap { peer_rkeys, peers })
 }
@@ -262,51 +206,7 @@ mod tests {
         assert_eq!(peers.get(1).unwrap().rkey, framed);
     }
 
-    /// Compile-time proof that `PeerConnection`'s layout cannot be partially
-    /// moved out of once it implements `Drop`: a struct with a `Drop` impl
-    /// rejects `let PeerConnection { endpoint, .. } = ..` style separation.
-    /// This mirrors the real layout and asserts the runtime half of the rule:
-    /// with `rkey` declared first, the rkey is destroyed before the endpoint
-    /// (ucx-rs's `RemoteKey::drop` requires its endpoint to still be alive —
-    /// see ucx-rs `src/rma/remote_key.rs`).
-    #[test]
-    fn peer_connection_field_order_destroys_rkey_before_endpoint() {
-        use std::cell::RefCell;
-        thread_local! {
-            static ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-        }
-        struct RkeyProbe;
-        struct EndpointProbe;
-        impl Drop for RkeyProbe {
-            fn drop(&mut self) {
-                ORDER.with(|order| order.borrow_mut().push("rkey"));
-            }
-        }
-        impl Drop for EndpointProbe {
-            fn drop(&mut self) {
-                ORDER.with(|order| order.borrow_mut().push("endpoint"));
-            }
-        }
-        /// Same shape as `PeerConnection`: `Drop` impl, `rkey` declared
-        /// before `endpoint`. The fields are only dropped, never read.
-        #[allow(dead_code)]
-        struct Probe {
-            rkey: RkeyProbe,
-            endpoint: EndpointProbe,
-        }
-        impl Drop for Probe {
-            fn drop(&mut self) {}
-        }
-        drop(Probe {
-            rkey: RkeyProbe,
-            endpoint: EndpointProbe,
-        });
-        assert_eq!(
-            ORDER.with(std::cell::RefCell::take),
-            vec!["rkey", "endpoint"]
-        );
-    }
-
+    #[cfg(feature = "ucx")]
     #[test]
     #[ignore = "requires DVM-launched process"]
     fn dvm_exchanges_worker_heap_metadata() {

@@ -5,11 +5,11 @@
 //! than once. This module explicitly calls `PmixClient::disconnect`: dropping a
 //! `pmix-rs` client does not finalize the PMIx session. Non-blocking RMA
 //! requests ([`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`])
-//! co-own the UCX worker and must be dropped or completed before
+//! co-own backend transport state and must be dropped or completed before
 //! [`finalize`]; see its documentation for the bounded-wait teardown barrier.
 //! Posted AMOs ([`crate::rma::atomic_add_post`] and friends) need no such
-//! care: they carry no request handle, and [`finalize`]'s endpoint-close
-//! sequence flushes them remotely — an implicit quiet, as SHMEM's finalize
+//! care: they carry no request handle, and [`finalize`]'s peer-close
+//! sequence completes them — an implicit quiet, as SHMEM's finalize
 //! performs.
 //!
 //! ## Post-init lock freedom: the hot snapshot
@@ -53,34 +53,33 @@ use pmix::{PmixClient, RANK_WILDCARD, get_value};
 use crate::bootstrap::{PeerConnection, handshake};
 use crate::error::{Error, Result};
 use crate::symheap::SymHeap;
-use crate::transport::Transport;
-use crate::transport::ucx::UcxTransport;
+use crate::transport::{Backend, Transport};
 
 pub(crate) struct ShmemState {
     // Fields are dropped in declaration order — the ordering `finalize`
-    // relies on for sound teardown. Drop peer UCX handles first, then the
-    // heap (its UCX-allocated segments and keys need the live context), and
-    // finally the transport that owns their worker/context (the worker
-    // field drops before the context field: `ucp_worker_destroy` runs
-    // before `ucp_cleanup`). `finalize` only drops this state once the
-    // transport's outstanding-request ledger has drained, so no request's
-    // `StWorker` clone can outlive the context.
+    // relies on for sound teardown. Drop peer handles first, then the
+    // heap (its registered segments need the live backend), and finally
+    // the transport that owns their worker/context or domain (the UCX
+    // worker field drops before the context field: `ucp_worker_destroy`
+    // runs before `ucp_cleanup`). `finalize` only drops this state once
+    // the transport's outstanding-request ledger has drained, so no
+    // request can outlive the backend resources it was posted on.
     //
     // The peers, transport, and collectives runtime are `Arc`-shared with
-    // the [`HotContext`] snapshot (the same live UCX objects, not copies):
-    // the snapshot needs them for lock-free reads, and UCX handles cannot
-    // have a second owner. Ownership for teardown purposes still lives HERE
-    // — `finalize` runs the fence-ordered teardown through this state —
-    // but the snapshot's clones (leaked at finalize, see [`finalize`])
-    // keep the underlying allocations alive until process exit, so the
-    // Drop-driven destruction below (worker destroy, `ucp_cleanup`, UCC
-    // teardown, `ucp_rkey_destroy`) becomes process-exit work rather than
-    // finalize work. Every destruction step driven by explicit FFI calls
-    // (endpoint close, PMIx fence, PMIx disconnect) still runs at finalize.
+    // the [`HotContext`] snapshot (the same live objects, not copies):
+    // the snapshot needs them for lock-free reads, and the backend
+    // handles cannot have a second owner. Ownership for teardown
+    // purposes still lives HERE — `finalize` runs the fence-ordered
+    // teardown through this state — but the snapshot's clones (leaked at
+    // finalize, see [`finalize`]) keep the underlying allocations alive
+    // until process exit, so the Drop-driven destruction below becomes
+    // process-exit work rather than finalize work. Every destruction step
+    // driven by explicit FFI calls (backend peer close, PMIx fence, PMIx
+    // disconnect) still runs at finalize.
     #[allow(dead_code)]
-    pub(crate) peers: BTreeMap<u32, Arc<PeerConnection>>,
+    pub(crate) peers: BTreeMap<u32, Arc<PeerConnection<Backend>>>,
     pub(crate) heap: SymHeap,
-    pub(crate) transport: Arc<UcxTransport>,
+    pub(crate) transport: Arc<Backend>,
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
     client: PmixClient,
@@ -127,8 +126,8 @@ pub(crate) struct HotContext {
     /// Dense peer table indexed by PE number (`0..size`, all `Some` for a
     /// successfully bootstrapped job; `None`/out-of-range means "PE not in
     /// the job").
-    pub(crate) peers: Vec<Option<Arc<PeerConnection>>>,
-    pub(crate) transport: Arc<UcxTransport>,
+    pub(crate) peers: Vec<Option<Arc<PeerConnection<Backend>>>>,
+    pub(crate) transport: Arc<Backend>,
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
     /// This PE's symmetric-heap base address (immutable geometry).
@@ -163,8 +162,8 @@ static STATE: OnceLock<Mutex<Option<ShmemState>>> = OnceLock::new();
 
 /// How long [`finalize`] waits for outstanding non-blocking RMA requests to
 /// be dropped before refusing to tear down with [`Error::Usage`] (nothing
-/// is destroyed on the refusal; see [`finalize`]'s documentation).
-const EP_CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// is destroyed on the refusal; see [`finalize`]'s documentation). The
+/// backend peer-close drain has its own constant inside the backend.
 const FINALIZE_REQUEST_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Poll interval for the [`finalize`] outstanding-request drain.
@@ -300,7 +299,7 @@ pub fn init() -> Result<()> {
         ));
     };
     let estimated_num_eps = size.saturating_sub(1).max(1);
-    let transport = match UcxTransport::new(estimated_num_eps) {
+    let transport = match Backend::new(estimated_num_eps) {
         Ok(transport) => transport,
         Err(error) => {
             let _ = client.disconnect(None);
@@ -325,9 +324,9 @@ pub fn init() -> Result<()> {
 
     let crate::bootstrap::Bootstrap { peer_rkeys, peers } = bootstrap;
     // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
-    // not for sharing across threads: `UcxTransport` is deliberately
-    // `!Send + !Sync` (master-thread-only Single-mode worker inside), and
-    // every clone lives on this PE's single thread per the
+    // not for sharing across threads: the backend transport is deliberately
+    // `!Send + !Sync` (master-thread-only handles inside, under both
+    // backends), and every clone lives on this PE's single thread per the
     // SHMEM_THREAD_SINGLE contract.
     #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
@@ -430,7 +429,7 @@ pub fn n_pes() -> Result<usize> {
 ///   accepted cost of one bounded leak per process — and it removes the
 ///   entire destroy-order hazard class (a freed-worker read can no longer
 ///   happen, because nothing is freed).
-/// - The endpoint-close loop below moves the `rkey`/`endpoint` fields out of
+/// - The endpoint-close loop below moves the backend `ep` handles out of
 ///   the `Arc`-shared `PeerConnection` values. That is only sound because
 ///   those values are never dropped afterwards: the leaked snapshot holds a
 ///   clone of every peer `Arc`, so no refcount ever reaches zero and no
@@ -439,16 +438,17 @@ pub fn n_pes() -> Result<usize> {
 /// ## Teardown ordering (nb-RMA requests)
 ///
 /// Every [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] co-owns
-/// the UCX worker through an `StWorker` `Arc` clone, and the LAST clone to
-/// drop runs `ucp_worker_destroy`. The UCX context is destroyed when this
+/// backend transport state (the UCX request holds an `StWorker` `Arc` clone;
+/// the libfabric handle co-owns the transport's progress/queue state), and
+/// the LAST clone to drop can run backend destruction work (UCX:
+/// `ucp_worker_destroy`). The backend's resources are destroyed when this
 /// function drops the transport — after its worker, which is only sound once
-/// no request clone can outlive the context: a worker destroy after
-/// `ucp_cleanup` reads the freed context (the live-found SEGV in
-/// `uct_mm_iface_query`).
+/// no request clone can outlive it: a worker destroy after `ucp_cleanup`
+/// reads the freed context (the live-found SEGV in `uct_mm_iface_query`).
 ///
 /// The contract is therefore explicit: **all non-blocking RMA requests must
 /// be dropped before `finalize` is called** (a completed-but-still-held
-/// request still owns its worker clone — `wait()`/`test()` do not release
+/// request still owns its backend clone — `wait()`/`test()` do not release
 /// it). Before tearing
 /// anything down, `finalize` waits (bounded, see
 /// `FINALIZE_REQUEST_DRAIN_TIMEOUT`) for the transport's outstanding-request
@@ -535,11 +535,13 @@ pub fn finalize() -> Result<()> {
     //
     //   1. drop the UCC runtime first — its tl/ucp component holds this
     //      worker's endpoint handles;
-    //   2. close every peer endpoint (flush + disconnect), progressing
-    //      until every close completes;
+    //   2. close every peer connection (complete every outstanding
+    //      operation — an implicit quiet for any posted AMO — then
+    //      gracefully retire the handles), backend-owned through
+    //      [`Transport::close_peers`];
     //   3. PMIx fence: an out-of-band barrier — no PE proceeds until
-    //      every PE has finished closing its endpoints;
-    //   4. only then destroy the worker and context; the PMIx client
+    //      every PE has finished closing its connections;
+    //   4. only then destroy the backend's resources; the PMIx client
     //      disconnects last.
     //
     // With the leaked snapshot, step 1 drops the STATE's `Arc` clone but
@@ -552,60 +554,31 @@ pub fn finalize() -> Result<()> {
     // unchanged through the state's own handles.
     let mut shmem_state = shmem_state;
     // UCC holds this worker's endpoint handles (team ep params) — its
-    // runtime must die before the endpoints close.
+    // runtime must die before the connections close.
     #[cfg(feature = "collectives")]
     drop(shmem_state.collectives.take());
-    shmem_state.transport.with_worker(|worker| {
-        let peers: Vec<Arc<PeerConnection>> = std::mem::take(&mut shmem_state.peers)
-            .into_values()
-            .collect();
-        // In-flight close requests (OwningRequest<()>), polled below.
-        let mut in_flight: Vec<ucx_sys::OwningRequest<'_, ()>> = Vec::new();
-        for peer in peers {
-            // PeerConnection implements Drop (its drop order IS the
-            // invariant), so move the fields out through a ManuallyDrop:
-            // the rkey is destroyed explicitly first, then the endpoint is
-            // closed gracefully; the wrapper's Drop never runs. The
-            // Arc-shared PeerConnection VALUE is never dropped afterwards
-            // (the leaked snapshot holds a live clone of every peer Arc,
-            // so its refcount never reaches zero and the moved-from value
-            // is never re-dropped) — see `leak_hot`.
-            let peer = std::mem::ManuallyDrop::new(peer);
-            let peer: &PeerConnection = &peer;
-            let rkey = unsafe { std::ptr::read(std::ptr::addr_of!(peer.rkey)) };
-            let endpoint = unsafe { std::ptr::read(std::ptr::addr_of!(peer.endpoint)) };
-            drop(rkey);
-            match endpoint.close(worker, ucx_sys::ep::CloseMode::Flush) {
-                Ok(ucx_sys::Completion::Immediate(())) => {} // closed inline
-                Ok(ucx_sys::Completion::Pending(request)) => in_flight.push(request),
-                Err(error) => {
-                    eprintln!("openshmem: endpoint close failed at finalize: {error:?}")
-                }
-            }
-        }
-        let deadline = std::time::Instant::now() + EP_CLOSE_DRAIN_TIMEOUT;
-        while !in_flight.is_empty() {
-            if std::time::Instant::now() >= deadline {
-                eprintln!(
-                    "openshmem: endpoint close drain timed out at finalize; \
-                     proceeding with worker teardown"
-                );
-                break;
-            }
-            worker.progress();
-            let mut still_open = Vec::with_capacity(in_flight.len());
-            for request in std::mem::take(&mut in_flight) {
-                match request.try_complete() {
-                    // Completed — the close request frees itself.
-                    Ok(_) => {}
-                    Err(still) => still_open.push(still),
-                }
-            }
-            in_flight = still_open;
-        }
-        // Any leftover close requests drop here: OwningRequest's Drop is
-        // the audited cancel + leak-on-timeout fail-safe.
-    });
+    // Move the backend endpoint handles out of the `Arc`-shared
+    // `PeerConnection` values and hand them to the backend's own close
+    // sequence (the UCX rkey-destroy/endpoint-close discipline, or the
+    // libfabric counter-drain; see each backend's `close_peers`). The
+    // move is only sound because the moved-from values are never
+    // dropped afterwards: the leaked snapshot holds a clone of every peer
+    // `Arc`, so no refcount ever reaches zero and no double-free of the
+    // moved-out handles can run (see `leak_hot`).
+    let peers: Vec<Arc<PeerConnection<Backend>>> = std::mem::take(&mut shmem_state.peers)
+        .into_values()
+        .collect();
+    let endpoints: Vec<<Backend as Transport>::Ep> = peers
+        .iter()
+        .map(|peer| {
+            // SAFETY: `peer` is behind an `Arc` whose refcount never
+            // reaches zero (the leaked snapshot holds a clone of every
+            // peer `Arc`), so the moved-from value is never dropped and
+            // the `ep` handle has exactly this one owner from here on.
+            unsafe { std::ptr::read(std::ptr::addr_of!(peer.ep)) }
+        })
+        .collect();
+    shmem_state.transport.close_peers(endpoints);
 
     // Out-of-band barrier: every PE has closed its endpoints before any
     // PE destroys its worker.
@@ -748,7 +721,11 @@ mod tests {
     /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx prterun -n 2 --output ... cargo test -- --ignored dvm_ucx_allocated`):
     /// the job must boot on UCX-allocated (symmetric-rkey) heap segments and
     /// serve cross-PE put/get through them. This is the no-RDMA-host path a
-    /// private `Vec` registration cannot provide.
+    /// private `Vec` registration cannot provide. **UCX transport only** —
+    /// the libfabric backend refuses the allocation mode (it has no
+    /// symmetric-mapping equivalent), so the test only exists under the
+    /// `ucx` feature.
+    #[cfg(feature = "ucx")]
     #[test]
     #[ignore = "requires a PMIx DVM with SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx"]
     fn dvm_ucx_allocated_heap_boots_and_serves_rma() {

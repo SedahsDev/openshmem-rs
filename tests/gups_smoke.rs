@@ -27,23 +27,57 @@ use openshmem::init::{finalize, init, my_pe, n_pes};
 use openshmem::rma::{atomic_add, atomic_add_post, get, quiet};
 use openshmem::symheap::{SymPtr, heap_base, malloc, malloc_local_ptr};
 
-/// A settle barrier over the public surface: every PE adds 1 to PE0's
-/// counter slot and quiets, then polls the counter (each `get` drives the
-/// transport) until all `n` increments are visible. No PE proceeds to its
-/// assertions or to `finalize` while a peer still owes traffic.
+/// A settle barrier over the public surface, in two phases. No PE
+/// proceeds to its assertions or to `finalize` while a peer still owes
+/// traffic — including traffic addressed TO it: on a backend whose
+/// one-sided operations need the target PE's application-side progress
+/// (the libfabric backend on `tcp;ofi_rxm`; same-host UCX jobs hide
+/// the same physics behind the sm transport's passive service), a PE
+/// blocked in `finalize`'s PMIx fence serves nothing, so a peer whose
+/// read is still in flight could strand. The second phase makes the
+/// exit safe: every PE posts a quiet-completed "exiting" mark to every
+/// OTHER PE's counter, then polls its OWN counter (a self-`get`: drives
+/// progress, needs no peer's service) until all `n - 1` marks are
+/// visible — a PE exits only once every peer has proven it is done
+/// with all of its traffic.
 fn settle(counter_offset: usize) {
-    let n = n_pes().expect("size") as u64;
+    let marks_offset = counter_offset + 8;
+    let n = n_pes().expect("size");
+    let pe = my_pe().expect("rank") as usize;
+    // Phase 1: the classic settle round (everyone polls PE0's counter).
     atomic_add::<u64>(0, counter_offset, 1).expect("settle counter add");
     quiet().expect("settle quiet");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let count = get::<u64>(0, counter_offset, 1).expect("settle counter read")[0];
-        if count == n {
-            return;
+        if count >= n as u64 {
+            break;
         }
         assert!(
             Instant::now() < deadline,
             "settle barrier never reached {n} (saw {count})"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Phase 2: the exit witness, into a SEPARATE marks slot (the 8
+    // bytes at counter_offset + 8) so a slow PE's phase-1 polling can
+    // never observe the marks.
+    for peer in 0..n {
+        if peer != pe {
+            atomic_add::<u64>(peer, marks_offset, 1).expect("exit-witness mark add");
+        }
+    }
+    quiet().expect("exit-witness quiet completes the marks");
+    let expected = n as u64 - 1;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let count = get::<u64>(pe, marks_offset, 1).expect("exit witness")[0];
+        if count >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exit witness never reached {expected} (saw {count})"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -67,7 +101,7 @@ fn dvm_gups_smoke() {
     let table = malloc(SLOTS * 8).expect("symmetric table");
     let base = heap_base().expect("heap base");
     let offset = SymPtr::offset_from(table, base).expect("table offset");
-    let counter = malloc(8).expect("settle counter");
+    let counter = malloc(16).expect("settle counter (phase-1 counter + phase-2 marks)");
     let counter_offset = SymPtr::offset_from(counter, base).expect("counter offset");
 
     // Timed region: the posted-AMO hot path only (no completion per op),

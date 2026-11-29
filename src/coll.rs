@@ -14,7 +14,7 @@
 use crate::{
     error::{Error, Result},
     rma::Pod,
-    transport::Transport,
+    transport::{Transport, WorkerProgress},
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
 use std::{ffi::c_void, ptr};

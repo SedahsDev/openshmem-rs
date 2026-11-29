@@ -1,14 +1,39 @@
 # openshmem-rs
 
 An OpenSHMEM-style PGAS library for Rust, built on the SedahsDev `pmix-rs`,
-`ucx-rs`, and optional `ucc-rs` bindings.
+`ucx-rs`, `libfabric-rs`, and optional `ucc-rs` bindings.
+
+## The compile-time transport option: UCX or libfabric
+
+The transport backend is a **compile-time option**: the default `ucx` feature
+selects the UCX backend (`transport::ucx::UcxTransport`), the `libfabric`
+feature selects the libfabric backend (`transport::libfabric::FiTransport`),
+and the crate refuses to build with both or neither (the `compile_error!`s in
+`src/lib.rs`). Every module above the sealed `Transport` surface talks to the
+selected backend through that trait only; the two backends are never linked
+into one binary.
+
+```bash
+# UCX backend (the default; unchanged behavior)
+cargo build
+
+# libfabric backend (libfabric 1.22.x; set FI_PREFIX when not in
+# pkg-config, and FI_PROVIDER to override the tcp;ofi_rxm default)
+FI_PREFIX=/path/to/libfabric cargo build --no-default-features --features libfabric
+```
+
+The libfabric backend serves the private-heap mode
+(`SHMEM_SYMMETRIC_HEAP_ALLOCATE` unset); the UCX-allocated heap mode and the
+`collectives` feature are UCX-only and refuse under `libfabric` with clear
+errors.
 
 ## Native libraries
 
-The crate requires native PMIx (>= 5.0 for the base API) and UCX. Set
-`PMIX_PREFIX` to the PMIx installation, or leave it unset to use `pkg-config`,
-and make UCX discoverable through `pkg-config` (or the binding's normal build
-configuration). For a custom PMIx installation:
+The crate requires native PMIx (>= 5.0 for the base API) and, per the
+compile-time option, either UCX or libfabric. Set `PMIX_PREFIX` to the PMIx
+installation, or leave it unset to use `pkg-config`, and make UCX discoverable
+through `pkg-config` (or the binding's normal build configuration). For a
+custom PMIx installation:
 
 ```bash
 export PMIX_PREFIX=/path/to/openpmix

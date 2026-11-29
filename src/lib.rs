@@ -1,15 +1,31 @@
 //! # openshmem
 //!
 //! An OpenSHMEM-style **partitioned global address space (PGAS)** library for Rust,
-//! modeled on the OSSS-UCX reference implementation and built on three SedahsDev
+//! modeled on the OSSS-UCX reference implementation and built on SedahsDev
 //! binding crates:
 //!
 //! - `pmix` — process bootstrap, rank/size discovery, key/value exchange
-//! - `ucx-sys` — RMA (`put`/`get`), atomic ops, `fence`/`flush`, symmetric-memory
-//!   registration and rkey packing
+//! - one **compile-time-selected transport backend**:
+//!   - `ucx-sys` (the default `ucx` feature) — RMA (`put`/`get`), atomic
+//!     ops, `fence`/`flush`, symmetric-memory registration and rkey packing
+//!   - `libfabric-rs` (the `libfabric` feature) — the same surface over
+//!     `fi_write`/`fi_read`/`fi_atomic` with a `tcp;ofi_rxm`-class
+//!     provider
 //! - `ucc` (optional) — collectives (`barrier`, `broadcast`, `collect`, `reduce`)
 //!
-//! Phase 1 provides a contiguous UCX-registered symmetric heap and address-only
+//! ## The compile-time transport option
+//!
+//! The backend is a **compile-time option**: the default `ucx` feature
+//! selects `transport::ucx::UcxTransport`, the `libfabric` feature
+//! selects `transport::libfabric::FiTransport`, and the crate refuses
+//! to build with both or neither (the `compile_error!`s below). Every
+//! module above the `transport` surface talks to the selected backend
+//! through the sealed `Transport` trait only; the two backends are
+//! never linked into one binary, and no runtime selection exists or is
+//! planned (the option is a build decision, matching the
+//! one-provider-per-process SHMEM model).
+//!
+//! Phase 1 provides a contiguous registered symmetric heap and address-only
 //! allocation tokens; the phased implementation roadmap lives in the issue
 //! tracker.
 //!
@@ -22,12 +38,15 @@
 //! every API call and spin-wait internally invokes `opal_progress` and no
 //! progress entry point is exposed. Concretely, on this crate:
 //!
-//! - every blocking RMA/AMO operation drives `ucp_worker_progress` in its own
-//!   completion loop until the posted request completes,
-//! - the non-blocking request handles' `test`/`wait` methods progress the
-//!   worker on every poll (a poll never starves the transport), and
-//! - the UCC collective wait/test paths drive `ucc_context_progress` between
-//!   polls.
+//! - every blocking RMA/AMO operation drives the backend's progress in
+//!   its own completion loop until the posted operation completes (UCX:
+//!   `ucp_worker_progress`; libfabric: the `FI_PROGRESS_MANUAL` CQ
+//!   drain),
+//! - the non-blocking request handles' `test`/`wait` methods drive the
+//!   backend's progress on every poll (a poll never starves the
+//!   transport), and
+//! - the UCC collective wait/test paths drive `ucc_context_progress`
+//!   between polls.
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
@@ -71,6 +90,31 @@
 // reports real breakage (unresolved links, malformed docs) instead of
 // these intentional cross-references.
 #![allow(rustdoc::private_intra_doc_links)]
+
+// The compile-time transport option's gate: exactly one of `ucx` (the
+// default) and `libfabric` must be selected, and the UCC-backed
+// `collectives` feature requires the UCX transport (UCC 1.9's only
+// team library component, tl/ucp, drives a UCX worker — there is no
+// libfabric component to build a UCC context on). These are
+// compile-time contract violations, so they fail the build with the
+// exact remedy in the message instead of linking a broken surface.
+#[cfg(all(feature = "ucx", feature = "libfabric"))]
+compile_error!(
+    "the `ucx` and `libfabric` features are mutually exclusive: the transport \
+     backend is a compile-time option — select exactly one (the default is `ucx`)"
+);
+#[cfg(not(any(feature = "ucx", feature = "libfabric")))]
+compile_error!(
+    "no transport backend selected: enable exactly one of the `ucx` (the \
+     default) or `libfabric` features — a bare `--no-default-features` \
+     build has no backend to serve RMA/AMO on"
+);
+#[cfg(all(feature = "collectives", feature = "libfabric"))]
+compile_error!(
+    "the `collectives` feature requires the `ucx` transport: UCC 1.9 drives \
+     a UCX worker through its tl/ucp component and has no libfabric \
+     component — build with the default `ucx` feature to use collectives"
+);
 
 pub mod bootstrap;
 #[cfg(feature = "collectives")]

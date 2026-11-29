@@ -6,6 +6,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **The compile-time transport option: UCX *or* libfabric.** The transport
+  backend is now a cargo feature choice: the default `ucx` feature selects
+  `transport::ucx::UcxTransport`, the new `libfabric` feature selects the new
+  `transport::libfabric::FiTransport`, and a build with both or neither is a
+  `compile_error!` with the remedy in the message (the `collectives` feature
+  additionally requires `ucx` — UCC 1.9's only team component drives a UCX
+  worker). The gates are CI-probed: the libfabric job asserts the
+  both/neither/collectives+libfabric builds fail with the intended messages.
+  - `FiTransport` maps the sealed `Transport` surface onto libfabric's
+    one-sided API over the env-overridable `tcp;ofi_rxm` provider default
+    (probed on 1.22.0): the bootstrap blob is `fi_getname` bytes + the
+    job-wide heap MR key + base (`fi_mr_regattr` with `requested_key`,
+    asserted honored on the probed mr_mode-0 provider), peers address
+    `(fi_addr, key, offset)`, put/get are `fi_write`/`fi_read` with per-op
+    context correlation against BOTH bound CQs (an initiator-side read
+    completes as a receive event — probed), the AMO families map onto
+    `fi_atomic`/`fi_fetch_atomic`/`fi_compare_atomic` at 32/64-bit widths,
+    and `quiet`/`quiet_ep`/`fence` wait the CQ drain count out to the
+    posted count. Probed caveat, stated honestly: the bound FI_SEND
+    **counter** never increments on 1.22.0 `tcp;ofi_rxm` (libfabric-rs's
+    own counter coverage is sockets-only), so the drain count — not the
+    counter — is the completion ledger.
+  - Known limitation, reported honestly: on `tcp;ofi_rxm` a one-sided
+    operation needs the *target* PE's application-side progress; a PE
+    blocked outside the library's progress loops (for example inside
+    `finalize`'s PMIx fence) serves nothing. Same-host UCX jobs hide this
+    physics behind the `sm` transport's passive service. The DVM suite's
+    settle barrier was hardened (a quiet-completed exit-witness phase) so
+    no PE finalizes while a peer still holds traffic for it — the same
+    discipline real applications must follow: quiet + barrier before
+    finalize.
+  - `!Send + !Sync` stays pinned by compile_fail doctests on both
+    backends; no safe handle gained an auto-trait impl.
+  - New CI job: the libfabric-feature path against libfabric 1.22.0 built
+    from the sha256-pinned release tarball (mirroring libfabric-rs's own
+    recipe); the existing jobs keep the UCX default.
+
 ### Changed
 
 - **Pure refactor, extraction for the upcoming compile-time transport option**:
