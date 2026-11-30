@@ -92,6 +92,24 @@ impl AllocMode {
 pub struct SymPtr(pub(crate) usize);
 
 impl SymPtr {
+    /// The allocation's local virtual address (this PE's copy).
+    ///
+    /// The C API hands this address to the application as the
+    /// `shmem_malloc` result; [`Self::from_addr`] is the inverse used by
+    /// `shmem_free`. Dereferencing it is the consumer's `unsafe` surface.
+    pub fn as_addr(self) -> usize {
+        self.0
+    }
+
+    /// Rebuild a handle from a local address previously returned by
+    /// [`Self::as_addr`].
+    ///
+    /// No validation happens here: [`free`] rejects addresses that are not
+    /// live allocations of this heap.
+    pub fn from_addr(addr: usize) -> Self {
+        Self(addr)
+    }
+
     /// Return this allocation's byte offset from a symmetric heap base.
     ///
     /// Returns an error when `local_base` is above the allocation address.
@@ -360,6 +378,15 @@ pub fn malloc(size: usize) -> Result<SymPtr> {
 /// Snapshot read (immutable heap geometry): no lifecycle lock.
 pub fn heap_base() -> Result<u64> {
     crate::init::with_hot(|hot| Ok(hot.heap_base))
+}
+
+/// Return the registered symmetric heap capacity in bytes.
+///
+/// Snapshot read (immutable heap geometry): no lifecycle lock. Together
+/// with [`heap_base`] this bounds the address range a symmetric heap
+/// pointer may fall in.
+pub fn heap_capacity() -> Result<usize> {
+    crate::init::with_hot(|hot| Ok(hot.heap_capacity))
 }
 
 /// Free a buffer previously returned by [`malloc`], mirroring `shmem_free`.

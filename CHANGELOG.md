@@ -8,6 +8,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **The OpenSHMEM 1.3 C API, phase 0 (`openshmem-c`, #52; tracking #51).**
+  The repo is now a cargo workspace (the root package stays the default
+  member, so root `cargo build`/`test` are unchanged). The new
+  `openshmem-c` member builds `libopenshmem.{so,a}`, and the crate also
+  ships `include/shmem.h`/`shmemx.h`, `bin/oshcc` and `bin/oshrun`.
+  - `shmem.h` is GENERATED (`tools/gen_header.py`) from
+    `spec/shmem13-api.json`, which holds 226 C routines and 16 C11
+    generics. That inventory was extracted by `tools/extract_spec.py`
+    from the v1.3 specification's LaTeX synopses (tag `v1.3`, 74902a8).
+    CI checks that the header is fresh and that it compiles as C99, C11
+    and C++11.
+  - `tools/symbol_audit.py` compares the library's exports against the
+    inventory minus `spec/expected-missing.txt`. It fails on
+    regressions, on stale list entries and on non-spec `shmem_*` exports.
+    Current count: **19/226**.
+  - Implemented routines: `shmem_init`, `shmem_finalize` (with the
+    implicit finalize at exit), `shmem_my_pe`, `shmem_n_pes`,
+    `shmem_info_get_version`, `shmem_info_get_name`,
+    `shmem_global_exit`, `shmem_malloc`/`shmem_free` (each with its
+    barrier), `shmem_putmem`/`shmem_getmem` on symmetric-heap pointers,
+    `shmem_fence`, `shmem_quiet` and `shmem_barrier_all`. The
+    deprecated `start_pes`, `_my_pe`, `_num_pes`, `shmalloc` and
+    `shfree` are also provided.
+  - Core additions used by the shim:
+    - `rma::getmem_into`, an allocation-free get into a caller buffer;
+    - `symheap::heap_capacity`;
+    - `SymPtr::as_addr` and `SymPtr::from_addr`;
+    - `init::is_initialized`;
+    - `init::barrier_all_oob`, which runs quiet and then a non-blocking
+      PMIx fence (`fence_nb`), driving transport progress until the
+      fence callback fires. A PE waiting in the barrier therefore still
+      serves its peers' RMA (UCX tcp flush acks, libfabric
+      manual-progress writes). It is the interim barrier that the native
+      collectives (#56) will replace;
+    - `init::global_exit`, which calls `PMIx_Abort` on the whole
+      namespace.
+
 - **The compile-time transport option: UCX *or* libfabric.** The transport
   backend is now a cargo feature choice: the default `ucx` feature selects
   `transport::ucx::UcxTransport`, the new `libfabric` feature selects the new

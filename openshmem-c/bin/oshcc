@@ -1,0 +1,45 @@
+#!/bin/sh
+# oshcc — compile and link an OpenSHMEM C program against libopenshmem
+# (openshmem-rs). Usage mirrors cc: `oshcc -O2 -o prog prog.c`.
+#
+# Environment overrides:
+#   OSHCC_CC         underlying C compiler (default: $CC, else cc)
+#   OSHMEM_INCDIR    directory holding shmem.h (default: ../include next to this script)
+#   OSHMEM_LIBDIR    directory holding libopenshmem.so (default: the workspace
+#                    target/release, else target/debug)
+#   OSHCC_STATIC=1   link libopenshmem.a instead of the shared library
+#
+# Compile-only invocations (-c, -E, -S, -M/-MM) get no link flags.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cc=${OSHCC_CC:-${CC:-cc}}
+incdir=${OSHMEM_INCDIR:-$here/../include}
+if [ -z "${OSHMEM_LIBDIR:-}" ]; then
+    for d in "$here/../../target/release" "$here/../../target/debug"; do
+        if [ -e "$d/libopenshmem.so" ] || [ -e "$d/libopenshmem.a" ]; then
+            OSHMEM_LIBDIR=$d
+            break
+        fi
+    done
+fi
+libdir=${OSHMEM_LIBDIR:-$here/../../target/release}
+
+link=1
+for arg in "$@"; do
+    case $arg in
+        -c|-E|-S|-M|-MM) link=0 ;;
+    esac
+done
+
+if [ "$link" -eq 0 ]; then
+    exec "$cc" -I"$incdir" "$@"
+fi
+
+if [ "${OSHCC_STATIC:-0}" = 1 ]; then
+    # The staticlib carries the Rust runtime; its native deps (UCX/libfabric,
+    # PMIx, libgcc_s, pthread, dl, m) are listed by `cargo rustc -- --print
+    # native-static-libs`. The shared library is the supported default.
+    exec "$cc" -I"$incdir" "$@" "$libdir/libopenshmem.a" -lpthread -ldl -lm
+fi
+exec "$cc" -I"$incdir" "$@" -L"$libdir" -lopenshmem -Wl,-rpath,"$libdir"

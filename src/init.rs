@@ -395,6 +395,112 @@ pub fn n_pes() -> Result<usize> {
     with_hot(|hot| Ok(hot.size))
 }
 
+/// Whether [`init`] has completed and [`finalize`] has not yet run.
+///
+/// Snapshot read: one `Acquire` load, no lock.
+pub fn is_initialized() -> bool {
+    !HOT.load(Ordering::Acquire).is_null()
+}
+
+/// Out-of-band global barrier: [`crate::rma::quiet`] then a
+/// non-blocking PMIx fence over the whole job, driving transport progress
+/// until the fence completes.
+///
+/// Completes every outstanding RMA/AMO this PE issued, then waits until
+/// every PE has entered the fence — the `shmem_barrier_all` contract
+/// (quiet + all-PE synchronization). The wait is a `PMIx_Fence_nb` plus a
+/// progress loop, NOT a blocking `PMIx_Fence`: on transports without
+/// hardware one-sided RMA (UCX tcp, libfabric `tcp;ofi_rxm` under manual
+/// progress) a peer's quiet or put needs THIS PE's transport progress to
+/// complete, and a thread blocked inside PMIx would strand it — UCX tcp
+/// hung and libfabric left puts unapplied with the blocking fence (#59).
+///
+/// It is the transport-independent INTERIM barrier the C API uses until
+/// the native active-set collectives engine lands (#56): correct on every
+/// backend, but a PMIx round-trip, so it is not a fast path. It does not
+/// give passive progress to a PE that is computing outside the library
+/// (still #59).
+///
+/// The PMIx client proc is read under the lifecycle mutex; the wait loop
+/// runs without it (single-thread contract — there is no contender).
+pub fn barrier_all_oob() -> Result<()> {
+    crate::rma::quiet()?;
+    let wildcard = with_state_mut(|state| {
+        state
+            .client
+            .proc_with_nspace(RANK_WILDCARD)
+            .map_err(Error::from)
+    })?;
+    // Non-blocking fence + progress loop: PMIx completes the fence on its
+    // own progress thread and the callback only publishes the status, so
+    // THIS thread never blocks inside PMIx and keeps driving the transport
+    // while it waits. A peer that needs this PE's progress to finish its
+    // quiet (UCX tcp flush acks, libfabric manual-progress RMA) is served
+    // instead of stranded (#59).
+    let done = Arc::new(FenceDone(std::sync::atomic::AtomicI64::new(FENCE_PENDING)));
+    pmix::data_ops::fence_nb(
+        std::slice::from_ref(&wildcard),
+        None,
+        Box::new(FenceSignal(Arc::clone(&done))),
+    )
+    .map_err(|status| {
+        Error::Pmix(pmix::PmixError::from_raw(status.to_raw()).unwrap_or(pmix::PmixError::Error))
+    })?;
+    loop {
+        let raw = done.0.load(Ordering::Acquire);
+        if raw != FENCE_PENDING {
+            let status = raw as i32;
+            if status == 0 {
+                return Ok(());
+            }
+            return Err(Error::Pmix(
+                pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error),
+            ));
+        }
+        with_hot(|hot| {
+            hot.transport
+                .with_worker(crate::transport::WorkerProgress::progress);
+            Ok(())
+        })?;
+        std::hint::spin_loop();
+    }
+}
+
+/// `fence_nb` completion slot: [`FENCE_PENDING`] until the PMIx callback
+/// stores the raw `pmix_status_t`.
+struct FenceDone(std::sync::atomic::AtomicI64);
+const FENCE_PENDING: i64 = i64::MIN;
+
+/// The `fence_nb` callback: runs on PMIx's progress thread and only
+/// publishes the status (no library state is touched off-thread).
+struct FenceSignal(Arc<FenceDone>);
+
+impl pmix::data_ops::FenceCallback for FenceSignal {
+    fn on_complete(self: Box<Self>, status: pmix::PmixStatus) {
+        self.0
+            .0
+            .store(i64::from(status.to_raw()), Ordering::Release);
+    }
+}
+
+/// Terminate every PE in the job with `status`, mirroring
+/// `shmem_global_exit`.
+///
+/// Issues `PMIx_Abort` for the caller's whole namespace (no proc list), so
+/// the runtime tears down every PE; if PMIx is not initialized or the
+/// abort request returns, the calling process exits with `status` itself.
+/// Never returns.
+pub fn global_exit(status: i32) -> ! {
+    if is_initialized() {
+        let _ = pmix::process_mgmt::abort(
+            pmix::PmixStatus::from_raw(status),
+            Some("shmem_global_exit"),
+            None,
+        );
+    }
+    std::process::exit(status)
+}
+
 /// Finalize the PMIx session.
 ///
 /// Finalization is idempotent. The stored client is explicitly disconnected

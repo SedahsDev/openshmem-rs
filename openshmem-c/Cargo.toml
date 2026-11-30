@@ -1,0 +1,30 @@
+[package]
+name = "openshmem-c"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "OpenSHMEM 1.3 C API (libopenshmem + shmem.h) over the openshmem-rs crate"
+license = "MIT"
+publish = false
+
+[lib]
+# `libopenshmem.so` / `libopenshmem.a` — what `oshcc` links as `-lopenshmem`.
+name = "openshmem"
+crate-type = ["cdylib", "staticlib"]
+# A C library: its rustdoc page would collide with the core crate's (both
+# lib targets are named `openshmem`) and documents nothing a C user reads.
+# The C API reference is include/shmem.h + the specification.
+doc = false
+
+[dependencies]
+# Renamed to `shmem` in this crate's source: the C library's own lib
+# target is named `openshmem` (the `-lopenshmem` link name), so the core
+# crate needs a distinct extern name here. default-features = false so the
+# transport choice is forwarded explicitly (exactly one of
+# `ucx`/`libfabric`, the same compile-time option as the core).
+shmem = { package = "openshmem", path = "..", default-features = false }
+
+[features]
+default = ["ucx"]
+ucx = ["shmem/ucx"]
+libfabric = ["shmem/libfabric"]
