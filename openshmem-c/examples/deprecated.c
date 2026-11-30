@@ -1,0 +1,30 @@
+/* deprecated.c — the deprecated 1.2-era entry points still required by 1.3. */
+#include <shmem.h>
+#include <stdio.h>
+
+int main(void) {
+    start_pes(0);
+    start_pes(0); /* subsequent start_pes calls are no-ops */
+    int me = _my_pe();
+    int npes = _num_pes();
+    if (me != shmem_my_pe() || npes != shmem_n_pes()) {
+        fprintf(stderr, "deprecated: PE %d: _my_pe/_num_pes disagree\n", me);
+        shmem_global_exit(1);
+    }
+    int *p = (int *) shmalloc(sizeof(int));
+    if (p == NULL) {
+        fprintf(stderr, "deprecated: PE %d: shmalloc returned NULL\n", me);
+        shmem_global_exit(1);
+    }
+    *p = me;
+    shmem_barrier_all();
+    shfree(p);
+    shmem_free(NULL); /* NULL: no action (still a collective barrier) */
+    if (shmem_malloc(0) != NULL) {
+        fprintf(stderr, "deprecated: PE %d: shmem_malloc(0) not NULL\n", me);
+        shmem_global_exit(1);
+    }
+    printf("deprecated: PE %d of %d OK\n", me, npes);
+    shmem_finalize();
+    return 0;
+}

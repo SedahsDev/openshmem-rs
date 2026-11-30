@@ -1,0 +1,12 @@
+#!/bin/sh
+# oshrun — launch an OpenSHMEM program built with oshcc.
+#
+# A thin wrapper over PRRTE's `prterun` (PMIx provides the bootstrap the
+# library needs): `oshrun -np 4 ./prog` == `prterun -np 4 ./prog`. All
+# arguments are passed through unchanged.
+#
+# Environment overrides:
+#   OSHRUN_LAUNCHER  launcher binary (default: prterun on PATH)
+set -eu
+launcher=${OSHRUN_LAUNCHER:-prterun}
+exec "$launcher" "$@"

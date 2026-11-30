@@ -768,6 +768,23 @@ pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
     })
 }
 
+/// Get raw bytes from the source PE's symmetric heap into a caller buffer.
+///
+/// The allocation-free form of [`getmem`] (the C `shmem_getmem` surface
+/// writes into caller memory, so a returned `Vec` would cost a copy and an
+/// allocation per call). `dst.len()` bytes are read starting at
+/// `src_offset`; the bytes are in `dst` when this returns (the backend's
+/// blocking window completes the transfer first).
+pub fn getmem_into(src_pe: usize, src_offset: usize, dst: &mut [u8]) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let (peer, offset) = hot_peer_and_offset(hot, src_pe, src_offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        hot.transport.get_blocking(&peer.ep, dst, offset)
+    })
+}
+
 /// A teardown-ledger slot released by its own `Drop`.
 ///
 /// Stored as the **last** field of a non-blocking request (declared after

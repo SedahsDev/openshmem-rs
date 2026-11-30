@@ -1,0 +1,369 @@
+//! # openshmem-c — the OpenSHMEM 1.3 C API over openshmem-rs
+//!
+//! This crate builds `libopenshmem.so` / `libopenshmem.a`: `extern "C"`
+//! entry points with the exact names and signatures `include/shmem.h`
+//! declares (generated from the v1.3 specification's own synopses, see
+//! `tools/gen_header.py`). Every routine is a thin translation onto the
+//! `openshmem` core crate — C pointers and ints in, core calls out — so the
+//! semantics live in ONE place (the Rust core) and the two surfaces cannot
+//! drift.
+//!
+//! ## Conformance scope
+//!
+//! C language only (the specification's Language Bindings and Conformance
+//! section allows a C-only claim when documented); no Fortran bindings.
+//! The header declares the whole 1.3 surface; `tools/symbol_audit.py`
+//! reports which routines this library exports so far (tracking issue #51).
+//!
+//! ## Error model
+//!
+//! The 1.3 routines have no error returns (beyond the allocation routines'
+//! NULL), so a core error is a fatal condition: the routine prints
+//! `openshmem: <routine>: <error>` to stderr and terminates the whole job
+//! through `shmem_global_exit(1)` semantics. No Rust panic crosses the ABI
+//! (`extern "C"` functions abort on unwind).
+//!
+//! ## Threading
+//!
+//! OpenSHMEM 1.3 has no thread-support API; the core's
+//! SHMEM_THREAD_SINGLE contract applies unchanged — every call on one
+//! thread per PE.
+
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use shmem::error::Error;
+
+/// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
+const VENDOR_STRING: &[u8] = b"openshmem-rs\0";
+/// `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION`.
+const SPEC_MAJOR: c_int = 1;
+const SPEC_MINOR: c_int = 3;
+
+/// Set before any job-terminating exit so the implicit-finalize `atexit`
+/// handler does not run a COLLECTIVE finalize on a dying job (it would wait
+/// in the PMIx fence for PEs that are being torn down).
+static EXITING: AtomicBool = AtomicBool::new(false);
+static ATEXIT: Once = Once::new();
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> c_int;
+}
+
+/// The implicit `shmem_finalize` at the end of `main` (shmem_init /
+/// shmem_finalize notes: "there is an implicit shmem_finalize at the end of
+/// main"). Core finalize is idempotent, so a program that already called
+/// `shmem_finalize` makes this a no-op.
+extern "C" fn finalize_at_exit() {
+    if EXITING.load(Ordering::Acquire) || !shmem::init::is_initialized() {
+        return;
+    }
+    if let Err(error) = shmem::init::finalize() {
+        eprintln!("openshmem: implicit shmem_finalize at exit: {error}");
+    }
+}
+
+/// Report a core error for `routine` and terminate the job.
+#[cold]
+fn fatal(routine: &str, error: Error) -> ! {
+    eprintln!("openshmem: {routine}: {error}");
+    EXITING.store(true, Ordering::Release);
+    shmem::init::global_exit(1)
+}
+
+/// Unwrap a core result or terminate the job via [`fatal`].
+#[inline]
+fn check<T>(routine: &str, result: shmem::error::Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => fatal(routine, error),
+    }
+}
+
+/// Translate a local address range `[addr, addr + len)` into a symmetric
+/// heap offset, or terminate the job when the range is not inside the heap.
+///
+/// Phase 0 supports symmetric HEAP objects only; static/global data objects
+/// (also symmetric in C per the 1.3 memory model) arrive with the core
+/// address resolver in #53.
+fn heap_offset(routine: &str, addr: *const c_void, len: usize) -> usize {
+    let base = check(routine, shmem::symheap::heap_base()) as usize;
+    let capacity = check(routine, shmem::symheap::heap_capacity());
+    let in_heap = (addr as usize)
+        .checked_sub(base)
+        .filter(|offset| offset.checked_add(len).is_some_and(|end| end <= capacity));
+    match in_heap {
+        Some(offset) => offset,
+        None => fatal(
+            routine,
+            Error::Usage(
+                "address range is not inside the symmetric heap (static/global \
+                 symmetric data is not supported yet, see #53)",
+            ),
+        ),
+    }
+}
+
+/// Convert a C PE number to the core's `usize`, rejecting negatives.
+fn pe_index(routine: &str, pe: c_int) -> usize {
+    match usize::try_from(pe) {
+        Ok(pe) => pe,
+        Err(_) => fatal(routine, Error::Usage("PE number is negative")),
+    }
+}
+
+// ───────────────────────────── Library setup / query ─────────────────────────
+
+/// `void shmem_init(void)`.
+///
+/// Initializes the library and registers the implicit `shmem_finalize` at
+/// program exit. A repeated call is a no-op (the specification leaves it
+/// undefined; the no-op is the `start_pes` behavior).
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_init() {
+    match shmem::init::init() {
+        Ok(()) | Err(Error::AlreadyInitialized) => {}
+        Err(error) => fatal("shmem_init", error),
+    }
+    ATEXIT.call_once(|| {
+        // SAFETY: `atexit` is the C library routine with exactly this
+        // signature; the handler is a plain `extern "C" fn` with no
+        // captured state.
+        if unsafe { atexit(finalize_at_exit) } != 0 {
+            eprintln!("openshmem: shmem_init: could not register the implicit shmem_finalize");
+        }
+    });
+}
+
+/// `void start_pes(int npes)` — deprecated since 1.2. `npes` is ignored,
+/// subsequent calls are no-ops.
+#[unsafe(no_mangle)]
+pub extern "C" fn start_pes(_npes: c_int) {
+    shmem_init();
+}
+
+/// `void shmem_finalize(void)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_finalize() {
+    check("shmem_finalize", shmem::init::finalize());
+}
+
+/// `int shmem_my_pe(void)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_my_pe() -> c_int {
+    check("shmem_my_pe", shmem::init::my_pe()) as c_int
+}
+
+/// `int shmem_n_pes(void)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_n_pes() -> c_int {
+    check("shmem_n_pes", shmem::init::n_pes()) as c_int
+}
+
+/// `int _my_pe(void)` — deprecated since 1.2.
+#[unsafe(no_mangle)]
+pub extern "C" fn _my_pe() -> c_int {
+    shmem_my_pe()
+}
+
+/// `int _num_pes(void)` — deprecated since 1.2.
+#[unsafe(no_mangle)]
+pub extern "C" fn _num_pes() -> c_int {
+    shmem_n_pes()
+}
+
+/// `void shmem_info_get_version(int *major, int *minor)`.
+///
+/// # Safety
+///
+/// `major` and `minor` must each be NULL or valid for one `int` write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_info_get_version(major: *mut c_int, minor: *mut c_int) {
+    // SAFETY: caller contract above; NULL is tolerated (nothing written).
+    unsafe {
+        if let Some(major) = major.as_mut() {
+            *major = SPEC_MAJOR;
+        }
+        if let Some(minor) = minor.as_mut() {
+            *minor = SPEC_MINOR;
+        }
+    }
+}
+
+/// `void shmem_info_get_name(char *name)`.
+///
+/// Writes the NUL-terminated `SHMEM_VENDOR_STRING`.
+///
+/// # Safety
+///
+/// `name` must be NULL or valid for `SHMEM_MAX_NAME_LEN` (256) byte writes,
+/// as the specification requires of the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_info_get_name(name: *mut c_char) {
+    if name.is_null() {
+        return;
+    }
+    // SAFETY: caller contract above; VENDOR_STRING (13 bytes incl. NUL) is
+    // well under SHMEM_MAX_NAME_LEN and cannot overlap caller memory.
+    unsafe {
+        std::ptr::copy_nonoverlapping(VENDOR_STRING.as_ptr().cast(), name, VENDOR_STRING.len());
+    }
+}
+
+/// `void shmem_global_exit(int status)` — terminates every PE with
+/// `status`; never returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_global_exit(status: c_int) -> ! {
+    EXITING.store(true, Ordering::Release);
+    shmem::init::global_exit(status)
+}
+
+// ───────────────────────────── Memory management ─────────────────────────────
+
+/// Allocate `size` symmetric bytes, then the `shmem_barrier_all` every
+/// allocation routine performs before returning. Allocation failure (or a
+/// zero size) yields NULL — the specification's only error report for
+/// these routines — after the barrier, so every PE still participates.
+fn malloc_impl(routine: &str, size: usize) -> *mut c_void {
+    let ptr = if size == 0 {
+        std::ptr::null_mut()
+    } else {
+        match shmem::symheap::malloc(size) {
+            Ok(ptr) => ptr.as_addr() as *mut c_void,
+            Err(Error::NotInitialized) => fatal(routine, Error::NotInitialized),
+            Err(_) => std::ptr::null_mut(),
+        }
+    };
+    check(routine, shmem::init::barrier_all_oob());
+    ptr
+}
+
+fn free_impl(routine: &str, ptr: *mut c_void) {
+    if !ptr.is_null() {
+        check(
+            routine,
+            shmem::symheap::free(shmem::symheap::SymPtr::from_addr(ptr as usize)),
+        );
+    }
+    check(routine, shmem::init::barrier_all_oob());
+}
+
+/// `void *shmem_malloc(size_t size)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_malloc(size: usize) -> *mut c_void {
+    malloc_impl("shmem_malloc", size)
+}
+
+/// `void shmem_free(void *ptr)`.
+///
+/// # Safety
+///
+/// `ptr` must be NULL or a pointer returned by `shmem_malloc` on this PE
+/// that has not been freed; every PE must pass its corresponding pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_free(ptr: *mut c_void) {
+    free_impl("shmem_free", ptr);
+}
+
+/// `void *shmalloc(size_t size)` — deprecated since 1.2.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmalloc(size: usize) -> *mut c_void {
+    malloc_impl("shmalloc", size)
+}
+
+/// `void shfree(void *ptr)` — deprecated since 1.2.
+///
+/// # Safety
+///
+/// As [`shmem_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shfree(ptr: *mut c_void) {
+    free_impl("shfree", ptr);
+}
+
+// ───────────────────────────── RMA ───────────────────────────────────────────
+
+/// `void shmem_putmem(void *dest, const void *source, size_t nelems, int pe)`.
+///
+/// Blocking put of `nelems` bytes: `source` may be reused when this
+/// returns; remote completion is at `shmem_quiet` (the core's put already
+/// completes the transfer inside the call, which is a stronger guarantee).
+///
+/// # Safety
+///
+/// `source` must be valid for `nelems` byte reads; `dest` must be a
+/// symmetric heap address on this PE whose `nelems`-byte range is inside
+/// the heap (checked: a violation terminates the job).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_putmem(
+    dest: *mut c_void,
+    source: *const c_void,
+    nelems: usize,
+    pe: c_int,
+) {
+    const ROUTINE: &str = "shmem_putmem";
+    if nelems == 0 {
+        return;
+    }
+    let offset = heap_offset(ROUTINE, dest, nelems);
+    // SAFETY: caller contract — `source` is valid for `nelems` reads.
+    let bytes = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), nelems) };
+    check(
+        ROUTINE,
+        shmem::rma::putmem(pe_index(ROUTINE, pe), bytes, offset),
+    );
+}
+
+/// `void shmem_getmem(void *dest, const void *source, size_t nelems, int pe)`.
+///
+/// Blocking get: the data is in `dest` when this returns.
+///
+/// # Safety
+///
+/// `dest` must be valid for `nelems` byte writes and must not overlap the
+/// heap range being read on this PE; `source` must be a symmetric heap
+/// address whose `nelems`-byte range is inside the heap (checked).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_getmem(
+    dest: *mut c_void,
+    source: *const c_void,
+    nelems: usize,
+    pe: c_int,
+) {
+    const ROUTINE: &str = "shmem_getmem";
+    if nelems == 0 {
+        return;
+    }
+    let offset = heap_offset(ROUTINE, source, nelems);
+    // SAFETY: caller contract — `dest` is valid for `nelems` writes and is
+    // not otherwise borrowed for the duration of the call.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>(), nelems) };
+    check(
+        ROUTINE,
+        shmem::rma::getmem_into(pe_index(ROUTINE, pe), offset, bytes),
+    );
+}
+
+// ───────────────────────────── Ordering / completion / sync ──────────────────
+
+/// `void shmem_fence(void)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_fence() {
+    check("shmem_fence", shmem::rma::fence());
+}
+
+/// `void shmem_quiet(void)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_quiet() {
+    check("shmem_quiet", shmem::rma::quiet());
+}
+
+/// `void shmem_barrier_all(void)`.
+///
+/// Quiet + all-PE synchronization. Phase 0 runs the core's out-of-band
+/// (PMIx fence) barrier; the native collectives engine replaces it (#56).
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_barrier_all() {
+    check("shmem_barrier_all", shmem::init::barrier_all_oob());
+}

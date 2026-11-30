@@ -395,6 +395,57 @@ pub fn n_pes() -> Result<usize> {
     with_hot(|hot| Ok(hot.size))
 }
 
+/// Whether [`init`] has completed and [`finalize`] has not yet run.
+///
+/// Snapshot read: one `Acquire` load, no lock.
+pub fn is_initialized() -> bool {
+    !HOT.load(Ordering::Acquire).is_null()
+}
+
+/// Out-of-band global barrier: [`crate::rma::quiet`] then a PMIx fence
+/// over the whole job.
+///
+/// Completes every outstanding RMA/AMO this PE issued, then blocks until
+/// every PE has entered the fence — the `shmem_barrier_all` contract
+/// (quiet + all-PE synchronization). It is the transport-independent
+/// INTERIM barrier the C API uses until the native active-set collectives
+/// engine lands (#56): correct on every backend, but a PMIx round-trip,
+/// so it is not a fast path.
+///
+/// Lifecycle call: the fence runs through the PMIx client held in the
+/// lifecycle state, so this takes the lifecycle mutex for the fence's
+/// duration (single-thread contract — there is no contender).
+pub fn barrier_all_oob() -> Result<()> {
+    crate::rma::quiet()?;
+    with_state_mut(|state| {
+        let wildcard = state
+            .client
+            .proc_with_nspace(RANK_WILDCARD)
+            .map_err(Error::from)?;
+        pmix::fence(&wildcard, None).map_err(|status| {
+            Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
+        })
+    })
+}
+
+/// Terminate every PE in the job with `status`, mirroring
+/// `shmem_global_exit`.
+///
+/// Issues `PMIx_Abort` for the caller's whole namespace (no proc list), so
+/// the runtime tears down every PE; if PMIx is not initialized or the
+/// abort request returns, the calling process exits with `status` itself.
+/// Never returns.
+pub fn global_exit(status: i32) -> ! {
+    if is_initialized() {
+        let _ = pmix::process_mgmt::abort(
+            pmix::PmixStatus::from_raw(status),
+            Some("shmem_global_exit"),
+            None,
+        );
+    }
+    std::process::exit(status)
+}
+
 /// Finalize the PMIx session.
 ///
 /// Finalization is idempotent. The stored client is explicitly disconnected

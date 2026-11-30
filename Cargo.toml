@@ -1,3 +1,13 @@
+# The repo is a workspace so the C ABI crate (`openshmem-c`, #52) builds
+# against this crate in-tree. The root package stays the default member:
+# a plain `cargo build`/`cargo test` at the root still means this crate
+# only, so the existing CI jobs are unchanged. Build the C library with
+# `cargo build -p openshmem-c` (`--no-default-features --features
+# libfabric` selects that transport for both crates).
+[workspace]
+members = [".", "openshmem-c"]
+default-members = ["."]
+
 [package]
 name = "openshmem"
 version = "0.1.0"

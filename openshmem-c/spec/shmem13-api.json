@@ -1,0 +1,1853 @@
+{
+ "spec": "OpenSHMEM",
+ "version": "v1.3",
+ "spec_commit": "74902a804a11dd91278eaa36adcf857510aa0c88",
+ "functions": [
+  {
+   "name": "_my_pe",
+   "prototype": "int _my_pe(void);",
+   "source": "backmatter.tex",
+   "deprecated": true
+  },
+  {
+   "name": "_num_pes",
+   "prototype": "int _num_pes(void);",
+   "source": "backmatter.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shfree",
+   "prototype": "void shfree(void *ptr);",
+   "source": "backmatter.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmalloc",
+   "prototype": "void *shmalloc(size_t size);",
+   "source": "backmatter.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_addr_accessible",
+   "prototype": "int shmem_addr_accessible(const void *addr, int pe);",
+   "source": "shmem_addr_accessible.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_align",
+   "prototype": "void *shmem_align(size_t alignment, size_t size);",
+   "source": "shmem_malloc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_alltoall32",
+   "prototype": "void shmem_alltoall32(void *dest, const void *source, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_alltoall.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_alltoall64",
+   "prototype": "void shmem_alltoall64(void *dest, const void *source, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_alltoall.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_alltoalls32",
+   "prototype": "void shmem_alltoalls32(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_alltoalls.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_alltoalls64",
+   "prototype": "void shmem_alltoalls64(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_alltoalls.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_barrier",
+   "prototype": "void shmem_barrier(int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_barrier.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_barrier_all",
+   "prototype": "void shmem_barrier_all(void);",
+   "source": "shmem_barrier_all.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_broadcast32",
+   "prototype": "void shmem_broadcast32(void *dest, const void *source, size_t nelems, int PE_root, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_broadcast.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_broadcast64",
+   "prototype": "void shmem_broadcast64(void *dest, const void *source, size_t nelems, int PE_root, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_broadcast.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_g",
+   "prototype": "char shmem_char_g(const char *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_get",
+   "prototype": "void shmem_char_get(char *dest, const char *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_get_nbi",
+   "prototype": "void shmem_char_get_nbi(char *dest, const char *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_iget",
+   "prototype": "void shmem_char_iget(char *dest, const char *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_iput",
+   "prototype": "void shmem_char_iput(char *dest, const char *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_p",
+   "prototype": "void shmem_char_p(char *dest, char value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_put",
+   "prototype": "void shmem_char_put(char *dest, const char *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_char_put_nbi",
+   "prototype": "void shmem_char_put_nbi(char *dest, const char *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_clear_cache_inv",
+   "prototype": "void shmem_clear_cache_inv(void);",
+   "source": "shmem_cache.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_clear_cache_line_inv",
+   "prototype": "void shmem_clear_cache_line_inv(void *dest);",
+   "source": "shmem_cache.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_clear_lock",
+   "prototype": "void shmem_clear_lock(volatile long *lock);",
+   "source": "shmem_lock.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_collect32",
+   "prototype": "void shmem_collect32(void *dest, const void *source, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_collect.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_collect64",
+   "prototype": "void shmem_collect64(void *dest, const void *source, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_collect.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_complexd_prod_to_all",
+   "prototype": "void shmem_complexd_prod_to_all(double complex *dest, const double complex *source, int nreduce, int PE_start, int logPE_stride, int PE_size, double complex *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_complexd_sum_to_all",
+   "prototype": "void shmem_complexd_sum_to_all(double complex *dest, const double complex *source, int nreduce, int PE_start, int logPE_stride, int PE_size, double complex *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_complexf_prod_to_all",
+   "prototype": "void shmem_complexf_prod_to_all(float complex *dest, const float complex *source, int nreduce, int PE_start, int logPE_stride, int PE_size, float complex *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_complexf_sum_to_all",
+   "prototype": "void shmem_complexf_sum_to_all(float complex *dest, const float complex *source, int nreduce, int PE_start, int logPE_stride, int PE_size, float complex *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_fetch",
+   "prototype": "double shmem_double_fetch(const double *dest, int pe);",
+   "source": "shmem_fetch.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_g",
+   "prototype": "double shmem_double_g(const double *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_get",
+   "prototype": "void shmem_double_get(double *dest, const double *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_get_nbi",
+   "prototype": "void shmem_double_get_nbi(double *dest, const double *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_iget",
+   "prototype": "void shmem_double_iget(double *dest, const double *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_iput",
+   "prototype": "void shmem_double_iput(double *dest, const double *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_max_to_all",
+   "prototype": "void shmem_double_max_to_all(double *dest, const double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_min_to_all",
+   "prototype": "void shmem_double_min_to_all(double *dest, const double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_p",
+   "prototype": "void shmem_double_p(double *dest, double value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_prod_to_all",
+   "prototype": "void shmem_double_prod_to_all(double *dest, const double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_put",
+   "prototype": "void shmem_double_put(double *dest, const double *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_put_nbi",
+   "prototype": "void shmem_double_put_nbi(double *dest, const double *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_set",
+   "prototype": "void shmem_double_set(double *dest, double value, int pe);",
+   "source": "shmem_set.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_sum_to_all",
+   "prototype": "void shmem_double_sum_to_all(double *dest, const double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_double_swap",
+   "prototype": "double shmem_double_swap(double *dest, double value, int pe);",
+   "source": "shmem_swap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_fcollect32",
+   "prototype": "void shmem_fcollect32(void *dest, const void *source, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_collect.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_fcollect64",
+   "prototype": "void shmem_fcollect64(void *dest, const void *source, size_t nelems, int PE_start, int logPE_stride, int PE_size, long *pSync);",
+   "source": "shmem_collect.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_fence",
+   "prototype": "void shmem_fence(void);",
+   "source": "shmem_fence.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_finalize",
+   "prototype": "void shmem_finalize(void);",
+   "source": "shmem_finalize.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_fetch",
+   "prototype": "float shmem_float_fetch(const float *dest, int pe);",
+   "source": "shmem_fetch.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_g",
+   "prototype": "float shmem_float_g(const float *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_get",
+   "prototype": "void shmem_float_get(float *dest, const float *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_get_nbi",
+   "prototype": "void shmem_float_get_nbi(float *dest, const float *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_iget",
+   "prototype": "void shmem_float_iget(float *dest, const float *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_iput",
+   "prototype": "void shmem_float_iput(float *dest, const float *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_max_to_all",
+   "prototype": "void shmem_float_max_to_all(float *dest, const float *source, int nreduce, int PE_start, int logPE_stride, int PE_size, float *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_min_to_all",
+   "prototype": "void shmem_float_min_to_all(float *dest, const float *source, int nreduce, int PE_start, int logPE_stride, int PE_size, float *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_p",
+   "prototype": "void shmem_float_p(float *dest, float value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_prod_to_all",
+   "prototype": "void shmem_float_prod_to_all(float *dest, const float *source, int nreduce, int PE_start, int logPE_stride, int PE_size, float *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_put",
+   "prototype": "void shmem_float_put(float *dest, const float *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_put_nbi",
+   "prototype": "void shmem_float_put_nbi(float *dest, const float *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_set",
+   "prototype": "void shmem_float_set(float *dest, float value, int pe);",
+   "source": "shmem_set.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_sum_to_all",
+   "prototype": "void shmem_float_sum_to_all(float *dest, const float *source, int nreduce, int PE_start, int logPE_stride, int PE_size, float *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_float_swap",
+   "prototype": "float shmem_float_swap(float *dest, float value, int pe);",
+   "source": "shmem_swap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_free",
+   "prototype": "void shmem_free(void *ptr);",
+   "source": "shmem_malloc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get128",
+   "prototype": "void shmem_get128(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get128_nbi",
+   "prototype": "void shmem_get128_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get16",
+   "prototype": "void shmem_get16(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get16_nbi",
+   "prototype": "void shmem_get16_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get32",
+   "prototype": "void shmem_get32(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get32_nbi",
+   "prototype": "void shmem_get32_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get64",
+   "prototype": "void shmem_get64(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get64_nbi",
+   "prototype": "void shmem_get64_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get8",
+   "prototype": "void shmem_get8(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_get8_nbi",
+   "prototype": "void shmem_get8_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_getmem",
+   "prototype": "void shmem_getmem(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_getmem_nbi",
+   "prototype": "void shmem_getmem_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_global_exit",
+   "prototype": "void shmem_global_exit(int status);",
+   "source": "shmem_global_exit.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iget128",
+   "prototype": "void shmem_iget128(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iget16",
+   "prototype": "void shmem_iget16(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iget32",
+   "prototype": "void shmem_iget32(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iget64",
+   "prototype": "void shmem_iget64(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iget8",
+   "prototype": "void shmem_iget8(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_info_get_name",
+   "prototype": "void shmem_info_get_name(char *name);",
+   "source": "shmem_info_get_name.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_info_get_version",
+   "prototype": "void shmem_info_get_version(int *major, int *minor);",
+   "source": "shmem_info_get_version.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_init",
+   "prototype": "void shmem_init(void);",
+   "source": "shmem_init.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_add",
+   "prototype": "void shmem_int_add(int *dest, int value, int pe);",
+   "source": "shmem_add.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_and_to_all",
+   "prototype": "void shmem_int_and_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_cswap",
+   "prototype": "int shmem_int_cswap(int *dest, int cond, int value, int pe);",
+   "source": "shmem_cswap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_fadd",
+   "prototype": "int shmem_int_fadd(int *dest, int value, int pe);",
+   "source": "shmem_fadd.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_fetch",
+   "prototype": "int shmem_int_fetch(const int *dest, int pe);",
+   "source": "shmem_fetch.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_finc",
+   "prototype": "int shmem_int_finc(int *dest, int pe);",
+   "source": "shmem_finc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_g",
+   "prototype": "int shmem_int_g(const int *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_get",
+   "prototype": "void shmem_int_get(int *dest, const int *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_get_nbi",
+   "prototype": "void shmem_int_get_nbi(int *dest, const int *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_iget",
+   "prototype": "void shmem_int_iget(int *dest, const int *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_inc",
+   "prototype": "void shmem_int_inc(int *dest, int pe);",
+   "source": "shmem_inc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_iput",
+   "prototype": "void shmem_int_iput(int *dest, const int *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_max_to_all",
+   "prototype": "void shmem_int_max_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_min_to_all",
+   "prototype": "void shmem_int_min_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_or_to_all",
+   "prototype": "void shmem_int_or_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_p",
+   "prototype": "void shmem_int_p(int *dest, int value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_prod_to_all",
+   "prototype": "void shmem_int_prod_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_put",
+   "prototype": "void shmem_int_put(int *dest, const int *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_put_nbi",
+   "prototype": "void shmem_int_put_nbi(int *dest, const int *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_set",
+   "prototype": "void shmem_int_set(int *dest, int value, int pe);",
+   "source": "shmem_set.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_sum_to_all",
+   "prototype": "void shmem_int_sum_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_swap",
+   "prototype": "int shmem_int_swap(int *dest, int value, int pe);",
+   "source": "shmem_swap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_wait",
+   "prototype": "void shmem_int_wait(volatile int *ivar, int cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_wait_until",
+   "prototype": "void shmem_int_wait_until(volatile int *ivar, int cmp, int cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_int_xor_to_all",
+   "prototype": "void shmem_int_xor_to_all(int *dest, const int *source, int nreduce, int PE_start, int logPE_stride, int PE_size, int *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iput128",
+   "prototype": "void shmem_iput128(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iput16",
+   "prototype": "void shmem_iput16(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iput32",
+   "prototype": "void shmem_iput32(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iput64",
+   "prototype": "void shmem_iput64(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_iput8",
+   "prototype": "void shmem_iput8(void *dest, const void *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_add",
+   "prototype": "void shmem_long_add(long *dest, long value, int pe);",
+   "source": "shmem_add.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_and_to_all",
+   "prototype": "void shmem_long_and_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_cswap",
+   "prototype": "long shmem_long_cswap(long *dest, long cond, long value, int pe);",
+   "source": "shmem_cswap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_fadd",
+   "prototype": "long shmem_long_fadd(long *dest, long value, int pe);",
+   "source": "shmem_fadd.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_fetch",
+   "prototype": "long shmem_long_fetch(const long *dest, int pe);",
+   "source": "shmem_fetch.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_finc",
+   "prototype": "long shmem_long_finc(long *dest, int pe);",
+   "source": "shmem_finc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_g",
+   "prototype": "long shmem_long_g(const long *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_get",
+   "prototype": "void shmem_long_get(long *dest, const long *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_get_nbi",
+   "prototype": "void shmem_long_get_nbi(long *dest, const long *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_iget",
+   "prototype": "void shmem_long_iget(long *dest, const long *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_inc",
+   "prototype": "void shmem_long_inc(long *dest, int pe);",
+   "source": "shmem_inc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_iput",
+   "prototype": "void shmem_long_iput(long *dest, const long *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_max_to_all",
+   "prototype": "void shmem_long_max_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_min_to_all",
+   "prototype": "void shmem_long_min_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_or_to_all",
+   "prototype": "void shmem_long_or_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_p",
+   "prototype": "void shmem_long_p(long *dest, long value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_prod_to_all",
+   "prototype": "void shmem_long_prod_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_put",
+   "prototype": "void shmem_long_put(long *dest, const long *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_put_nbi",
+   "prototype": "void shmem_long_put_nbi(long *dest, const long *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_set",
+   "prototype": "void shmem_long_set(long *dest, long value, int pe);",
+   "source": "shmem_set.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_sum_to_all",
+   "prototype": "void shmem_long_sum_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_swap",
+   "prototype": "long shmem_long_swap(long *dest, long value, int pe);",
+   "source": "shmem_swap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_wait",
+   "prototype": "void shmem_long_wait(volatile long *ivar, long cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_wait_until",
+   "prototype": "void shmem_long_wait_until(volatile long *ivar, int cmp, long cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_long_xor_to_all",
+   "prototype": "void shmem_long_xor_to_all(long *dest, const long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_g",
+   "prototype": "long double shmem_longdouble_g(const long double *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_get",
+   "prototype": "void shmem_longdouble_get(long double *dest, const long double *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_get_nbi",
+   "prototype": "void shmem_longdouble_get_nbi(long double *dest, const long double *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_iget",
+   "prototype": "void shmem_longdouble_iget(long double *dest, const long double *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_iput",
+   "prototype": "void shmem_longdouble_iput(long double *dest, const long double *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_max_to_all",
+   "prototype": "void shmem_longdouble_max_to_all(long double *dest, const long double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_min_to_all",
+   "prototype": "void shmem_longdouble_min_to_all(long double *dest, const long double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_p",
+   "prototype": "void shmem_longdouble_p(long double *dest, long double value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_prod_to_all",
+   "prototype": "void shmem_longdouble_prod_to_all(long double *dest, const long double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_put",
+   "prototype": "void shmem_longdouble_put(long double *dest, const long double *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_put_nbi",
+   "prototype": "void shmem_longdouble_put_nbi(long double *dest, const long double *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longdouble_sum_to_all",
+   "prototype": "void shmem_longdouble_sum_to_all(long double *dest, const long double *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long double *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_add",
+   "prototype": "void shmem_longlong_add(long long *dest, long long value, int pe);",
+   "source": "shmem_add.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_and_to_all",
+   "prototype": "void shmem_longlong_and_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_cswap",
+   "prototype": "long long shmem_longlong_cswap(long long *dest, long long cond, long long value, int pe);",
+   "source": "shmem_cswap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_fadd",
+   "prototype": "long long shmem_longlong_fadd(long long *dest, long long value, int pe);",
+   "source": "shmem_fadd.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_fetch",
+   "prototype": "long long shmem_longlong_fetch(const long long *dest, int pe);",
+   "source": "shmem_fetch.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_finc",
+   "prototype": "long long shmem_longlong_finc(long long *dest, int pe);",
+   "source": "shmem_finc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_g",
+   "prototype": "long long shmem_longlong_g(const long long *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_get",
+   "prototype": "void shmem_longlong_get(long long *dest, const long long *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_get_nbi",
+   "prototype": "void shmem_longlong_get_nbi(long long *dest, const long long *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_iget",
+   "prototype": "void shmem_longlong_iget(long long *dest, const long long *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_inc",
+   "prototype": "void shmem_longlong_inc(long long *dest, int pe);",
+   "source": "shmem_inc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_iput",
+   "prototype": "void shmem_longlong_iput(long long *dest, const long long *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_max_to_all",
+   "prototype": "void shmem_longlong_max_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_min_to_all",
+   "prototype": "void shmem_longlong_min_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_or_to_all",
+   "prototype": "void shmem_longlong_or_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_p",
+   "prototype": "void shmem_longlong_p(long long *dest, long long value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_prod_to_all",
+   "prototype": "void shmem_longlong_prod_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_put",
+   "prototype": "void shmem_longlong_put(long long *dest, const long long *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_put_nbi",
+   "prototype": "void shmem_longlong_put_nbi(long long *dest, const long long *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_set",
+   "prototype": "void shmem_longlong_set(long long *dest, long long value, int pe);",
+   "source": "shmem_set.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_sum_to_all",
+   "prototype": "void shmem_longlong_sum_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_swap",
+   "prototype": "long long shmem_longlong_swap(long long *dest, long long value, int pe);",
+   "source": "shmem_swap.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_wait",
+   "prototype": "void shmem_longlong_wait(volatile long long *ivar, long long cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_wait_until",
+   "prototype": "void shmem_longlong_wait_until(volatile long long *ivar, int cmp, long long cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_longlong_xor_to_all",
+   "prototype": "void shmem_longlong_xor_to_all(long long *dest, const long long *source, int nreduce, int PE_start, int logPE_stride, int PE_size, long long *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_malloc",
+   "prototype": "void *shmem_malloc(size_t size);",
+   "source": "shmem_malloc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_my_pe",
+   "prototype": "int shmem_my_pe(void);",
+   "source": "shmem_my_pe.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_n_pes",
+   "prototype": "int shmem_n_pes(void);",
+   "source": "shmem_n_pes.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_pe_accessible",
+   "prototype": "int shmem_pe_accessible(int pe);",
+   "source": "shmem_pe_accessible.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_ptr",
+   "prototype": "void *shmem_ptr(const void *dest, int pe);",
+   "source": "shmem_ptr.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put128",
+   "prototype": "void shmem_put128(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put128_nbi",
+   "prototype": "void shmem_put128_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put16",
+   "prototype": "void shmem_put16(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put16_nbi",
+   "prototype": "void shmem_put16_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put32",
+   "prototype": "void shmem_put32(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put32_nbi",
+   "prototype": "void shmem_put32_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put64",
+   "prototype": "void shmem_put64(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put64_nbi",
+   "prototype": "void shmem_put64_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put8",
+   "prototype": "void shmem_put8(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_put8_nbi",
+   "prototype": "void shmem_put8_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_putmem",
+   "prototype": "void shmem_putmem(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_putmem_nbi",
+   "prototype": "void shmem_putmem_nbi(void *dest, const void *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_quiet",
+   "prototype": "void shmem_quiet(void);",
+   "source": "shmem_quiet.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_realloc",
+   "prototype": "void *shmem_realloc(void *ptr, size_t size);",
+   "source": "shmem_malloc.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_set_cache_inv",
+   "prototype": "void shmem_set_cache_inv(void);",
+   "source": "shmem_cache.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_set_cache_line_inv",
+   "prototype": "void shmem_set_cache_line_inv(void *dest);",
+   "source": "shmem_cache.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_set_lock",
+   "prototype": "void shmem_set_lock(volatile long *lock);",
+   "source": "shmem_lock.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_and_to_all",
+   "prototype": "void shmem_short_and_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_g",
+   "prototype": "short shmem_short_g(const short *addr, int pe);",
+   "source": "shmem_g.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_get",
+   "prototype": "void shmem_short_get(short *dest, const short *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_get_nbi",
+   "prototype": "void shmem_short_get_nbi(short *dest, const short *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_iget",
+   "prototype": "void shmem_short_iget(short *dest, const short *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_iput",
+   "prototype": "void shmem_short_iput(short *dest, const short *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_max_to_all",
+   "prototype": "void shmem_short_max_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_min_to_all",
+   "prototype": "void shmem_short_min_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_or_to_all",
+   "prototype": "void shmem_short_or_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_p",
+   "prototype": "void shmem_short_p(short *dest, short value, int pe);",
+   "source": "shmem_p.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_prod_to_all",
+   "prototype": "void shmem_short_prod_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_put",
+   "prototype": "void shmem_short_put(short *dest, const short *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_put_nbi",
+   "prototype": "void shmem_short_put_nbi(short *dest, const short *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_sum_to_all",
+   "prototype": "void shmem_short_sum_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_wait",
+   "prototype": "void shmem_short_wait(volatile short *ivar, short cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_wait_until",
+   "prototype": "void shmem_short_wait_until(volatile short *ivar, int cmp, short cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_short_xor_to_all",
+   "prototype": "void shmem_short_xor_to_all(short *dest, const short *source, int nreduce, int PE_start, int logPE_stride, int PE_size, short *pWrk, long *pSync);",
+   "source": "shmem_reductions.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_test_lock",
+   "prototype": "int shmem_test_lock(volatile long *lock);",
+   "source": "shmem_lock.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_udcflush",
+   "prototype": "void shmem_udcflush(void);",
+   "source": "shmem_cache.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_udcflush_line",
+   "prototype": "void shmem_udcflush_line(void *dest);",
+   "source": "shmem_cache.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shmem_wait",
+   "prototype": "void shmem_wait(volatile long *ivar, long cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmem_wait_until",
+   "prototype": "void shmem_wait_until(volatile long *ivar, int cmp, long cmp_value);",
+   "source": "shmem_wait.tex",
+   "deprecated": false
+  },
+  {
+   "name": "shmemalign",
+   "prototype": "void *shmemalign(size_t alignment, size_t size);",
+   "source": "backmatter.tex",
+   "deprecated": true
+  },
+  {
+   "name": "shrealloc",
+   "prototype": "void *shrealloc(void *ptr, size_t size);",
+   "source": "backmatter.tex",
+   "deprecated": true
+  },
+  {
+   "name": "start_pes",
+   "prototype": "void start_pes(int npes);",
+   "source": "start_pes.tex",
+   "deprecated": true
+  }
+ ],
+ "generics": [
+  {
+   "name": "shmem_add",
+   "prototype": "void shmem_add(TYPE *dest, TYPE value, int pe);",
+   "source": "shmem_add.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_add"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_add"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_add"
+    }
+   ]
+  },
+  {
+   "name": "shmem_cswap",
+   "prototype": "TYPE shmem_cswap(TYPE *dest, TYPE cond, TYPE value, int pe);",
+   "source": "shmem_cswap.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_cswap"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_cswap"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_cswap"
+    }
+   ]
+  },
+  {
+   "name": "shmem_fadd",
+   "prototype": "TYPE shmem_fadd(TYPE *dest, TYPE value, int pe);",
+   "source": "shmem_fadd.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_fadd"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_fadd"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_fadd"
+    }
+   ]
+  },
+  {
+   "name": "shmem_fetch",
+   "prototype": "TYPE shmem_fetch(const TYPE *dest, int pe);",
+   "source": "shmem_fetch.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_fetch"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_fetch"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_fetch"
+    },
+    {
+     "type": "float",
+     "function": "shmem_float_fetch"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_fetch"
+    }
+   ]
+  },
+  {
+   "name": "shmem_finc",
+   "prototype": "TYPE shmem_finc(TYPE *dest, int pe);",
+   "source": "shmem_finc.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_finc"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_finc"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_finc"
+    }
+   ]
+  },
+  {
+   "name": "shmem_g",
+   "prototype": "TYPE shmem_g(const TYPE *addr, int pe);",
+   "source": "shmem_g.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_g"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_g"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_g"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_g"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_g"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_g"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_g"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_g"
+    }
+   ]
+  },
+  {
+   "name": "shmem_get",
+   "prototype": "void shmem_get(TYPE *dest, const TYPE *source, size_t nelems, int pe);",
+   "source": "shmem_get.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_get"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_get"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_get"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_get"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_get"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_get"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_get"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_get"
+    }
+   ]
+  },
+  {
+   "name": "shmem_get_nbi",
+   "prototype": "void shmem_get_nbi(TYPE *dest, const TYPE *source, size_t nelems, int pe);",
+   "source": "shmem_get_nbi.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_get_nbi"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_get_nbi"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_get_nbi"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_get_nbi"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_get_nbi"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_get_nbi"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_get_nbi"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_get_nbi"
+    }
+   ]
+  },
+  {
+   "name": "shmem_iget",
+   "prototype": "void shmem_iget(TYPE *dest, const TYPE *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iget.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_iget"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_iget"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_iget"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_iget"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_iget"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_iget"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_iget"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_iget"
+    }
+   ]
+  },
+  {
+   "name": "shmem_inc",
+   "prototype": "void shmem_inc(TYPE *dest, int pe);",
+   "source": "shmem_inc.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_inc"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_inc"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_inc"
+    }
+   ]
+  },
+  {
+   "name": "shmem_iput",
+   "prototype": "void shmem_iput(TYPE *dest, const TYPE *source, ptrdiff_t dst, ptrdiff_t sst, size_t nelems, int pe);",
+   "source": "shmem_iput.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_iput"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_iput"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_iput"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_iput"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_iput"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_iput"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_iput"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_iput"
+    }
+   ]
+  },
+  {
+   "name": "shmem_p",
+   "prototype": "void shmem_p(TYPE *dest, TYPE value, int pe);",
+   "source": "shmem_p.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_p"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_p"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_p"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_p"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_p"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_p"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_p"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_p"
+    }
+   ]
+  },
+  {
+   "name": "shmem_put",
+   "prototype": "void shmem_put(TYPE *dest, const TYPE *source, size_t nelems, int pe);",
+   "source": "shmem_put.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_put"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_put"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_put"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_put"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_put"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_put"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_put"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_put"
+    }
+   ]
+  },
+  {
+   "name": "shmem_put_nbi",
+   "prototype": "void shmem_put_nbi(TYPE *dest, const TYPE *source, size_t nelems, int pe);",
+   "source": "shmem_put_nbi.tex",
+   "types": [
+    {
+     "type": "float",
+     "function": "shmem_float_put_nbi"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_put_nbi"
+    },
+    {
+     "type": "long double",
+     "function": "shmem_longdouble_put_nbi"
+    },
+    {
+     "type": "char",
+     "function": "shmem_char_put_nbi"
+    },
+    {
+     "type": "short",
+     "function": "shmem_short_put_nbi"
+    },
+    {
+     "type": "int",
+     "function": "shmem_int_put_nbi"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_put_nbi"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_put_nbi"
+    }
+   ]
+  },
+  {
+   "name": "shmem_set",
+   "prototype": "void shmem_set(TYPE *dest, TYPE value, int pe);",
+   "source": "shmem_set.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_set"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_set"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_set"
+    },
+    {
+     "type": "float",
+     "function": "shmem_float_set"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_set"
+    }
+   ]
+  },
+  {
+   "name": "shmem_swap",
+   "prototype": "TYPE shmem_swap(TYPE *dest, TYPE value, int pe);",
+   "source": "shmem_swap.tex",
+   "types": [
+    {
+     "type": "int",
+     "function": "shmem_int_swap"
+    },
+    {
+     "type": "long",
+     "function": "shmem_long_swap"
+    },
+    {
+     "type": "long long",
+     "function": "shmem_longlong_swap"
+    },
+    {
+     "type": "float",
+     "function": "shmem_float_swap"
+    },
+    {
+     "type": "double",
+     "function": "shmem_double_swap"
+    }
+   ]
+  }
+ ]
+}

@@ -27,6 +27,14 @@ The libfabric backend serves the private-heap mode
 `collectives` feature are UCX-only and refuse under `libfabric` with clear
 errors.
 
+## C API (OpenSHMEM 1.3, in progress)
+
+The `openshmem-c` workspace member builds `libopenshmem.{so,a}` with a
+spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers. The
+target is OpenSHMEM 1.3 C-language conformance (no Fortran). Progress is
+tracked in #51, and the symbol audit currently reports 19/226 routines.
+See [`openshmem-c/README.md`](openshmem-c/README.md).
+
 ## Native libraries
 
 The crate requires native PMIx (>= 5.0 for the base API) and, per the
