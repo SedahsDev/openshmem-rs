@@ -56,7 +56,10 @@ unsafe extern "C" {
 /// main"). Core finalize is idempotent, so a program that already called
 /// `shmem_finalize` makes this a no-op.
 extern "C" fn finalize_at_exit() {
-    if EXITING.load(Ordering::Acquire) || !shmem::init::is_initialized() {
+    if shmem::init::is_exiting()
+        || EXITING.load(Ordering::Acquire)
+        || !shmem::init::is_initialized()
+    {
         return;
     }
     if let Err(error) = shmem::init::finalize() {
@@ -287,8 +290,12 @@ pub unsafe extern "C" fn shfree(ptr: *mut c_void) {
 /// `void shmem_putmem(void *dest, const void *source, size_t nelems, int pe)`.
 ///
 /// Blocking put of `nelems` bytes: `source` may be reused when this
-/// returns; remote completion is at `shmem_quiet` (the core's put already
-/// completes the transfer inside the call, which is a stronger guarantee).
+/// returns (1.3 local completion). Remote completion — the value being
+/// visible at `dest` on `pe` — is guaranteed at `shmem_quiet` /
+/// `shmem_barrier_all`. On UCX the core's put already completes at the
+/// target inside the call, which is stronger than 1.3 requires; on
+/// libfabric the put is origin-complete only, and remote visibility
+/// remains limited by #59.
 ///
 /// # Safety
 ///
@@ -303,16 +310,17 @@ pub unsafe extern "C" fn shmem_putmem(
     pe: c_int,
 ) {
     const ROUTINE: &str = "shmem_putmem";
+    // The PE is validated before the zero-count early return: a negative
+    // PE is an error even with nothing to transfer (post-merge review of
+    // #60).
+    let pe = pe_index(ROUTINE, pe);
     if nelems == 0 {
         return;
     }
     let offset = heap_offset(ROUTINE, dest, nelems);
     // SAFETY: caller contract — `source` is valid for `nelems` reads.
     let bytes = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), nelems) };
-    check(
-        ROUTINE,
-        shmem::rma::putmem(pe_index(ROUTINE, pe), bytes, offset),
-    );
+    check(ROUTINE, shmem::rma::putmem(pe, bytes, offset));
 }
 
 /// `void shmem_getmem(void *dest, const void *source, size_t nelems, int pe)`.
@@ -332,6 +340,9 @@ pub unsafe extern "C" fn shmem_getmem(
     pe: c_int,
 ) {
     const ROUTINE: &str = "shmem_getmem";
+    // PE validated before the zero-count early return (as in
+    // `shmem_putmem`).
+    let pe = pe_index(ROUTINE, pe);
     if nelems == 0 {
         return;
     }
@@ -339,10 +350,7 @@ pub unsafe extern "C" fn shmem_getmem(
     // SAFETY: caller contract — `dest` is valid for `nelems` writes and is
     // not otherwise borrowed for the duration of the call.
     let bytes = unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>(), nelems) };
-    check(
-        ROUTINE,
-        shmem::rma::getmem_into(pe_index(ROUTINE, pe), offset, bytes),
-    );
+    check(ROUTINE, shmem::rma::getmem_into(pe, offset, bytes));
 }
 
 // ───────────────────────────── Ordering / completion / sync ──────────────────

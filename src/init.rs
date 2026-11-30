@@ -16,14 +16,17 @@
 //!
 //! After [`init`] completes, endpoints are never added or removed: the peer
 //! set, transport, worker, UCC runtime (feature `collectives`), and heap
-//! geometry are immutable until [`finalize`] begins. Every post-init hot-path
+//! immutable until [`finalize`] begins. Every post-init hot-path
 //! call (RMA, AMO, `quiet`, collectives, `my_pe`/`n_pes`, the read-only
 //! symheap helpers) therefore resolves through [`HotContext`] — a snapshot
 //! published once at the end of [`init`] and read through a single
-//! `AtomicPtr` load — and takes **no lifecycle lock at all**. The worker
-//! runs `ThreadMode::Single` behind a lock-free `StWorker`, so a hot call
-//! takes **zero locks of any kind** (neither the binding mutex the
-//! `Serialized` mode used to require nor UCX's own internal one).
+//! `AtomicPtr` load — and takes **no lifecycle lock at all**. In the
+//! default build the worker runs `ThreadMode::Single` behind a lock-free
+//! `StWorker`, so a hot call takes **zero locks of any kind**. With the
+//! opt-in `progress-thread` feature (#61) the worker is instead
+//! `Serialized` behind ucx-rs's `MtWorker` mutex: every worker touch
+//! (RMA, AMO, `quiet`, `fence`) takes that one mutex — the cost that
+//! keeps the feature off by default.
 //!
 //! The `STATE` mutex below is lifecycle-only: [`init`], [`finalize`], and the
 //! heap-mutating symheap entry points (`malloc`/`free`) take it; nothing on
@@ -48,6 +51,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use pmix::events::NotificationFn as _;
 use pmix::{PmixClient, RANK_WILDCARD, get_value};
 
 use crate::bootstrap::{PeerConnection, handshake};
@@ -90,6 +94,10 @@ pub(crate) struct ShmemState {
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
     client: PmixClient,
+    /// The `shmem_global_exit` PMIx event handler reference (registered
+    /// at init, see [`register_exit_event_handler`]); deregistered in
+    /// [`finalize`]'s committed teardown before the client disconnects.
+    exit_handler: Option<pmix::events::EventHandlerRef>,
     /// The bootstrap's per-PE rkey exchange record; retained for the
     /// lifecycle state's completeness (it is not on any hot path — the
     /// resolved `PeerConnection` rkeys are what RMA uses).
@@ -285,6 +293,12 @@ pub fn init() -> Result<()> {
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
+    // Register the shmem_global_exit notification handler before anything
+    // else can fail (post-merge review of #60, blocker 3): a PE that
+    // aborts must leave its peers terminating cleanly — stdio flushed,
+    // atexit handlers run — instead of being SIGKILLed by the runtime's
+    // abort path.
+    let exit_handler = register_exit_event_handler(&client);
     // The job size is read before the transport is created so the UCX context
     // can be sized for the job: `estimated_num_eps` is a sizing hint UCX uses
     // for resource planning, and it is fed `n_pes - 1` (the number of peers
@@ -352,6 +366,18 @@ pub fn init() -> Result<()> {
             Ok(thread) => Some(thread),
             Err(error) => {
                 let _ = client.disconnect(None);
+                // Explicit ShmemState-order teardown (peers → heap →
+                // transport). The implicit drop order would destroy the
+                // `Arc`'s last owner — and with it the UCX context
+                // (`ucp_cleanup`) — BEFORE `SymHeap` unregisters its
+                // segments (`ucp_mem_unmap` on the freed context): a
+                // use-after-free (post-merge review of #62, blocker 1).
+                // With the explicit drops below, the implicit ones are
+                // no-ops.
+                drop(peers);
+                drop(peer_rkeys);
+                drop(heap);
+                drop(transport);
                 return Err(error);
             }
         }
@@ -367,6 +393,7 @@ pub fn init() -> Result<()> {
         #[cfg(feature = "collectives")]
         collectives: None,
         client,
+        exit_handler,
         peer_rkeys,
     });
     #[cfg(feature = "collectives")]
@@ -455,18 +482,47 @@ pub fn is_initialized() -> bool {
 /// runs without it (single-thread contract — there is no contender).
 pub fn barrier_all_oob() -> Result<()> {
     crate::rma::quiet()?;
-    let wildcard = with_state_mut(|state| {
-        state
-            .client
-            .proc_with_nspace(RANK_WILDCARD)
-            .map_err(Error::from)
-    })?;
-    // Non-blocking fence + progress loop: PMIx completes the fence on its
-    // own progress thread and the callback only publishes the status, so
-    // THIS thread never blocks inside PMIx and keeps driving the transport
-    // while it waits. A peer that needs this PE's progress to finish its
-    // quiet (UCX tcp flush acks, libfabric manual-progress RMA) is served
-    // instead of stranded (#59).
+    // Clone the client out so the wait loop runs WITHOUT the lifecycle
+    // mutex (single-thread contract — there is no contender, but the
+    // lock discipline stays as it was).
+    let client = with_state_mut(|state| Ok(state.client.clone()))?;
+    fence_nb_wait(&client, || {
+        with_hot(|hot| {
+            hot.transport
+                .with_worker(crate::transport::WorkerProgress::progress);
+            Ok(())
+        })
+    })
+}
+
+/// Issue a non-blocking PMIx fence over the whole job and yield until
+/// the callback publishes its status, driving `progress` each
+/// iteration.
+///
+/// The progress closure is what makes the fence SAFE on transports
+/// without one-sided offload: PMIx resolves the fence on its own
+/// progress thread while THIS thread keeps the transport alive for its
+/// peers — a UCX-tcp flush ack or a peer's endpoint-close handshake
+/// needs this PE's worker progress, and a thread blocked inside PMIx
+/// (or spinning without progressing) strands it (#59, and the 30 s
+/// endpoint-close stalls seen on main). For the finalize teardown call
+/// the closure progresses the worker directly (the endpoints are
+/// already closed, but the worker itself stays alive until process
+/// exit via the snapshot leak — and a peer may still be closing its
+/// endpoint toward THIS PE until the fence completes).
+///
+/// A partial-success fence error means a peer has aborted — the job is
+/// dying — so it latches [`DYING`] before returning: later fatal paths
+/// must exit locally instead of notifying/aborting again (a survivor's
+/// error must not override the aborting PE's status; post-merge review
+/// of #60, blocker 3).
+fn fence_nb_wait<F>(client: &PmixClient, mut progress: F) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    let wildcard = client
+        .proc_with_nspace(RANK_WILDCARD)
+        .map_err(Error::from)?;
     let done = Arc::new(FenceDone(std::sync::atomic::AtomicI64::new(FENCE_PENDING)));
     pmix::data_ops::fence_nb(
         std::slice::from_ref(&wildcard),
@@ -483,16 +539,18 @@ pub fn barrier_all_oob() -> Result<()> {
             if status == 0 {
                 return Ok(());
             }
-            return Err(Error::Pmix(
-                pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error),
-            ));
+            let error =
+                Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error));
+            if matches!(error, Error::Pmix(pmix::PmixError::ErrPartialSuccess)) {
+                DYING.store(true, Ordering::Release);
+            }
+            return Err(error);
         }
-        with_hot(|hot| {
-            hot.transport
-                .with_worker(crate::transport::WorkerProgress::progress);
-            Ok(())
-        })?;
-        std::hint::spin_loop();
+        progress()?;
+        // `yield_now` (not only `spin_loop`): PMIx completes the fence on
+        // its own thread, so under CFS — and on a single-core binding in
+        // particular — a pure spin loop starves it.
+        std::thread::yield_now();
     }
 }
 
@@ -513,15 +571,159 @@ impl pmix::data_ops::FenceCallback for FenceSignal {
     }
 }
 
-/// Terminate every PE in the job with `status`, mirroring
-/// `shmem_global_exit`.
+/// Set once the process or the whole job is terminating — by
+/// [`global_exit`], by the exit-event handler, or by a fence error that
+/// means a peer aborted. Later fatal paths consult it (via
+/// [`is_exiting`]) to exit locally instead of notifying and aborting
+/// again: a survivor's error must not override the aborting PE's status,
+/// and a dying job must not start a second abort (post-merge review of
+/// #60, blocker 3). The C API's implicit-finalize `atexit` handler also
+/// consults it to skip a collective finalize on a dying job.
+static DYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the job is already terminating: [`global_exit`] and the
+/// exit-event handler set this before exiting, and a partial-success
+/// fence error latches it.
+pub fn is_exiting() -> bool {
+    DYING.load(Ordering::Acquire)
+}
+
+/// The `shmem_global_exit` PMIx event code family:
+/// [`EXIT_EVENT_BASE`] + exit status (`0..=255`). The code is a
+/// user-defined negative value the runtime does not act on by itself —
+/// it is delivered only to the handlers every PE registers at init
+/// (see [`register_exit_event_handler`]).
+const EXIT_EVENT_BASE: i32 = -21000;
+
+/// Decode a PMIx event code back into the `shmem_global_exit` status it
+/// carries, or `None` for a foreign code.
+fn exit_event_status(code: i32) -> Option<i32> {
+    let offset = code.checked_sub(EXIT_EVENT_BASE)?;
+    (0..=255).contains(&offset).then_some(offset)
+}
+
+/// The exit-event handler, registered on every PE at init and run on
+/// PMIx's progress thread.
 ///
-/// Issues `PMIx_Abort` for the caller's whole namespace (no proc list), so
-/// the runtime tears down every PE; if PMIx is not initialized or the
-/// abort request returns, the calling process exits with `status` itself.
-/// Never returns.
+/// Any PE that receives a global-exit notification terminates
+/// immediately with the aborting PE's status: `exit(3)` flushes the C
+/// runtime's stdio buffers and runs `atexit` handlers (the C API's
+/// implicit-finalize handler observes [`is_exiting`] and skips the
+/// collective finalize). That is the 1.3 `shmem_global_exit` contract
+/// ("normal termination of all PEs with flushing of standard I/O") — the
+/// runtime's abort path (SIGKILL) cannot provide it (post-merge review
+/// of #60, blocker 3).
+#[allow(clippy::too_many_arguments)] // the pmix-rs EventNotificationFn ABI
+unsafe fn exit_event_handler(
+    _registration: pmix::events::EventHandlerRef,
+    status: i32,
+    _source: *const std::ffi::c_void,
+    _info: *mut std::ffi::c_void,
+    _ninfo: usize,
+    _results: *mut std::ffi::c_void,
+    _nresults: usize,
+    completion: Option<pmix::events::NotificationCallbackWrapper>,
+    cbdata: *mut std::ffi::c_void,
+) {
+    let Some(exit_status) = exit_event_status(status) else {
+        // A foreign code (only reachable through the provisional
+        // registration window): pass through so the PMIx event chain
+        // stays alive, and do NOT exit.
+        if let Some(completion) = completion {
+            let mut no_results: [pmix::views::InfoView; 0] = [];
+            completion.call(
+                pmix::PmixStatus::from_raw(status),
+                &mut no_results,
+                None,
+                std::ptr::null_mut(),
+                cbdata,
+            );
+        }
+        return;
+    };
+    DYING.store(true, Ordering::Release);
+    // The event chain is deliberately left incomplete: the process is
+    // exiting, and the chain's completion callback only matters to the
+    // dying process's own PMIx machinery.
+    std::process::exit(exit_status);
+}
+
+/// Register [`exit_event_handler`] for the whole exit-code family.
+/// Returns `None` (after a warning) when the runtime refuses the
+/// registration: `shmem_global_exit` still works, but peers fall back
+/// to the runtime's abort path (no clean flush).
+fn register_exit_event_handler(_client: &PmixClient) -> Option<pmix::events::EventHandlerRef> {
+    let codes: Vec<pmix::PmixStatus> = (0..=255)
+        .map(|status| pmix::PmixStatus::Unknown(EXIT_EVENT_BASE + status))
+        .collect();
+    match pmix::events::register_event_handler(
+        &codes,
+        &pmix::info::empty(),
+        Some(exit_event_handler),
+        None,
+    ) {
+        Ok(reference) => Some(reference),
+        Err(status) => {
+            eprintln!(
+                "openshmem: could not register the shmem_global_exit event handler ({status}); \
+                 peers will be terminated by the runtime's abort path instead of exiting \
+                 cleanly"
+            );
+            None
+        }
+    }
+}
+
+/// Terminate every PE in the job with `status`, mirroring
+/// `shmem_global_exit`. Never returns.
+///
+/// 1.3 requires immediate notification of every PE and a
+/// normal-termination flush of their standard I/O. The caller therefore
+/// (1) notifies the job with a [`EXIT_EVENT_BASE`] code carrying the
+/// status — every PE's handler exits it cleanly with that status — and
+/// (2) only then falls back to `PMIx_Abort`, which tears down any PE
+/// whose handler did not run (one that never reached `shmem_init`, or a
+/// runtime without event support). If the job is already dying (a peer
+/// aborted first) the notification is skipped — a survivor's exit must
+/// not override the aborting PE's status — and the process exits
+/// locally.
 pub fn global_exit(status: i32) -> ! {
-    if is_initialized() {
+    let already_dying = DYING.swap(true, Ordering::AcqRel);
+    // Stop the opt-in progress thread first (post-merge review of #62):
+    // it can be inside `ucp_worker_progress` while `exit(3)` runs the
+    // `atexit` handlers. Same discipline as `finalize`'s committed
+    // teardown. (`global_exit` may run before init or after a refused
+    // finalize; a missing state just means there is no thread.)
+    #[cfg(feature = "progress-thread")]
+    let _ = with_state_mut(|state| {
+        if let Some(mut thread) = state.progress.take() {
+            thread.stop();
+        }
+        Ok(())
+    });
+    if !already_dying && is_initialized() {
+        let notified = with_state_mut(|state| {
+            let Some(proc) = state.client.proc() else {
+                return Err(Error::Internal("the PMIx client is not live"));
+            };
+            pmix::events::notify_event(
+                pmix::PmixStatus::Unknown(EXIT_EVENT_BASE + (status & 0xff)),
+                &proc,
+                pmix::PmixDataRange::Global,
+                &pmix::info::empty(),
+            )
+            .map_err(|status| {
+                Error::Pmix(
+                    pmix::PmixError::from_raw(status.to_raw()).unwrap_or(pmix::PmixError::Error),
+                )
+            })
+        });
+        if let Err(error) = notified {
+            eprintln!(
+                "openshmem: shmem_global_exit: could not notify the peers to exit cleanly \
+                 ({error}); falling back to the runtime's abort path"
+            );
+        }
         let _ = pmix::process_mgmt::abort(
             pmix::PmixStatus::from_raw(status),
             Some("shmem_global_exit"),
@@ -552,12 +754,15 @@ pub fn global_exit(status: i32) -> ! {
 ///
 /// What that means for teardown, resolved explicitly:
 ///
-/// - Every teardown step driven by explicit FFI calls runs UNCHANGED, in the
-///   #44 order: held-request barrier → UCC
+/// - Every teardown step driven by explicit FFI calls runs UNCHANGED, in
+///   the #44 order: held-request barrier → UCC
 ///   runtime dropped (state's clone) → graceful endpoint close + flush (an
 ///   implicit quiet for any outstanding posted AMO) →
-///   PMIx fence → heap unmap (the leaked transport keeps its UCX context
-///   alive, which the heap's deregistration needs) → PMIx disconnect.
+///   PMIx fence → PMIx disconnect. The symmetric heap's registration and
+///   backing are deliberately leaked with the snapshot (see the dismantle
+///   note below): `shmem_finalize` forbids further library calls, not
+///   further reads of symmetric data, and unmap-on-finalize would turn a
+///   post-finalize read into a fault.
 /// - The Drop-driven destructions (ucp_worker_destroy, ucp_cleanup, UCC
 ///   context cleanup, ucp_rkey_destroy) do NOT run at finalize: the leaked
 ///   snapshot holds a live `Arc` clone of each, so their refcounts never
@@ -597,6 +802,17 @@ pub fn global_exit(status: i32) -> ! {
 /// anything, and can be retried once the requests are dropped. Only at a
 /// zero count does teardown proceed.
 pub fn finalize() -> Result<()> {
+    // 1.3 `shmem_finalize` must complete pending communication. Run the
+    // progress-aware barrier FIRST, while every PE's worker is still
+    // serving its peers (post-merge review of #60, blocker 2): a PE
+    // blocking later, inside the endpoint-close drain or the teardown
+    // fence, would strand a peer still completing its own flush. This
+    // runs before the snapshot is detached, so the fence wait loop can
+    // drive transport progress, and on every refusal path below it has
+    // torn nothing down.
+    if is_initialized() {
+        barrier_all_oob()?;
+    }
     // Detach the hot snapshot FIRST (a taken snapshot is restored on the
     // nothing-torn-down refusal paths below, and leaked on the committed
     // teardown — see `leak_hot`): while it is out, hot calls report
@@ -736,15 +952,21 @@ pub fn finalize() -> Result<()> {
     // re-runs as a no-op drain and re-attempts the fence. (Peers already
     // inside their fence keep waiting until PMIx resolves — the retry is
     // their only chance to complete it.)
-    let fenced = shmem_state
-        .client
-        .proc_with_nspace(RANK_WILDCARD)
-        .map_err(Error::from)
-        .and_then(|wildcard| {
-            pmix::fence(&wildcard, None).map_err(|status| {
-                Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
-            })
-        });
+    //
+    // The fence is `fence_nb` + a yield loop, and the loop KEEPS DRIVING
+    // THE WORKER (post-merge review of #60, blocker 2): a peer can still
+    // be inside its own endpoint close while this PE already finished
+    // closing — on UCX tcp that peer's close handshake needs THIS PE's
+    // worker progress, and stopping it is exactly the 30 s
+    // `endpoint close drain timed out` stall main exhibits on tcp. The
+    // fence completion itself is PMIx-side (its own progress thread), so
+    // the loop only yields between progress rounds.
+    let fenced = fence_nb_wait(&shmem_state.client, || {
+        shmem_state
+            .transport
+            .with_worker(crate::transport::WorkerProgress::progress);
+        Ok(())
+    });
     if let Err(error) = fenced {
         // The endpoints are already closed here, so the snapshot is NOT
         // published again — new hot traffic against closed endpoints is
@@ -763,22 +985,36 @@ pub fn finalize() -> Result<()> {
     // teardown step still runs, in the #44 order.
     leak_hot(hot.take());
 
-    // Dismantle in explicit order: heap (registered segments need the live
-    // context — which the leaked snapshot's transport Arc keeps alive), then
-    // the transport clones (whose Drop-driven destruction is deferred to
-    // process exit by the leak — see `leak_hot`), then the PMIx client.
+    // Dismantle in explicit order: the leaked snapshot keeps the
+    // transport's resources alive until process exit (see `leak_hot`),
+    // so the Drop-driven destruction below is process-exit work anyway.
+    // The heap is LEAKED deliberately: the spec only forbids OpenSHMEM
+    // calls after `shmem_finalize`, it does not require the symmetric
+    // heap to be unmapped — and the 64 MiB default backing is mmap'd,
+    // so dropping it here would leave a program that reads its
+    // symmetric data after finalize (see `examples/finalize_put.c`)
+    // touching unmapped pages. Like the snapshot, one bounded
+    // process-exit-reclaimed allocation, and it removes the
+    // heap-vs-context drop-order hazard entirely.
     let crate::init::ShmemState {
         peers,
         heap,
         transport,
         client,
+        exit_handler,
         peer_rkeys,
         ..
     } = shmem_state;
     drop(peer_rkeys);
     drop(peers);
-    drop(heap);
+    std::mem::forget(heap);
     drop(transport);
+    if let Some(handler) = exit_handler {
+        // Deregister before disconnect: no late event delivery can run
+        // against a finalizing process (the handler exits the process,
+        // which would race this very teardown).
+        let _ = pmix::events::deregister_event_handler(handler, None);
+    }
     client.disconnect(None).map_err(|status| {
         Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
     })?;
