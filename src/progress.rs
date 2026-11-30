@@ -120,6 +120,33 @@ struct StopSignal {
     wake: std::sync::Condvar,
 }
 
+/// The live progress thread's stop signal, published for the one
+/// off-thread stopper that exists: the `shmem_global_exit` event handler
+/// (PMIx's progress thread), which must not touch the lifecycle mutex
+/// the application thread may hold. Published at spawn, cleared at
+/// `stop`/drop (both on the owning thread). `request_stop` does not
+/// join — the handler's `exit(3)` follows immediately.
+static LIVE_STOP_SIGNAL: std::sync::OnceLock<std::sync::Mutex<Option<Arc<StopSignal>>>> =
+    std::sync::OnceLock::new();
+
+fn live_stop_signal() -> &'static std::sync::Mutex<Option<Arc<StopSignal>>> {
+    LIVE_STOP_SIGNAL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Ask the progress thread to stop WITHOUT joining it (for the exit
+/// event handler, which runs on PMIx's progress thread and exits the
+/// process right after; the pass-2 review of #65 forbids taking the
+/// lifecycle mutex from there). A no-op when no progress thread is
+/// running.
+pub(crate) fn request_stop_from_event_thread() {
+    if let Ok(guard) = live_stop_signal().lock() {
+        if let Some(signal) = guard.as_ref() {
+            signal.flag.store(true, Ordering::Release);
+            signal.wake.notify_all();
+        }
+    }
+}
+
 /// A running progress thread; stopped and joined by [`Self::stop`] or on
 /// drop.
 #[derive(Debug)]
@@ -137,6 +164,12 @@ impl ProgressThread {
             lock: std::sync::Mutex::new(()),
             wake: std::sync::Condvar::new(),
         });
+        // Publish the stop signal for the exit-event handler (see
+        // [`request_stop_from_event_thread`]). Best-effort: a poisoned
+        // guard means the process is on fire anyway.
+        if let Ok(mut published) = live_stop_signal().lock() {
+            *published = Some(Arc::clone(&stop));
+        }
         let signal = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("openshmem-progress".into())
@@ -200,8 +233,12 @@ impl ProgressThread {
     pub(crate) fn stop(&mut self) {
         self.stop.flag.store(true, Ordering::Release);
         // Wake a parked sleeper so the join does not wait out the
-        // interval.
+        // interval, and retire the published signal (the thread is no
+        // longer stoppable off-thread from here on).
         self.stop.wake.notify_all();
+        if let Ok(mut published) = live_stop_signal().lock() {
+            *published = None;
+        }
         if let Some(handle) = self.handle.take() {
             // The loop body is `catch_unwind`-contained and aborts the
             // process on panic, so the join cannot observe an unwind.

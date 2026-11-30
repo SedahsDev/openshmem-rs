@@ -343,7 +343,7 @@ impl SymHeap {
         self.segment.packed_descriptor()
     }
     /// The registered capacity in bytes (the requested size rounded up to the
-    /// 8-byte alignment), identical on every PE.
+    /// 16-byte [`HEAP_ALIGNMENT`]), identical on every PE.
     pub fn capacity(&self) -> usize {
         self.capacity
     }

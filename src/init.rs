@@ -581,6 +581,25 @@ impl pmix::data_ops::FenceCallback for FenceSignal {
 /// consults it to skip a collective finalize on a dying job.
 static DYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The exit status the aborting PE published (its event code's payload),
+/// or `-1` when no exit event has been seen. A PE that reacts to a dying
+/// job — the exit-event handler, or a survivor whose fence error turned
+/// fatal — terminates with THIS status rather than its own, so the
+/// aborting PE's status is what every PE reports (1.3
+/// `shmem_global_exit`).
+static EXIT_STATUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Set around [`global_exit`]'s `notify_event` call: OpenPMIx delivers a
+/// `PMIX_RANGE_GLOBAL` notification to the ORIGINATOR's own handler too,
+/// on the progress thread, before the blocking notify returns (see the
+/// pass-2 review of #65). The handler must not exit the originator —
+/// that would kill the progress thread with the outbound send still
+/// queued, so the peers would never be notified and `PMIx_Abort` would
+/// never run. While this flag is set the handler only completes the
+/// event chain and returns; the application thread continues to the
+/// abort/exit.
+static NOTIFYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the job is already terminating: [`global_exit`] and the
 /// exit-event handler set this before exiting, and a partial-success
 /// fence error latches it.
@@ -589,11 +608,13 @@ pub fn is_exiting() -> bool {
 }
 
 /// The `shmem_global_exit` PMIx event code family:
-/// [`EXIT_EVENT_BASE`] + exit status (`0..=255`). The code is a
-/// user-defined negative value the runtime does not act on by itself —
-/// it is delivered only to the handlers every PE registers at init
-/// (see [`register_exit_event_handler`]).
-const EXIT_EVENT_BASE: i32 = -21000;
+/// [`EXIT_EVENT_BASE`] + exit status (`0..=255`). The base is derived
+/// from `PMIX_EXTERNAL_ERR_BASE` (below it = user/implementation
+/// defined, which the PMIx headers require of user codes because the
+/// constant can move), and the family is a negative value the runtime
+/// does not act on by itself — it is delivered only to the handlers
+/// every PE registers at init (see [`register_exit_event_handler`]).
+const EXIT_EVENT_BASE: i32 = pmix::PmixError::ExternalErrBase as i32 - 18_000;
 
 /// Decode a PMIx event code back into the `shmem_global_exit` status it
 /// carries, or `None` for a foreign code.
@@ -628,14 +649,23 @@ mod exit_event_tests {
 /// The exit-event handler, registered on every PE at init and run on
 /// PMIx's progress thread.
 ///
-/// Any PE that receives a global-exit notification terminates
-/// immediately with the aborting PE's status: `exit(3)` flushes the C
-/// runtime's stdio buffers and runs `atexit` handlers (the C API's
-/// implicit-finalize handler observes [`is_exiting`] and skips the
-/// collective finalize). That is the 1.3 `shmem_global_exit` contract
-/// ("normal termination of all PEs with flushing of standard I/O") — the
-/// runtime's abort path (SIGKILL) cannot provide it (post-merge review
-/// of #60, blocker 3).
+/// The handler ALWAYS completes the PMIx event chain first (the pass-2
+/// review of #65: exiting before the chain completes would kill the
+/// progress thread with the outbound send of a notifier's own
+/// `notify_event` still queued — peers would never be notified, and the
+/// notifier's `PMIx_Abort` would never run).
+///
+/// - A **peer** receiving the notification then terminates with the
+///   aborting PE's status: `exit(3)` flushes the C runtime's stdio
+///   buffers and runs `atexit` handlers (the C API's implicit-finalize
+///   handler observes [`is_exiting`] and skips the collective
+///   finalize). That is the 1.3 `shmem_global_exit` contract ("normal
+///   termination of all PEs with flushing of standard I/O") — the
+///   runtime's abort path (SIGKILL) cannot provide it.
+/// - The **originator** (self-delivery while [`NOTIFYING`] is set)
+///   returns instead: the application thread is still inside
+///   `notify_event` and continues to its own `PMIx_Abort` / `exit`.
+/// - A foreign code (provisional-window delivery) passes through.
 #[allow(clippy::too_many_arguments)] // the pmix-rs EventNotificationFn ABI
 unsafe fn exit_event_handler(
     _registration: pmix::events::EventHandlerRef,
@@ -648,26 +678,37 @@ unsafe fn exit_event_handler(
     completion: Option<pmix::events::NotificationCallbackWrapper>,
     cbdata: *mut std::ffi::c_void,
 ) {
-    let Some(exit_status) = exit_event_status(status) else {
-        // A foreign code (only reachable through the provisional
-        // registration window): pass through so the PMIx event chain
-        // stays alive, and do NOT exit.
-        if let Some(completion) = completion {
-            let mut no_results: [pmix::views::InfoView; 0] = [];
-            completion.call(
-                pmix::PmixStatus::from_raw(status),
-                &mut no_results,
-                None,
-                std::ptr::null_mut(),
-                cbdata,
-            );
-        }
-        return;
+    let exit_status = exit_event_status(status);
+    // Complete the chain on EVERY path before anything else: a stalled
+    // chain blocks every later notification through this PMIx client,
+    // including the blocking notify_event a notifier is sitting in.
+    if let Some(completion) = completion {
+        let mut no_results: [pmix::views::InfoView; 0] = [];
+        completion.call(
+            pmix::PmixStatus::from_raw(status),
+            &mut no_results,
+            None,
+            std::ptr::null_mut(),
+            cbdata,
+        );
+    }
+    let Some(exit_status) = exit_status else {
+        return; // a foreign code: chain completed, nothing to do
     };
+    if NOTIFYING.load(Ordering::Acquire) {
+        // Self-delivery: the application thread is inside notify_event
+        // (or about to abort/exit); IT performs the termination.
+        return;
+    }
+    // A peer: latch the aborting PE's status (first exit wins), stop the
+    // opt-in progress thread without touching the lifecycle mutex (the
+    // application thread may hold it), and terminate cleanly.
+    if EXIT_STATUS.load(Ordering::Acquire) < 0 {
+        EXIT_STATUS.store(exit_status, Ordering::Release);
+    }
     DYING.store(true, Ordering::Release);
-    // The event chain is deliberately left incomplete: the process is
-    // exiting, and the chain's completion callback only matters to the
-    // dying process's own PMIx machinery.
+    #[cfg(feature = "progress-thread")]
+    crate::progress::request_stop_from_event_thread();
     std::process::exit(exit_status);
 }
 
@@ -706,12 +747,27 @@ fn register_exit_event_handler(_client: &PmixClient) -> Option<pmix::events::Eve
 /// status — every PE's handler exits it cleanly with that status — and
 /// (2) only then falls back to `PMIx_Abort`, which tears down any PE
 /// whose handler did not run (one that never reached `shmem_init`, or a
-/// runtime without event support). If the job is already dying (a peer
-/// aborted first) the notification is skipped — a survivor's exit must
-/// not override the aborting PE's status — and the process exits
-/// locally.
+/// runtime without event support). OpenPMIx also delivers the
+/// notification to THIS PE's own handler on the PMIx progress thread;
+/// [`NOTIFYING`] makes the handler ignore that self-delivery so this
+/// thread can proceed to its own abort/exit (the pass-2 review of #65).
+///
+/// If the job is already dying (a peer aborted first) the notification
+/// is skipped and the process exits with the status the aborting PE
+/// published ([`EXIT_STATUS`]) — a survivor's exit must not override the
+/// aborting PE's status.
+///
+/// The status is masked to `0..=255` on entry: the OS observes exit
+/// codes modulo 256 anyway, and a single masked value keeps the caller,
+/// the event, and the peers consistent.
 pub fn global_exit(status: i32) -> ! {
+    let status = status & 0xff;
     let already_dying = DYING.swap(true, Ordering::AcqRel);
+    // Latch this PE's own status as the job's exit status when it is the
+    // first to abort; otherwise keep the aborting PE's.
+    if EXIT_STATUS.load(Ordering::Acquire) < 0 {
+        EXIT_STATUS.store(status, Ordering::Release);
+    }
     // Stop the opt-in progress thread first (post-merge review of #62):
     // it can be inside `ucp_worker_progress` while `exit(3)` runs the
     // `atexit` handlers. Same discipline as `finalize`'s committed
@@ -729,8 +785,12 @@ pub fn global_exit(status: i32) -> ! {
             let Some(proc) = state.client.proc() else {
                 return Err(Error::Internal("the PMIx client is not live"));
             };
-            pmix::events::notify_event(
-                pmix::PmixStatus::Unknown(EXIT_EVENT_BASE + (status & 0xff)),
+            // NOTIFYING tells our own handler (self-delivery) to only
+            // complete the chain: exiting there would kill the PMIx
+            // progress thread with the peers' notification still queued.
+            NOTIFYING.store(true, Ordering::Release);
+            let result = pmix::events::notify_event(
+                pmix::PmixStatus::Unknown(EXIT_EVENT_BASE + status),
                 &proc,
                 pmix::PmixDataRange::Global,
                 &pmix::info::empty(),
@@ -739,7 +799,9 @@ pub fn global_exit(status: i32) -> ! {
                 Error::Pmix(
                     pmix::PmixError::from_raw(status.to_raw()).unwrap_or(pmix::PmixError::Error),
                 )
-            })
+            });
+            NOTIFYING.store(false, Ordering::Release);
+            result
         });
         if let Err(error) = notified {
             eprintln!(
@@ -753,7 +815,15 @@ pub fn global_exit(status: i32) -> ! {
             None,
         );
     }
-    std::process::exit(status)
+    // A survivor reacting to a dying job exits with the aborting PE's
+    // status, not its own.
+    let exit_status = if already_dying {
+        let latched = EXIT_STATUS.load(Ordering::Acquire);
+        if latched >= 0 { latched } else { status }
+    } else {
+        status
+    };
+    std::process::exit(exit_status)
 }
 
 /// Finalize the PMIx session.
@@ -781,11 +851,10 @@ pub fn global_exit(status: i32) -> ! {
 ///   the #44 order: held-request barrier → UCC
 ///   runtime dropped (state's clone) → graceful endpoint close + flush (an
 ///   implicit quiet for any outstanding posted AMO) →
-///   PMIx fence → PMIx disconnect. The symmetric heap's registration and
-///   backing are deliberately leaked with the snapshot (see the dismantle
-///   note below): `shmem_finalize` forbids further library calls, not
-///   further reads of symmetric data, and unmap-on-finalize would turn a
-///   post-finalize read into a fault.
+///   PMIx fence → heap unmap (safe: the leaked snapshot's transport Arc
+///   keeps the UCX context / libfabric domain alive past the unmap —
+///   1.3's finalize notes make the symmetric heap inaccessible once
+///   released) → PMIx disconnect.
 /// - The Drop-driven destructions (ucp_worker_destroy, ucp_cleanup, UCC
 ///   context cleanup, ucp_rkey_destroy) do NOT run at finalize: the leaked
 ///   snapshot holds a live `Arc` clone of each, so their refcounts never
@@ -1011,14 +1080,13 @@ pub fn finalize() -> Result<()> {
     // Dismantle in explicit order: the leaked snapshot keeps the
     // transport's resources alive until process exit (see `leak_hot`),
     // so the Drop-driven destruction below is process-exit work anyway.
-    // The heap is LEAKED deliberately: the spec only forbids OpenSHMEM
-    // calls after `shmem_finalize`, it does not require the symmetric
-    // heap to be unmapped — and the 64 MiB default backing is mmap'd,
-    // so dropping it here would leave a program that reads its
-    // symmetric data after finalize (see `examples/finalize_put.c`)
-    // touching unmapped pages. Like the snapshot, one bounded
-    // process-exit-reclaimed allocation, and it removes the
-    // heap-vs-context drop-order hazard entirely.
+    // The heap is dropped (not leaked) after the fence: 1.3's
+    // `shmem_finalize` notes say the released resources — including the
+    // symmetric heap — are no longer accessible to the program, so a
+    // post-finalize read of symmetric data is off-contract, and the
+    // drop is safe here because the snapshot's transport Arc keeps the
+    // UCX context / libfabric domain alive past the unmap (the order
+    // the backends' Drop discipline requires).
     let crate::init::ShmemState {
         peers,
         heap,
@@ -1030,7 +1098,7 @@ pub fn finalize() -> Result<()> {
     } = shmem_state;
     drop(peer_rkeys);
     drop(peers);
-    std::mem::forget(heap);
+    drop(heap);
     drop(transport);
     if let Some(handler) = exit_handler {
         // Deregister before disconnect: no late event delivery can run

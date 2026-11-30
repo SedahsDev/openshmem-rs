@@ -11,24 +11,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code
-    family (base + exit status); `shmem_global_exit` notifies the job
-    first, so each PE's handler runs `exit(3)` with the aborting PE's
-    status — stdio flushed, `atexit` handlers run, the implicit-finalize
-    handler skipped via the new `init::is_exiting` flag — and only then
-    falls back to `PMIx_Abort` for PEs the event did not reach. A
-    partial-success fence error latches the same flag, so a survivor's
-    fatal path exits locally instead of overriding the aborting PE's
-    status. `finalize` deregisters the handler before the PMIx client
-    disconnects.
+    family (derived from `PMIX_EXTERNAL_ERR_BASE` + exit status);
+    `shmem_global_exit` notifies the job first, so each PE's handler
+    completes the PMIx event chain and runs `exit(3)` with the aborting
+    PE's status — stdio flushed, `atexit` handlers run, the
+    implicit-finalize handler skipped via the new `init::is_exiting`
+    flag — and only then falls back to `PMIx_Abort` for PEs the event
+    did not reach. The originator's self-delivery is ignored while its
+    own notify is in flight (exiting there would kill the PMIx progress
+    thread with the peers' notification still queued). The aborting
+    PE's status is latched job-wide, so a survivor's fatal path exits
+    with THAT status instead of overriding it, and a partial-success
+    fence error latches the same dying flag. `finalize` deregisters
+    the handler before the PMIx client disconnects.
   - **`shmem_finalize` completes pending communication before it tears
     down.** A progress-aware barrier runs first, while every PE's worker
     still serves its peers, and the post-close teardown fence is now
-    `fence_nb` + a yield loop instead of the blocking `PMIx_Fence` that
-    could strand a peer inside its endpoint flush. The fence wait loops
-    `yield_now` (not a pure spin) so PMIx's own progress thread is not
-    starved under a single-core binding. New example
-    `examples/finalize_put.c` asserts a put issued right before
-    `shmem_finalize` is complete when finalize returns.
+    `fence_nb` + a yield loop (driving the worker, which a peer still
+    inside its own endpoint close needs) instead of the blocking
+    `PMIx_Fence`. The fence wait loops `yield_now` (not a pure spin) so
+    PMIx's own progress thread is not starved under a single-core
+    binding. New example `examples/finalize_put.c` drives a put into
+    finalize with no quiet/barrier of its own and asserts the whole job
+    finalizes cleanly.
   - **`shmem_malloc` returns `max_align_t`-aligned memory** (16 bytes on
     x86_64/aarch64, per 1.3 "suitably aligned for any use"). The private
     heap backing is now 16-aligned (`symheap::HeapUnit`), and the

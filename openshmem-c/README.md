@@ -159,8 +159,9 @@ openshmem-c/tools/dvm_smoke.sh 2 3 4
 The smoke script builds and runs every example at np 2, 3 and 4 and checks:
 
 - every example except `global_exit` exits with rc 0 (including
-  `finalize_put`, which asserts that a put issued right before
-  `shmem_finalize` is complete when finalize returns),
+  `finalize_put`, which drives a put issued with no quiet or barrier of
+  its own into `shmem_finalize` and asserts the whole job finalizes
+  cleanly — no hang, no teardown noise),
 - `global_exit` terminates the whole job with exactly status 3 (no hang),
   with every PE's buffered stdout flushed — the exit-event handler ran on
   each PE — and no teardown noise,
