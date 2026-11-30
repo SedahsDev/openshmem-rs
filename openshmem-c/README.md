@@ -90,8 +90,9 @@ The audit fails on any of these:
 - **Symmetric objects.** Phase 0 handles symmetric **heap** objects only.
   Static and global C data, which 1.3 also makes symmetric, comes with the
   core address resolver (#53).
-- **`shmem_barrier_all`** currently runs as quiet followed by a PMIx fence
-  over the whole job. This is the transport-independent interim barrier.
+- **`shmem_barrier_all`** currently runs quiet, then a non-blocking PMIx
+  fence over the whole job while the waiting thread keeps driving
+  transport progress, so peers' RMA into this PE still completes. This is the transport-independent interim barrier.
   The native collectives engine (#56) will replace it.
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.

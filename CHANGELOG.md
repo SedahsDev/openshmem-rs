@@ -36,9 +36,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     - `symheap::heap_capacity`;
     - `SymPtr::as_addr` and `SymPtr::from_addr`;
     - `init::is_initialized`;
-    - `init::barrier_all_oob`, which runs quiet and then a PMIx fence.
-      It is the interim barrier that the native collectives (#56)
-      will replace;
+    - `init::barrier_all_oob`, which runs quiet and then a non-blocking
+      PMIx fence (`fence_nb`), driving transport progress until the
+      fence callback fires. A PE waiting in the barrier therefore still
+      serves its peers' RMA (UCX tcp flush acks, libfabric
+      manual-progress writes). It is the interim barrier that the native
+      collectives (#56) will replace;
     - `init::global_exit`, which calls `PMIx_Abort` on the whole
       namespace.
 

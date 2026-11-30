@@ -402,30 +402,85 @@ pub fn is_initialized() -> bool {
     !HOT.load(Ordering::Acquire).is_null()
 }
 
-/// Out-of-band global barrier: [`crate::rma::quiet`] then a PMIx fence
-/// over the whole job.
+/// Out-of-band global barrier: [`crate::rma::quiet`] then a
+/// non-blocking PMIx fence over the whole job, driving transport progress
+/// until the fence completes.
 ///
-/// Completes every outstanding RMA/AMO this PE issued, then blocks until
+/// Completes every outstanding RMA/AMO this PE issued, then waits until
 /// every PE has entered the fence — the `shmem_barrier_all` contract
-/// (quiet + all-PE synchronization). It is the transport-independent
-/// INTERIM barrier the C API uses until the native active-set collectives
-/// engine lands (#56): correct on every backend, but a PMIx round-trip,
-/// so it is not a fast path.
+/// (quiet + all-PE synchronization). The wait is a `PMIx_Fence_nb` plus a
+/// progress loop, NOT a blocking `PMIx_Fence`: on transports without
+/// hardware one-sided RMA (UCX tcp, libfabric `tcp;ofi_rxm` under manual
+/// progress) a peer's quiet or put needs THIS PE's transport progress to
+/// complete, and a thread blocked inside PMIx would strand it — UCX tcp
+/// hung and libfabric left puts unapplied with the blocking fence (#59).
 ///
-/// Lifecycle call: the fence runs through the PMIx client held in the
-/// lifecycle state, so this takes the lifecycle mutex for the fence's
-/// duration (single-thread contract — there is no contender).
+/// It is the transport-independent INTERIM barrier the C API uses until
+/// the native active-set collectives engine lands (#56): correct on every
+/// backend, but a PMIx round-trip, so it is not a fast path. It does not
+/// give passive progress to a PE that is computing outside the library
+/// (still #59).
+///
+/// The PMIx client proc is read under the lifecycle mutex; the wait loop
+/// runs without it (single-thread contract — there is no contender).
 pub fn barrier_all_oob() -> Result<()> {
     crate::rma::quiet()?;
-    with_state_mut(|state| {
-        let wildcard = state
+    let wildcard = with_state_mut(|state| {
+        state
             .client
             .proc_with_nspace(RANK_WILDCARD)
-            .map_err(Error::from)?;
-        pmix::fence(&wildcard, None).map_err(|status| {
-            Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
-        })
-    })
+            .map_err(Error::from)
+    })?;
+    // Non-blocking fence + progress loop: PMIx completes the fence on its
+    // own progress thread and the callback only publishes the status, so
+    // THIS thread never blocks inside PMIx and keeps driving the transport
+    // while it waits. A peer that needs this PE's progress to finish its
+    // quiet (UCX tcp flush acks, libfabric manual-progress RMA) is served
+    // instead of stranded (#59).
+    let done = Arc::new(FenceDone(std::sync::atomic::AtomicI64::new(FENCE_PENDING)));
+    pmix::data_ops::fence_nb(
+        std::slice::from_ref(&wildcard),
+        None,
+        Box::new(FenceSignal(Arc::clone(&done))),
+    )
+    .map_err(|status| {
+        Error::Pmix(pmix::PmixError::from_raw(status.to_raw()).unwrap_or(pmix::PmixError::Error))
+    })?;
+    loop {
+        let raw = done.0.load(Ordering::Acquire);
+        if raw != FENCE_PENDING {
+            let status = raw as i32;
+            if status == 0 {
+                return Ok(());
+            }
+            return Err(Error::Pmix(
+                pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error),
+            ));
+        }
+        with_hot(|hot| {
+            hot.transport
+                .with_worker(crate::transport::WorkerProgress::progress);
+            Ok(())
+        })?;
+        std::hint::spin_loop();
+    }
+}
+
+/// `fence_nb` completion slot: [`FENCE_PENDING`] until the PMIx callback
+/// stores the raw `pmix_status_t`.
+struct FenceDone(std::sync::atomic::AtomicI64);
+const FENCE_PENDING: i64 = i64::MIN;
+
+/// The `fence_nb` callback: runs on PMIx's progress thread and only
+/// publishes the status (no library state is touched off-thread).
+struct FenceSignal(Arc<FenceDone>);
+
+impl pmix::data_ops::FenceCallback for FenceSignal {
+    fn on_complete(self: Box<Self>, status: pmix::PmixStatus) {
+        self.0
+            .0
+            .store(i64::from(status.to_raw()), Ordering::Release);
+    }
 }
 
 /// Terminate every PE in the job with `status`, mirroring

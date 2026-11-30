@@ -362,7 +362,7 @@ pub extern "C" fn shmem_quiet() {
 /// `void shmem_barrier_all(void)`.
 ///
 /// Quiet + all-PE synchronization. Phase 0 runs the core's out-of-band
-/// (PMIx fence) barrier; the native collectives engine replaces it (#56).
+/// barrier (non-blocking PMIx fence plus a transport-progress loop); the native collectives engine replaces it (#56).
 #[unsafe(no_mangle)]
 pub extern "C" fn shmem_barrier_all() {
     check("shmem_barrier_all", shmem::init::barrier_all_oob());
