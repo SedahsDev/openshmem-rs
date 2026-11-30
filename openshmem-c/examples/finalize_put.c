@@ -25,7 +25,10 @@ int main(void) {
 
     if (me == 0) {
         long value = 42;
-        /* No quiet, no barrier: completing this put is finalize's job. */
+        /* No quiet, no barrier: completing this put is finalize's job.
+         * (On UCX the core's put already completes at the target inside
+         * the call; finalize's progress-aware barrier covers the
+         * remote-visibility contract on every transport.) */
         shmem_putmem(buf, &value, sizeof value, 1);
     }
     shmem_finalize();

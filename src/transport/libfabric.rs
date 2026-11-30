@@ -855,6 +855,10 @@ impl Transport for FiTransport {
             .checked_mul(crate::symheap::HEAP_ALIGNMENT)
             .ok_or(Error::Usage("symmetric heap size overflow"))?;
         let region = vec![crate::symheap::HeapUnit([0; 2]); units];
+        // The `HeapUnit` backing guarantees a 16-aligned base (Rust
+        // aligns `Vec<T>` to `align_of::<T>`); the assert documents the
+        // 1.3 `shmem_malloc` alignment contract's premise.
+        debug_assert_eq!(region.as_ptr() as usize % crate::symheap::HEAP_ALIGNMENT, 0);
         // SAFETY: the slice covers exactly the initialized `region`
         // allocation (capacity bytes) for the lifetime of the heap —
         // the `Mr` and the `Vec` live together in `FiHeap` (`mr`

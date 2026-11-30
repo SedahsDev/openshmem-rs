@@ -602,6 +602,29 @@ fn exit_event_status(code: i32) -> Option<i32> {
     (0..=255).contains(&offset).then_some(offset)
 }
 
+#[cfg(test)]
+mod exit_event_tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes_round_trip_and_reject_foreign_values() {
+        for status in [0, 1, 3, 127, 255] {
+            assert_eq!(exit_event_status(EXIT_EVENT_BASE + status), Some(status));
+        }
+        // One past the family, and the negative direction: foreign codes
+        // must decode to None (the handler passes them through instead
+        // of exiting).
+        assert_eq!(exit_event_status(EXIT_EVENT_BASE + 256), None);
+        assert_eq!(exit_event_status(EXIT_EVENT_BASE - 1), None);
+        // The base itself is a valid "status 0" notification.
+        assert_eq!(exit_event_status(EXIT_EVENT_BASE), Some(0));
+        // Standard PMIx error codes must not be mistaken for exits.
+        for foreign in [-1, -205, -9999, -13579] {
+            assert_eq!(exit_event_status(foreign), None, "{foreign}");
+        }
+    }
+}
+
 /// The exit-event handler, registered on every PE at init and run on
 /// PMIx's progress thread.
 ///

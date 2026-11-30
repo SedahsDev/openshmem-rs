@@ -177,6 +177,10 @@ impl ProgressThread {
                     }
                 }));
                 if result.is_err() {
+                    // `abort` (unlike `exit`) does not flush stdio
+                    // buffers — deliberate: the library is in an
+                    // unknown state, and the message above is already
+                    // on stderr (unbuffered).
                     eprintln!("openshmem: the progress thread panicked; aborting the process");
                     std::process::abort();
                 }
