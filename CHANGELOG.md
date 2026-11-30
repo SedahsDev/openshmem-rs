@@ -8,6 +8,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Opt-in dedicated progress thread: the `progress-thread` feature (#61, NOT
+  the default).** It closes OpenSHMEM 1.3 §Execution Model *Progress of
+  OpenSHMEM Operations* on transports without hardware one-sided offload
+  (UCX `tcp`). In the default build such a transport serves peers only
+  while the target is inside a library call, so a compute-bound target
+  stalls a peer's quiet. **That non-conformance is now documented** in the
+  README and `openshmem-c/README.md`. Offload transports (UCX sm/cma,
+  rc/dc) conform in every build.
+  - Under the feature, the UCX worker is created `ThreadMode::Serialized`
+    and stored behind ucx-rs's `MtWorker` mutex, wrapped in a private
+    `LockedWorker` that keeps `UcxTransport` and the nb request handles
+    `!Send + !Sync`. Every backend ucp call already runs inside the
+    worker's `with` closure, so the application thread and the progress
+    thread serialize on that one lock.
+  - `init` spawns one `openshmem-progress` thread per PE once all
+    endpoints exist. It runs `ucp_worker_progress` every
+    `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs (default 100; `0` = yield-spin).
+    `finalize` stops and joins it at the start of the committed teardown,
+    before any endpoint, rkey, registration or worker release; a refused
+    finalize leaves it running. `OPENSHMEM_RS_PROGRESS_THREAD=0` disables
+    the thread at runtime in a feature build, and a malformed interval
+    fails `init`.
+  - The default build is unchanged: the Single-mode `StWorker`, with zero
+    locks on the hot path.
+  - `progress-thread` + `libfabric` is a `compile_error!` for now:
+    libfabric-rs has no FI_THREAD_SAFE threading hint or `Send` progress
+    handle yet.
+  - `openshmem-c` forwards the feature. `tests-c/passive_progress.c` and
+    `tools/progress_matrix.sh` are the evidence: PE 0 spins on a local
+    flag with no library calls while its peers put and quiet.
+
 - **The OpenSHMEM 1.3 C API, phase 0 (`openshmem-c`, #52; tracking #51).**
   The repo is now a cargo workspace (the root package stays the default
   member, so root `cargo build`/`test` are unchanged). The new

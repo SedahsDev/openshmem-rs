@@ -11,6 +11,46 @@ Conformance* section allows a C-only claim when it is documented.
 Progress is tracked in #51. Until `spec/expected-missing.txt` is empty, the
 library implements only part of 1.3 (see the symbol audit below).
 
+## Conformance and progress (read this)
+
+OpenSHMEM 1.3 §Execution Model, *Progress of OpenSHMEM Operations*, has
+one requirement this library meets only under certain conditions. A PE
+that is **computing and makes no OpenSHMEM calls** must still let its peers
+complete puts, gets, AMOs and collectives that target it.
+
+- **Transports with hardware or kernel one-sided offload** conform in the
+  default build: UCX sm/cma, rc/dc (InfiniBand/RoCE), and later libfabric
+  CXI (Slingshot) and verbs. The NIC or kernel serves remote RMA without
+  the target's help.
+- **Transports without offload are NOT 1.3-conformant in the default
+  build.** Examples are UCX `tcp` (RMA emulated over active messages) and
+  libfabric `tcp;ofi_rxm` (manual progress). On these, a target makes
+  progress only while it is inside a library call. Every blocking routine
+  (quiet, barrier, waits) drives progress while it waits, so programs that
+  synchronize through the library work. A target that computes without
+  calling the library, however, stalls a peer's `shmem_quiet` until its
+  next call, and it never sees data that arrives while it spins on a plain
+  load.
+- **The opt-in progress thread makes the no-offload case conformant.**
+  Build with `--features progress-thread` (UCX transport only for now).
+  Each PE gets a background thread that progresses the UCX worker every
+  `OPENSHMEM_RS_PROGRESS_INTERVAL_US` microseconds (default 100; `0` spins
+  with `yield`). `OPENSHMEM_RS_PROGRESS_THREAD=0` switches the thread off
+  at runtime in such a build.
+- **The progress thread is not the default** because the UCX worker then
+  runs in `ThreadMode::Serialized` behind a mutex: every RMA/AMO/quiet
+  takes that lock, and the thread contends for it. The default build keeps
+  the lock-free single-thread hot path. In practice, production systems
+  have offload and programs synchronize through the library, so this
+  option is for the rare case that needs it.
+- **libfabric:** `progress-thread` + `libfabric` is a compile error for
+  now. libfabric-rs does not yet expose the FI_THREAD_SAFE threading hint
+  or a thread-safe progress handle.
+
+`tools/progress_matrix.sh` demonstrates all of the above with
+`tests-c/passive_progress.c`. In that test PE 0 spins on a local flag with
+no library calls while its peers put data and quiet.
+
 ## Build
 
 ```sh
@@ -20,7 +60,8 @@ cargo build -p openshmem-c --release \
 ```
 
 The transport is a compile-time choice, the same option the core crate
-offers. Pick exactly one.
+offers. Pick exactly one. For the opt-in passive-progress thread, add
+`--features progress-thread` (UCX only; see *Conformance and progress*).
 
 ## Compile and run a C program
 

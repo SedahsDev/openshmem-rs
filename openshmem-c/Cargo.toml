@@ -28,3 +28,7 @@ shmem = { package = "openshmem", path = "..", default-features = false }
 default = ["ucx"]
 ucx = ["shmem/ucx"]
 libfabric = ["shmem/libfabric"]
+# Opt-in dedicated progress thread (#61, NOT the default; UCX only). Needed
+# for OpenSHMEM 1.3 passive progress on transports WITHOUT hardware
+# one-sided offload (e.g. UCX tcp); see README "Conformance and progress".
+progress-thread = ["shmem/progress-thread"]

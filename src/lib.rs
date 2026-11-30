@@ -50,6 +50,20 @@
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
+//! ### Passive-target progress and the `progress-thread` feature
+//!
+//! The guarantee above covers PEs that are *inside* a library call.
+//! OpenSHMEM 1.3 §Execution Model ("Progress of OpenSHMEM Operations") also
+//! requires that peers can complete communication with a PE that is
+//! computing and makes **no** library calls. With hardware or kernel
+//! one-sided offload (UCX sm/cma, rc/dc) the default build meets that. On
+//! a transport **without** offload (UCX `tcp`, libfabric `tcp;ofi_rxm`)
+//! **the default build does not conform**: a compute-bound target serves
+//! nothing until its next library call. The opt-in `progress-thread`
+//! feature (UCX only, NOT the default) adds a per-PE background progress
+//! thread that closes this gap, at the cost described in the lock
+//! inventory below.
+//!
 //! ## Lock inventory (post-init)
 //!
 //! After [`init::init`], the per-operation path takes **ZERO locks**: the
@@ -61,6 +75,13 @@
 //! `init`/`finalize` and the heap-mutating allocation calls; posted AMOs
 //! are `ucp_atomic_post` calls with no shared state of their own, while
 //! the nb-request teardown ledger is a lock-free atomic counter.
+//!
+//! **Under the opt-in `progress-thread` feature** the worker runs
+//! `ThreadMode::Serialized` behind ucx-rs's `MtWorker` mutex instead: every
+//! RMA/AMO/quiet takes that one lock, and so does the crate's progress
+//! thread every `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs. The application
+//! threading contract below is unchanged in that build; the progress thread
+//! is internal and touches only the worker.
 //!
 //! ## Threading contract (SHMEM_THREAD_SINGLE semantics)
 //!
@@ -116,6 +137,14 @@ compile_error!(
      component — build with the default `ucx` feature to use collectives"
 );
 
+#[cfg(all(feature = "progress-thread", feature = "libfabric"))]
+compile_error!(
+    "the `progress-thread` feature is not supported on the `libfabric` \
+     transport yet: libfabric-rs exposes no FI_THREAD_SAFE threading hint \
+     or Send progress handle to drive a background thread with — build the \
+     progress thread with the default `ucx` transport"
+);
+
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
@@ -123,6 +152,8 @@ pub mod coll;
 pub mod device;
 pub mod error;
 pub mod init;
+#[cfg(feature = "progress-thread")]
+mod progress;
 pub mod rma;
 pub mod symheap;
 pub mod transport;
