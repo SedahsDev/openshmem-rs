@@ -65,5 +65,14 @@ collectives = ["dep:ucc"]
 # default build surface unchanged while letting device-aware consumers
 # (osu's cuda-runtime provider) compile against this crate alone.
 device = []
+# Opt-in dedicated progress thread (#61) — NOT the default. Without
+# hardware one-sided offload (UCX tcp, libfabric tcp;ofi_rxm), a PE that
+# computes without calling the library gives its peers no progress, which
+# OpenSHMEM 1.3 §Execution Model "Progress of OpenSHMEM Operations" does
+# not allow; this feature closes that gap with a background thread at the
+# cost of one worker mutex per operation. UCX transport only for now
+# (src/lib.rs raises a compile_error! with libfabric). Offload transports
+# (UCX sm/cma, rc/dc; libfabric CXI/verbs) conform without it.
+progress-thread = []
 
 [dev-dependencies]

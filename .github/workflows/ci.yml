@@ -141,12 +141,26 @@ jobs:
         run: cargo build -p openshmem-c --release
       - name: "C API: symbol audit vs the 1.3 inventory"
         run: python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
-      - name: "C API: examples compile and link via oshcc"
+      - name: "C API: examples and tests-c compile and link via oshcc"
         shell: bash -eo pipefail {0}
         run: |
-          for src in openshmem-c/examples/*.c; do
+          for src in openshmem-c/examples/*.c openshmem-c/tests-c/*.c; do
             openshmem-c/bin/oshcc -std=c11 -Wall -Wextra -Werror -O2 -o "/tmp/$(basename "$src" .c)" "$src"
           done
+
+      # ── Opt-in progress thread (#61, not the default) ──
+      - name: "progress-thread: clippy"
+        run: cargo clippy --all-targets --features progress-thread -- -D warnings
+      - name: "progress-thread: test (lib)"
+        run: cargo test --lib --features progress-thread
+      - name: "progress-thread: C API clippy + build + audit"
+        shell: bash -eo pipefail {0}
+        run: |
+          cargo clippy -p openshmem-c --all-targets --features progress-thread -- -D warnings
+          CARGO_TARGET_DIR=target-pt cargo build -p openshmem-c --release --features progress-thread
+          python3 openshmem-c/tools/symbol_audit.py target-pt/release/libopenshmem.so
+          OSHMEM_LIBDIR=$PWD/target-pt/release openshmem-c/bin/oshcc -std=c11 -Wall -Wextra -Werror -O2 \
+            -o /tmp/passive_progress openshmem-c/tests-c/passive_progress.c
 
   collectives:
     name: test --features collectives against UCC 1.9.0 built from source
@@ -378,6 +392,17 @@ jobs:
           grep -q "no transport backend selected" /tmp/gate_none.log
           echo "gate fired as expected"
 
+      - name: "Feature gate: progress-thread+libfabric must fail"
+        shell: bash -eo pipefail {0}
+        run: |
+          set +e
+          cargo check --lib --no-default-features --features libfabric,progress-thread > /tmp/gate_pt.log 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ] || { echo "gate did NOT fire"; exit 1; }
+          grep -q "progress-thread.*not supported on the.*libfabric" /tmp/gate_pt.log
+          echo "gate fired as expected"
+
       - name: "Feature gate: collectives+libfabric must fail"
         shell: bash -eo pipefail {0}
         run: |
@@ -417,6 +442,6 @@ jobs:
       - name: "C API: examples compile and link via oshcc (libfabric)"
         shell: bash -eo pipefail {0}
         run: |
-          for src in openshmem-c/examples/*.c; do
+          for src in openshmem-c/examples/*.c openshmem-c/tests-c/*.c; do
             openshmem-c/bin/oshcc -std=c11 -Wall -Wextra -Werror -O2 -o "/tmp/$(basename "$src" .c)" "$src"
           done

@@ -22,7 +22,17 @@ use ucx_sys::context;
 use ucx_sys::context::Context;
 use ucx_sys::ep;
 use ucx_sys::ep::Ep;
-use ucx_sys::worker::{RemoteWorkerAddress, StWorker};
+use ucx_sys::worker::RemoteWorkerAddress;
+// The worker handle the backend stores (and its nb request handles
+// co-own): the lock-free `ThreadMode::Single` `StWorker` by default; under
+// the opt-in `progress-thread` feature (#61) the Serialized-mode,
+// mutex-backed `LockedWorker` so the dedicated progress thread can share
+// the worker. Both expose the same `with`/`fence`/`create_ep`/`clone`
+// surface, so no call site below changes.
+#[cfg(feature = "progress-thread")]
+use self::locked::LockedWorker as WorkerHandle;
+#[cfg(not(feature = "progress-thread"))]
+use ucx_sys::worker::StWorker as WorkerHandle;
 use ucx_sys::{Completion, RequestParamBuilder};
 
 use crate::error::{Error, Result};
@@ -43,6 +53,77 @@ const UCP_MEM_MAP_ALLOCATE: u32 = 2;
 /// transports without RDMA registration, via sysv/posix.
 const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
 
+/// The thread mode the worker is created in: `Single` (no UCX-internal
+/// locking, the lock-free default) or, under `progress-thread`,
+/// `Serialized` — two threads (the application thread and the progress
+/// thread) use the worker, one at a time under `LockedWorker`'s mutex.
+#[cfg(not(feature = "progress-thread"))]
+const WORKER_THREAD_MODE: ucx_sys::ThreadMode = ucx_sys::ThreadMode::Single;
+#[cfg(feature = "progress-thread")]
+const WORKER_THREAD_MODE: ucx_sys::ThreadMode = ucx_sys::ThreadMode::Serialized;
+
+/// The `progress-thread` worker handle (#61).
+#[cfg(feature = "progress-thread")]
+mod locked {
+    use std::marker::PhantomData;
+
+    use ucx_sys::Status;
+    use ucx_sys::ep::{Ep, Params};
+    use ucx_sys::worker::{MtWorker, Worker};
+
+    /// ucx-rs's Serialized-mode `MtWorker` (one mutex around the worker)
+    /// behind the `StWorker`-shaped surface the backend calls, so the
+    /// backend's every `with` closure takes the same lock the progress
+    /// thread's `progress()` takes.
+    ///
+    /// `MtWorker` itself is `Send + Sync` (ucx-rs's audited impls); this
+    /// wrapper is deliberately `!Send + !Sync` (the `PhantomData<*const
+    /// ()>` marker) so that turning the feature on does NOT change the
+    /// auto traits of `UcxTransport` or the nb request handles: the
+    /// application-facing contract stays SHMEM_THREAD_SINGLE. The only
+    /// cross-thread handle is the one [`Self::progress_handle`] gives the
+    /// crate's own progress thread.
+    #[derive(Debug, Clone)]
+    pub(crate) struct LockedWorker {
+        inner: MtWorker,
+        _single_thread: PhantomData<*const ()>,
+    }
+
+    impl LockedWorker {
+        /// Wrap a worker; ucx-rs refuses a worker whose GRANTED mode is
+        /// not Serialized/Multi.
+        pub(crate) fn new(worker: Worker) -> Result<Self, Status> {
+            Ok(Self {
+                inner: MtWorker::new(worker)?,
+                _single_thread: PhantomData,
+            })
+        }
+
+        /// Run `operation` with the worker locked.
+        pub(crate) fn with<F, T>(&self, operation: F) -> T
+        where
+            F: FnOnce(&Worker) -> T,
+        {
+            self.inner.with_worker(operation)
+        }
+
+        /// Worker-wide UCX fence, under the lock.
+        pub(crate) fn fence(&self) -> Result<(), Status> {
+            self.inner.fence()
+        }
+
+        /// Create an endpoint, under the lock.
+        pub(crate) fn create_ep(&self, params: Params<'_>) -> Result<Ep, Status> {
+            self.inner.create_ep(params)
+        }
+
+        /// The `Send` clone the progress thread drives.
+        pub(crate) fn progress_handle(&self) -> MtWorker {
+            self.inner.clone()
+        }
+    }
+}
+
 /// An owned UCX context and single-thread worker for one OpenSHMEM PE.
 ///
 /// ## The single-thread contract (breaking, supersedes the #45/#47 reviews)
@@ -60,6 +141,19 @@ const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
 /// thread (licensed by the `Serialized`-mode worker mutex) is SUPERSEDED:
 /// under Single mode there is no mutex, and cross-thread request access is
 /// UB.
+///
+/// ## Under the opt-in `progress-thread` feature (#61)
+///
+/// Everything above describes the default build. With `progress-thread`
+/// the worker is created `ThreadMode::Serialized` and stored as a
+/// `LockedWorker` (ucx-rs's `MtWorker` mutex): every `with` closure —
+/// i.e. every ucp call this backend makes — runs under that lock, and the
+/// crate's dedicated progress thread (`crate::progress`) takes the same
+/// lock for its periodic `ucp_worker_progress`. That is the cost the
+/// feature buys passive-target progress with (one mutex per operation),
+/// and why it is not the default. The application-facing contract is
+/// unchanged: one application thread per PE; this type stays
+/// `!Send + !Sync` under both builds.
 ///
 /// ## Field drop order is load-bearing
 ///
@@ -87,7 +181,7 @@ const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
 /// ```
 #[derive(Debug)]
 pub struct UcxTransport {
-    worker: StWorker,
+    worker: WorkerHandle,
     #[allow(dead_code)]
     context: Context,
     packed_address: Vec<u8>,
@@ -138,6 +232,13 @@ impl UcxTransport {
     /// the heap registration path and the UCX-specific tests).
     pub fn context(&self) -> &context::Context {
         &self.context
+    }
+
+    /// The `Send` worker clone the dedicated progress thread drives
+    /// (`progress-thread` builds only; see [`crate::progress`]).
+    #[cfg(feature = "progress-thread")]
+    pub(crate) fn progress_handle(&self) -> ucx_sys::worker::MtWorker {
+        self.worker.progress_handle()
     }
 
     /// Create an endpoint addressed to this worker, useful for PE-0 loopback.
@@ -278,11 +379,11 @@ impl Transport for UcxTransport {
         // if UCX ever hands back anything else, construction fails here
         // instead of the hot path racing a lock that no longer exists.
         let worker_params = ucx_sys::worker::ParamsBuilder::new()
-            .thread_mode(ucx_sys::ThreadMode::Single)
+            .thread_mode(WORKER_THREAD_MODE)
             .build();
         let worker = context.worker_create(&worker_params).map_err(Error::from)?;
         let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
-        let worker = StWorker::new(worker).map_err(Error::from)?;
+        let worker = WorkerHandle::new(worker).map_err(Error::from)?;
         Ok(Self {
             context,
             worker,
@@ -341,6 +442,8 @@ impl Transport for UcxTransport {
     /// contract documented on [`UcxTransport`] (the caller — this crate's
     /// API surface — is externally serialized per PE); calling it from any
     /// thread other than the PE's owning thread is undefined behavior.
+    /// (Under the opt-in `progress-thread` feature this takes the
+    /// `LockedWorker` mutex instead — see [`UcxTransport`].)
     fn with_worker<F, T>(&self, operation: F) -> T
     where
         F: FnOnce(&ucx_sys::worker::Worker) -> T,
@@ -940,7 +1043,7 @@ pub struct UcxPutOp {
     /// The source bytes, read by UCX until the request completes.
     buffer: Vec<u8>,
     /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: StWorker,
+    worker: WorkerHandle,
 }
 
 impl PutOpHandle for UcxPutOp {
@@ -1008,7 +1111,7 @@ pub struct UcxGetOp {
     /// on completion.
     buffer: Option<Vec<u8>>,
     /// Co-owns the UCX worker; every request-handle use runs through this.
-    worker: StWorker,
+    worker: WorkerHandle,
 }
 
 impl crate::transport::GetOpHandle for UcxGetOp {
@@ -1211,7 +1314,9 @@ mod tests {
     }
 
     /// The transport must run its worker in `ThreadMode::Single` after init
-    /// (queried through the `StWorker`, which also verified it at
+    /// (`Serialized` under the opt-in `progress-thread` feature, whose
+    /// `LockedWorker` mutex replaces the single-thread contract for the
+    /// worker) — queried through the handle, which also verified it at
     /// construction): the entire zero-lock hot path — `with_worker` as a
     /// plain reference handout, no binding mutex, no UCX internal mutex —
     /// is only sound under the granted Single mode plus the crate's
@@ -1231,7 +1336,9 @@ mod tests {
             .expect("thread-mode query")
             .thread_mode
             .expect("THREAD_MODE was requested in the query mask");
-        assert_eq!(mode, ucx_sys::ThreadMode::Single);
+        // Single by default; Serialized under `progress-thread` (#61), where
+        // `LockedWorker`'s mutex is what serializes the two threads.
+        assert_eq!(mode, WORKER_THREAD_MODE);
     }
 
     /// Test scaffolding: a fully-addressed loopback peer — the endpoint

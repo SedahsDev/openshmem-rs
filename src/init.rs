@@ -76,6 +76,13 @@ pub(crate) struct ShmemState {
     // process-exit work rather than finalize work. Every destruction step
     // driven by explicit FFI calls (backend peer close, PMIx fence, PMIx
     // disconnect) still runs at finalize.
+    /// The opt-in dedicated progress thread (#61). FIRST, so even a
+    /// plain drop of the state joins the thread (dropping its worker
+    /// clone) before any endpoint, the heap registration, or the
+    /// transport is released; `finalize` also stops it explicitly at the
+    /// start of the committed teardown.
+    #[cfg(feature = "progress-thread")]
+    pub(crate) progress: Option<crate::progress::ProgressThread>,
     #[allow(dead_code)]
     pub(crate) peers: BTreeMap<u32, Arc<PeerConnection<Backend>>>,
     pub(crate) heap: SymHeap,
@@ -271,6 +278,10 @@ pub fn init() -> Result<()> {
     if state.is_some() {
         return Err(Error::AlreadyInitialized);
     }
+    // Parse the progress-thread configuration before anything is
+    // connected, so a malformed value fails init with nothing to unwind.
+    #[cfg(feature = "progress-thread")]
+    let progress_config = crate::progress::Config::from_env()?;
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
@@ -330,7 +341,26 @@ pub fn init() -> Result<()> {
     // SHMEM_THREAD_SINGLE contract.
     #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
+    // The opt-in progress thread (#61) starts once every endpoint exists:
+    // from here on a compute-bound PE still serves its peers' RMA.
+    #[cfg(feature = "progress-thread")]
+    let progress = if progress_config.enabled {
+        match crate::progress::ProgressThread::spawn(
+            transport.progress_handle(),
+            progress_config.interval,
+        ) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                let _ = client.disconnect(None);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     *state = Some(ShmemState {
+        #[cfg(feature = "progress-thread")]
+        progress,
         peers,
         heap,
         transport,
@@ -659,6 +689,14 @@ pub fn finalize() -> Result<()> {
     // hazard step 1 exists to prevent cannot occur. Steps 2-4 run
     // unchanged through the state's own handles.
     let mut shmem_state = shmem_state;
+    // Committed teardown starts here: stop and join the progress thread
+    // (#61) FIRST, so its worker clone is gone and no background
+    // `ucp_worker_progress` runs while endpoints close and resources are
+    // released. (The refusal path above leaves it running.)
+    #[cfg(feature = "progress-thread")]
+    if let Some(mut thread) = shmem_state.progress.take() {
+        thread.stop();
+    }
     // UCC holds this worker's endpoint handles (team ep params) — its
     // runtime must die before the connections close.
     #[cfg(feature = "collectives")]

@@ -35,6 +35,13 @@ target is OpenSHMEM 1.3 C-language conformance (no Fortran). Progress is
 tracked in #51, and the symbol audit currently reports 19/226 routines.
 See [`openshmem-c/README.md`](openshmem-c/README.md).
 
+**Progress.** Without hardware one-sided offload (e.g. UCX `tcp`), the
+default build does **not** conform to OpenSHMEM 1.3 §Progress: a PE that
+computes without calling the library does not serve its peers. The opt-in
+`progress-thread` feature adds a per-PE progress thread that fixes this,
+at the cost of a worker mutex per operation. It is UCX only and **not the
+default**. Offload transports (UCX sm/cma, rc/dc) conform without it.
+
 ## Native libraries
 
 The crate requires native PMIx (>= 5.0 for the base API) and, per the
