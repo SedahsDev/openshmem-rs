@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_realloc` / `shmem_align` (+ deprecated `shrealloc` /
+  `shmemalign`) and the symmetric-allocator determinism contract (#70).**
+  The core heap gains `SymHeap::realloc` (shrink in place, grow in place
+  when the following free range covers the growth, else move + copy;
+  unchanged on failure) and `SymHeap::align` (power-of-two alignment,
+  honored at one common offset on every PE up to the job-wide heap-base
+  congruence agreed at init), plus `symheap::realloc` / `symheap::align`.
+  Capacity exhaustion is now its own `Error::HeapExhausted` (BREAKING: was
+  `Error::Usage("symmetric heap exhausted")`; oversized requests too), and
+  the C allocation routines map ONLY that to NULL — every other core error
+  (e.g. a poisoned lock, a foreign pointer) is fatal instead of a
+  local-only NULL. The `symheap` module docs state the determinism
+  invariant; `realloc_align.c` (smoke) and
+  `symheap::tests::dvm_allocator_offsets_are_identical_on_every_pe` check
+  it across PEs.
+
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code
