@@ -364,10 +364,11 @@ Tag v1.4.0 and later target 1.4.
 - **Pinned and inspected.** The GitHub tag archive is downloaded once
   into `SOS_CACHE` (default `~/.cache/openshmem-rs/sos-v1.3.5`). Its
   sha256, and the commit id `git archive` embedded in it, are checked on
-  every run. Nothing in the archive is executed: SOS's
-  `autogen.sh`/`configure`/`make` never run. Only the `test/unit/` files
-  are extracted. `tools/sos_tests.tsv` must list exactly those files,
-  each with the sha256 of the inspected bytes, or nothing is built.
+  every run (`git` must be on `PATH`, or the run stops). Nothing in the
+  archive is executed: SOS's `autogen.sh`/`configure`/`make` never run.
+  Only the `test/unit/` files are extracted. `tools/sos_tests.tsv` must
+  list exactly those files, each with the sha256 of the inspected bytes,
+  or nothing is built.
 - **Selection.** The 66 in-scope rows are the C tests that use only the
   1.3 API. Each row gives a PE-count rule (`2+`, or exactly `2` for the
   two tests that test nothing at other counts), a timeout, the expected
@@ -387,8 +388,14 @@ Tag v1.4.0 and later target 1.4.
   does a listed test that passes. A stage of `flaky` marks a failure
   that only some launches hit. Such a test is launched `FLAKY_RUNS`
   (default 5) times per np, and its entry goes stale only when every
-  launch passes. Run and flaky entries are conformance bugs, not missing
-  routines.
+  launch passes. Trust a flaky STALE only at the default np set
+  (`2 3 4`): a single-np run can pass every launch by chance. Run and
+  flaky entries are conformance bugs, not missing routines, and each
+  names its issue (`shmemalign`: #101). A stage mismatch is only a NOTE,
+  and a `link` entry that still fails to link for other symbols is not
+  even that, so read the `LDFAIL` line when a slice lands. A malformed
+  table row or list entry (duplicate name, unknown stage, missing
+  reason) stops the run with exit 2.
 - **Environment.** `OUT` sets the work directory (default
   `${TMPDIR:-/tmp}/oshmem-c-sos-tests`). `SOS_TARBALL` uses an
   already-downloaded archive, which is verified the same way.

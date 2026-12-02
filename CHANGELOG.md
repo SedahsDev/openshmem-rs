@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   tests pass at np 2/3/4 and 58 fail to link for routines that later
   slices add. `shmemalign` is a flaky conformance failure:
   `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
-  congruent modulo the alignment.
+  congruent modulo the alignment (#101).
 - **One atomic domain: every AMO, self-targeted included, goes through
   the transport (#72).** The decision is now enforced and tested: a
   lexical source lint (`amo_guard`, run by `cargo test --lib`) fails on

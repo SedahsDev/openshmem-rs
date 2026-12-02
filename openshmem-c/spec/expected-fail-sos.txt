@@ -7,15 +7,20 @@
 # Format: <test>  <stage>  <reason>
 #   stage = compile | link | run | flaky: where the test fails today. A listed
 #   test that starts failing at a different stage is reported as a NOTE
-#   (update the stage and reason), not a failure.
+#   (update the stage and reason), not a failure. A `link` entry whose test
+#   still fails to link, but for different symbols, is not even a NOTE: the
+#   LDFAIL line of the run lists every missing symbol, so read it (not only
+#   the summary) when a slice lands.
 #   flaky = the run fails on some launches only (the cause is named in the
 #   reason); sos_tests.sh launches it FLAKY_RUNS (default 5) times per np and
-#   reports it STALE only when every launch passes.
+#   reports it STALE only when every launch passes. Trust a flaky STALE only at
+#   the default np set (2 3 4): a single-np run can pass every launch by chance.
 #   Reasons name the missing routines (the link log lists all of them) and the
-#   slice that adds them; run/flaky reasons name the candidate issue.
+#   slice that adds them; run/flaky reasons name the issue filed for the bug.
+#   A duplicate name, an unknown stage or a missing reason stops the run.
 
-# --- conformance bugs (not a missing routine): candidate issues listed in the #83 PR
-shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the PEs' ASLR-placed heap bases are not congruent modulo 2^k (seen for 2^23 with 64 MiB free; §shmem_malloc: NULL only when the space cannot be allocated)
+# --- conformance bugs (not a missing routine), each filed as an issue
+shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the PEs' ASLR-placed heap bases are not congruent modulo 2^k, seen for 2^23 with 64 MiB free (#101; §shmem_malloc: shmem_align allocates a block with the requested alignment)
 
 # --- routines libopenshmem does not export yet
 accessible_ping        link   shmem_pe_accessible (#76)
@@ -55,6 +60,7 @@ iput_short             link   shmem_short_iput (#78)
 max_reduction          link   shmem_long_max_to_all (#82)
 micro_unit_shmem       link   shmem_int_g, shmem_int_p (#71); shmem_int_add +5 more (#73)
 nop_collectives        link   shmem_broadcast32 +5 more (#80); shmem_alltoall32 +3 more (#81); shmem_int_and_to_all +6 more (#82)
+# ns never reads the swapped value: its pass shows only that shmem_long_swap returns, not swap conformance (#73)
 ns                     link   shmem_long_swap (#73)
 pi                     link   shmem_longlong_get (#71)
 ping                   link   shmem_long_put (#71)
@@ -62,6 +68,7 @@ pingpong-short         link   shmem_short_put (#71); shmem_pe_accessible (#76)
 pingpong               link   shmem_long_put (#71); shmem_pe_accessible (#76)
 put1                   link   shmem_long_put (#71)
 put_nbi                link   shmem_int_inc (#73); shmem_long_put_nbi (#77)
+# reduce_active_set sets max_psync twice and never min_psync: harmless (SHMEM_SYNC_VALUE is 0, the array is in BSS); noted for #82
 reduce_active_set      link   shmem_long_max_to_all, shmem_long_min_to_all (#82)
 rma_coverage           link   shmem_char_g +31 more (#71); shmem_char_get_nbi +15 more (#77); shmem_char_iget +15 more (#78)
 self_collectives       link   shmem_broadcast32 +5 more (#80); shmem_alltoall32 +3 more (#81); shmem_int_and_to_all +6 more (#82)

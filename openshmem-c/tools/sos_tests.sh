@@ -43,6 +43,11 @@
 # An entry whose stage is `flaky` (a run that fails on some launches only, the
 # cause named in its reason) is launched FLAKY_RUNS (default 5) times per np: it
 # is an expected failure while any launch fails and STALE when all of them pass.
+# A flaky STALE is evidence only at the default np set (2 3 4, i.e. FLAKY_RUNS
+# launches at each of three counts); a single-np run can pass every launch by
+# chance, so rerun at the default nps before deleting the entry.
+# A malformed table row or expected-fail entry (bad nps/timeout/rc, missing
+# fail_re or reason, unknown stage, duplicate name) stops the run (exit 2).
 # Out-of-scope rows (C++, Fortran, shmemx extensions, 1.4+ features,
 # non-conforming usage) are sha256-verified but never extracted for building.
 #
@@ -92,11 +97,12 @@ if [ "$got" != "$tar_sha256" ]; then
     echo "FAIL: $tarball sha256 $got does not match the pinned $tar_sha256; refusing to extract"
     exit 2
 fi
-if command -v git > /dev/null; then
-    id=$(gzip -dc "$tarball" | git get-tar-commit-id 2>/dev/null)
-    if [ "$id" != "$commit" ]; then
-        echo "FAIL: $tarball was archived from commit '${id:-?}', not $commit"; exit 2
-    fi
+if ! command -v git > /dev/null; then
+    echo "FAIL: git is required to check the commit id $tarball was archived from"; exit 2
+fi
+id=$(gzip -dc "$tarball" | git get-tar-commit-id 2>/dev/null)
+if [ "$id" != "$commit" ]; then
+    echo "FAIL: $tarball was archived from commit '${id:-?}', not $commit"; exit 2
 fi
 echo "sos: $tag @ ${commit:0:7} ($tarball, sha256 verified)"
 
@@ -110,10 +116,15 @@ while read -r file sum rule rest; do
     fi
     in_table[$file]=1 sum_of[$file]=$sum
     if [ "$rule" = out ]; then
+        [ -n "$rest" ] || { echo "FAIL: tools/sos_tests.tsv out-of-scope row $file gives no reason"; exit 2; }
         scope[$file]=out
         continue
     fi
     read -r tmo rc fre _ <<< "$rest"
+    if ! [[ $rule =~ ^[1-9][0-9]*\+?$ && $tmo =~ ^[1-9][0-9]*$ && $rc =~ ^[0-9]+$ && -n $fre ]]; then
+        echo "FAIL: tools/sos_tests.tsv row $file: want <nps N or N+> <timeout s> <rc> <fail_re or ->, got '$rule $rest'"
+        exit 2
+    fi
     case $file in *.c) ;; *) echo "FAIL: in-scope row $file is not a C file"; exit 2 ;; esac
     scope[$file]=in
     names+=("${file%.c}") files+=("$file") rules+=("$rule") timeouts+=("$tmo")
@@ -160,6 +171,14 @@ echo "dialect: __STDC_VERSION__=${stdc}L"
 declare -A xstage xreason
 while read -r name stage reason; do
     case $name in ''|'#'*) continue ;; esac
+    if [ -n "${xstage[$name]:-}" ]; then
+        echo "FAIL: $xfail_file lists '$name' twice"; exit 2
+    fi
+    case $stage in
+        compile|link|run|flaky) ;;
+        *) echo "FAIL: $xfail_file entry '$name' has stage '$stage' (want compile, link, run or flaky)"; exit 2 ;;
+    esac
+    [ -n "$reason" ] || { echo "FAIL: $xfail_file entry '$name' gives no reason"; exit 2; }
     xstage[$name]=$stage
     xreason[$name]=$reason   # only whole-line comments: reasons cite "#NN"
 done < "$xfail_file"

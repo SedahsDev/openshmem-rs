@@ -23,7 +23,7 @@
 # and Conformance: extension-, 1.4+-, C++- and Fortran-only tests are out).
 #
 # The selection was made by reading every in-scope source in full (inspection
-# notes: PR #83 body / reports): besides SHMEM they call only libc (stdio,
+# notes: PR #99 body, for issue #83): besides SHMEM they call only libc (stdio,
 # stdlib, string, getopt, sscanf/strtol/atoi, rand/srand, gettimeofday, fabs,
 # assert) and getenv("MAKELEVEL") to silence progress prints. No file, network,
 # exec/fork/system, signal or inline-asm use.
