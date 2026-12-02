@@ -353,13 +353,18 @@ impl Transport for UcxTransport {
     /// lock-free handle that verifies the granted mode); all access is then
     /// governed by the single-thread contract on [`UcxTransport`].
     ///
-    /// `Amo64` is required for the `atomic_*`/`atomic_fetch` surface: UCX 1.20
-    /// rejects `ucp_atomic_*` calls issued on a context that was not created
-    /// with the AMO feature bit, so omitting it would make every typed AMO
-    /// fail at runtime even on AMO-capable transports (`ib`/`rc`,
-    /// `rc_verbs`).
+    /// `Amo64` and `Amo32` are required for the `atomic_*`/`atomic_fetch`
+    /// surface at its two widths: UCX 1.20 rejects a `ucp_atomic_*` call
+    /// whose operand width the context was not created with
+    /// (`UCS_ERR_INVALID_PARAM` — every 32-bit AMO failed that way while
+    /// only `Amo64` was requested, #72), so omitting either bit makes that
+    /// width's typed AMOs fail at runtime even on AMO-capable transports
+    /// (`ib`/`rc`, `rc_verbs`).
     fn new(estimated_num_eps: usize) -> Result<Self> {
-        let features = context::Flags::Tag | context::Flags::Rma | context::Flags::Amo64;
+        let features = context::Flags::Tag
+            | context::Flags::Rma
+            | context::Flags::Amo32
+            | context::Flags::Amo64;
         let mut params_builder = context::ParamsBuilder::new();
         params_builder
             .features(features)
