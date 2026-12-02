@@ -145,6 +145,13 @@ The audit fails on any of these:
   handler on each PE exits cleanly with the caller's status — stdio
   flushed, `atexit` handlers run), then falls back to the runtime's
   abort path for any PE the event did not reach.
+- **`shmem_*_wait` / `shmem_*_wait_until`** poll `ivar` with an atomic
+  acquire load and drive one transport progress round per poll (one
+  worker-lock acquisition per poll under `progress-thread`), so a waiting
+  PE keeps serving its peers. `ivar` is polled in place (heap or static).
+  Whether a peer's ivar-sized put can be observed half-applied depends on
+  the writer's transport: see the core `sync` module docs (§shmem_wait
+  implementation notes).
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 

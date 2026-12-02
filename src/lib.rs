@@ -44,9 +44,12 @@
 //!   drain),
 //! - the non-blocking request handles' `test`/`wait` methods drive the
 //!   backend's progress on every poll (a poll never starves the
-//!   transport), and
+//!   transport),
 //! - the UCC collective wait/test paths drive `ucc_context_progress`
-//!   between polls.
+//!   between polls, and
+//! - the point-to-point waits ([`sync::wait_until`], [`sync::wait`]) run
+//!   one transport progress round per poll through the shared
+//!   [`sync::progress_until`] loop.
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
@@ -156,4 +159,5 @@ pub mod init;
 mod progress;
 pub mod rma;
 pub mod symheap;
+pub mod sync;
 pub mod transport;

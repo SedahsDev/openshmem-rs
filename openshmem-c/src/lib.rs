@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shmem::error::Error;
 
+mod wait;
+
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
 const VENDOR_STRING: &[u8] = b"openshmem-rs\0";
 /// `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION`.
