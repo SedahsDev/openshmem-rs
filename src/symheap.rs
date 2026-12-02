@@ -544,8 +544,10 @@ impl SymHeap {
         }
     }
 
-    /// The free list as `(offset, len)` pairs (test introspection).
-    #[cfg(test)]
+    /// The free list as `(offset, len)` pairs (test introspection). Gated
+    /// like [`Self::local_ptr`]: its only callers are the allocator tests,
+    /// which construct a heap on the UCX backend.
+    #[cfg(all(test, feature = "ucx"))]
     fn free_ranges(&self) -> Vec<(usize, usize)> {
         self.free.iter().map(|b| (b.start, b.len)).collect()
     }
