@@ -221,7 +221,13 @@ impl CollState {
         // snapshot is published (`finalize` unpublishes before it
         // releases the heap; the single-thread contract rules out a
         // collective racing `finalize`). Peers write it only through the
-        // transport, and this PE reads it only through this atomic.
+        // transport. A signal slot is read only through this atomic; a
+        // scratch slot is also read as plain bytes, when `allgather`
+        // forwards it (`std::slice::from_raw_parts` there), but only after
+        // the `wait` that observed the delivering put's signal, and never
+        // while a put to the same slot can be in flight (each slot is
+        // delivered once per call; see the scratch argument in the module
+        // docs). The application thread sequences both accesses.
         unsafe { AtomicU64::from_ptr(address as *mut u64) }
     }
 }
@@ -853,7 +859,10 @@ mod tests {
     /// calls, each into its own `dest` region pre-filled with a sentinel.
     /// Every member checks its `dest` right after each call returns (the
     /// "dest complete on return" contract): the broadcast root's `dest` is
-    /// still all sentinel, every other member's holds the root's data,
+    /// still all sentinel, every other member's holds the root's data
+    /// (each member's `source` is its own pattern, so forwarding the
+    /// wrong buffer fails; a non-root forwards only in a set of four or
+    /// more members, here np4's full set),
     /// and the collects hold every member's pattern at its member-order
     /// offset with the sentinel intact past the end. The `dest` regions
     /// are refilled only between `barrier_all`s (the §shmem_broadcast
@@ -895,11 +904,15 @@ mod tests {
 
                 // broadcast: the root rotates over the members (so it is
                 // != 0 on most steps of a set with more than one member);
-                // 8 * k + 4 bytes keeps 32-bit granularity.
+                // 8 * k + 4 bytes keeps 32-bit granularity. Every member
+                // passes its OWN pattern as `source`, so a non-root that
+                // forwarded its `source` instead of its `dest`, or bytes
+                // from the wrong member, fails the check.
                 let root = (step + 1) % size;
                 let len = 8 * (step % 4) + 4;
+                let mine = dvm_pattern(step, me, len);
                 let data = dvm_pattern(step, set.member(root), len);
-                broadcast(dests + at(0), &data, root, start, log, size).expect("broadcast");
+                broadcast(dests + at(0), &mine, root, start, log, size).expect("broadcast");
                 let observed = dvm_read(unsafe { dests_local.add(at(0)) }, len + 8);
                 let expected: Vec<u8> = if index == root {
                     vec![SENTINEL; len + 8]
