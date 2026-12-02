@@ -611,9 +611,10 @@ mod tests {
     /// stale token.
     ///
     /// What it does NOT prove: that the barrier's own `quiet` is what made
-    /// the data visible — on UCX `putmem` already completes at the target
-    /// inside the call and sm completes posted AMOs inline, so on this
-    /// host the values would be there anyway (a mutant with the `quiet`
+    /// the data visible — UCX only promises local completion for a
+    /// blocking `putmem`, but on this host's transports the data has in
+    /// practice landed by the time it returns, and sm completes posted
+    /// AMOs inline, so the values would be there anyway (a mutant with the `quiet`
     /// removed still passes at np3, with the default TLS and with
     /// `UCX_TLS=tcp,self`); the test pins the lower-bound contract
     /// (visible by the time the barrier returns).

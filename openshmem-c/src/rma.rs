@@ -153,14 +153,15 @@ fn byte_len(routine: &str, nelems: usize, elem_size: usize) -> usize {
     })
 }
 
-/// Blocking put of `nelems` elements of `elem_size` bytes (§shmem_put).
+/// Blocking put of `nelems` elements of `elem_size` bytes (§shmem_put);
+/// also the body of `shmem_putmem` (`elem_size == 1`).
 ///
 /// # Safety
 ///
 /// `source` must be valid for `nelems * elem_size` byte reads; `dest` must
 /// be a symmetric data object whose range covers the transfer (checked by
 /// the translation: a violation terminates the job).
-unsafe fn put_elems(
+pub(crate) unsafe fn put_elems(
     routine: &str,
     dest: *mut c_void,
     source: *const c_void,
@@ -180,14 +181,15 @@ unsafe fn put_elems(
     check(routine, shmem::rma::putmem(pe, bytes, target));
 }
 
-/// Blocking get of `nelems` elements of `elem_size` bytes (§shmem_get).
+/// Blocking get of `nelems` elements of `elem_size` bytes (§shmem_get);
+/// also the body of `shmem_getmem` (`elem_size == 1`).
 ///
 /// # Safety
 ///
 /// `dest` must be valid for `nelems * elem_size` byte writes and must not
 /// overlap the symmetric range read on this PE; `source` must be a
 /// symmetric data object whose range covers the transfer (checked).
-unsafe fn get_elems(
+pub(crate) unsafe fn get_elems(
     routine: &str,
     dest: *mut c_void,
     source: *const c_void,

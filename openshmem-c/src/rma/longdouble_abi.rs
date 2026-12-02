@@ -19,9 +19,14 @@
 //!   (the argument area stays live until the caller regains control). A
 //!   `long double` result is returned in `st(0)`: the `_g` shim reserves a
 //!   16-byte slot, calls the body with its address, and loads it with
-//!   `fld tbyte` (an 80-bit load converts nothing and raises no
-//!   signalling-NaN exception, so the delivered payload is returned
-//!   verbatim).
+//!   `fld tbyte`. An `m80fp` load converts nothing, and the Intel SDM FLD
+//!   entry says its `#IA` (SNaN source) "does not occur if the source
+//!   operand is in double extended-precision floating-point format (FLD
+//!   m80fp ...)", so the 10 delivered payload bytes reach `st(0)`
+//!   unchanged, an SNaN still signalling and no invalid flag raised
+//!   (`tools/longdouble_abi_driver.c` checks an SNaN and a pseudo-NaN).
+//!   What the C caller then does with `st(0)` (arithmetic quiets an SNaN)
+//!   is the caller's, as for any `long double` return.
 //! - **AArch64 AAPCS64** (`long double` = IEEE binary128): the value is
 //!   passed and returned in `q0`; the shims spill / reload it through a
 //!   16-byte slot of their own frame (frame record first, `sp` kept

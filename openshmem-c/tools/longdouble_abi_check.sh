@@ -77,7 +77,7 @@ nm -D --defined-only "$lib/liblongdouble_abi_check.so" | grep -q ' T shmem_longd
 fail=0
 for opt in -O0 -O2; do
     "$cc" -std=c11 -Wall -Wextra -Werror "$opt" -I "$here/include" -o "$out/check$opt" \
-        "$here/tools/longdouble_abi_driver.c" -L "$lib" -llongdouble_abi_check -Wl,-rpath,"$lib"
+        "$here/tools/longdouble_abi_driver.c" -L "$lib" -llongdouble_abi_check -lm -Wl,-rpath,"$lib"
     if "$out/check$opt"; then
         echo "PASS $(uname -m) $opt"
     else

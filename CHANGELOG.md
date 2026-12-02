@@ -14,7 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `openshmem-c/src/rma.rs` that a unit test checks against the spec
   inventory. Every routine is a shim onto `putmem`/`getmem_into` through
   `symmetric_address`, so heap and static targets both work; element-count
-  overflow is a fatal usage error. `long double` moves as 16 opaque bytes;
+  overflow is a fatal usage error (now also a length past `isize::MAX` in
+  `shmem_putmem`/`shmem_getmem`, which share the shim). `long double` moves as 16 opaque bytes;
   its by-value `_p`/`_g` are naked-function ABI shims (x86_64 SysV, AArch64),
   checked by `tools/longdouble_abi_check.sh` (now a CI step), and the C
   crate's `rust-version` is 1.88 for naked functions. `amo_guard` gains an
