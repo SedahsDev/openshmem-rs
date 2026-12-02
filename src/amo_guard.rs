@@ -838,12 +838,37 @@ fn known_residual_misses_stay_documented() {
         "use core::intrinsics::{atomic_xadd_seqcst};\nunsafe { atomic_xadd_seqcst(p, 1) }",
         "macro_rules! m { ($a:ident) => { atom.$a(1, o) }; }\nm!(fetch_add);",
         "type A = AtomicU64;\nA::swap(&a, v, o);",
+        "use std::sync::atomic::AtomicU64 as A;\nA::swap(&a, v, o);",
     ];
     for snippet in residual {
         let hits = scan_rust(snippet);
         assert!(
             hits.is_empty(),
             "now flagged — update the module's residual-miss list: `{snippet}`: {hits:?}"
+        );
+    }
+    // ... and the module docs must still list every one of them, so deleting
+    // the "Known residual misses" bullets turns this test red too.
+    let docs: String = include_str!("amo_guard.rs")
+        .lines()
+        .take_while(|line| line.starts_with("//!"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let section = docs
+        .split("## Known residual misses")
+        .nth(1)
+        .expect("module docs lost the \"Known residual misses\" section");
+    for documented in [
+        "use core::intrinsics::*;",
+        "use core::intrinsics::{atomic_xadd_seqcst};",
+        "m!(fetch_add)",
+        "type A = AtomicU64;",
+        "use AtomicU64 as A",
+        "dependency that performs the RMW",
+    ] {
+        assert!(
+            section.contains(documented),
+            "\"Known residual misses\" no longer documents `{documented}`"
         );
     }
 }

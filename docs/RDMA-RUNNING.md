@@ -97,10 +97,11 @@ Transport selection determines which claims a run can validate:
 
 - `self` and `cma` are loopback-only transports. They are useful for local
   single-process checks, but cannot validate cross-process RMA.
-- `tcp` can provide cross-process zcopy RMA, but it provides no AMO support and
-  no self-transport atomics. Consequently it is not a full production
-  validation path for this crate's atomic API. The self-transport atomic
-  limitation is tracked by issue #20.
+- `tcp` can provide cross-process zcopy RMA, but it provides no AMO support,
+  so it is not a full production validation path for this crate's atomic
+  API. (The `self` transport does serve 4- and 8-byte atomics, on the
+  `self/memory` lane under UCX 1.16.0 and 1.20.1; that still says nothing
+  about `ib/rc` NIC atomics.)
 - `ib/rc` and `rc_verbs` are the expected RDMA transports for full production
   validation, including cross-process RMA and AMO operations. Confirm the
   selected UCX configuration actually uses one of them; merely having the
@@ -114,10 +115,12 @@ The repository audit command is:
 grep -rn "#\[ignore" src/ tests/
 ```
 
-At the time this document was written it reports five ignored tests. All remain
-in-tree and are skipped by default CI/local test runs. The gate is a test
-configuration choice: on a correctly configured DVM, run the same binary with
-`--ignored`; no source edit or test rewrite is required.
+When this document was written it reported five ignored tests. One, the
+loopback atomic test, has since been un-ignored (#72) and runs in plain
+`cargo test --lib`. The other four remain in-tree and are skipped by default
+CI/local test runs. Their gate is a test configuration choice: on a correctly
+configured DVM, run the same binary with `--ignored`; no source edit or test
+rewrite is required.
 
 | Location and test | Gate reason | Expected behavior on RDMA hardware |
 | --- | --- | --- |
@@ -159,7 +162,8 @@ expected environment failure, not evidence that the test should be changed.
 - [x] Audited every `#[ignore]` in `src/` and `tests/`.
 - [x] Listed the four configuration-un-gated tests and the loopback atomic
       exception (since un-ignored, #72).
-- [x] Kept all tests in-tree and preserved their default ignored status.
+- [x] Kept all tests in-tree. The four configuration-gated tests keep their
+      default ignored status; the loopback atomic test no longer has one (#72).
 - [ ] Run the ignored suite on RDMA-capable hardware after the DGX Spark is
       available.
 
@@ -168,8 +172,9 @@ The final unchecked item is intentionally hardware-dependent.
 ## References
 
 - Issue [#11](https://github.com/SedahsDev/openshmem-rs/issues/11)
-- Issue [#20](https://github.com/SedahsDev/openshmem-rs/issues/20), self/tcp
-  atomic limitation
+- Issue [#20](https://github.com/SedahsDev/openshmem-rs/issues/20), which
+  documented a self-transport atomic limitation that #72 showed does not exist
+  on UCX 1.16.0 or 1.20.1
 - [OpenSHMEM design notes](DESIGN.md)
 
 ----
