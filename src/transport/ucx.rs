@@ -926,7 +926,7 @@ pub struct UcxHeap {
     /// field exists to own (and keep at a stable address) the registered
     /// memory until the heap drops, after `memh` unmaps it.
     #[allow(dead_code)]
-    region: Option<Vec<u64>>,
+    region: Option<Vec<crate::symheap::HeapUnit>>,
     alloc_mode: AllocMode,
     local_base: u64,
     packed_rkey: Vec<u8>,
@@ -967,14 +967,20 @@ impl UcxHeap {
         if size < crate::symheap::HEAP_ALIGNMENT {
             return Err(Error::Usage("symmetric heap is too small"));
         }
-        let words = size
-            .checked_add(std::mem::size_of::<u64>() - 1)
+        let units = size
+            .checked_add(crate::symheap::HEAP_ALIGNMENT - 1)
             .ok_or(Error::Usage("symmetric heap size overflow"))?
-            / std::mem::size_of::<u64>();
-        let capacity = words * std::mem::size_of::<u64>();
+            / crate::symheap::HEAP_ALIGNMENT;
+        let capacity = units
+            .checked_mul(crate::symheap::HEAP_ALIGNMENT)
+            .ok_or(Error::Usage("symmetric heap size overflow"))?;
         let (memh, local_base, region) = match mode {
             AllocMode::Private => {
-                let mut region = vec![0_u64; words];
+                // HeapUnit (16-aligned) backing: a plain `Vec<u64>` base
+                // is only 8-aligned, which would break the 1.3
+                // "suitably aligned for any use" (`max_align_t`)
+                // contract for every allocation.
+                let mut region = vec![crate::symheap::HeapUnit([0; 2]); units];
                 let local_base = region.as_mut_ptr() as u64;
                 let mut params = memh::MemMapParamsBuilder::new();
                 params
@@ -998,6 +1004,14 @@ impl UcxHeap {
                 if base.is_null() {
                     return Err(Error::Internal(
                         "UCX returned a null base for the allocated symmetric heap",
+                    ));
+                }
+                // The allocator's offsets are multiples of HEAP_ALIGNMENT
+                // from this base, so the base itself must be
+                // max_align_t-aligned for the 1.3 alignment contract.
+                if base as usize % crate::symheap::HEAP_ALIGNMENT != 0 {
+                    return Err(Error::Internal(
+                        "UCX-allocated symmetric heap base is not max_align_t-aligned",
                     ));
                 }
                 if attr.length() < capacity {

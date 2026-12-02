@@ -15,9 +15,21 @@ use crate::{
 };
 
 const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
-/// The heap's 8-byte allocation alignment (pub(crate) so the backends'
-/// registration paths enforce the same minimum size).
-pub(crate) const HEAP_ALIGNMENT: usize = 8;
+/// The heap's 16-byte allocation alignment: `shmem_malloc` must return
+/// memory "suitably aligned for any use" (1.3 `shmem_malloc`), i.e.
+/// `alignof(max_align_t)` — 16 on x86_64 (`long double`) and aarch64
+/// (pub(crate) so the backends' registration paths enforce the same
+/// minimum size). A plain `Vec<u64>` backing is only 8-aligned, so the
+/// backends allocate the private heap in [`HeapUnit`]s.
+pub(crate) const HEAP_ALIGNMENT: usize = 16;
+
+/// The private symmetric heap's 16-byte-aligned backing unit: a
+/// `Vec<HeapUnit>` has a 16-aligned base, which is what makes
+/// base-relative 16-byte offsets yield `max_align_t`-aligned addresses
+/// on every PE.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub(crate) struct HeapUnit(pub(crate) [u64; 2]);
 
 /// Environment variable selecting the symmetric-heap allocation mode.
 pub const SYMMETRIC_HEAP_ALLOCATE_ENV: &str = "SHMEM_SYMMETRIC_HEAP_ALLOCATE";
@@ -230,8 +242,8 @@ impl SymHeap {
     /// semantics (UCX's two modes; libfabric serves
     /// [`AllocMode::Private`] only and refuses [`AllocMode::Allocate`]).
     ///
-    /// The free-list capacity is the requested (8-byte rounded) size; a
-    /// backend may map a larger region, but allocations must yield
+    /// The free-list capacity is the requested (16-byte rounded) size;
+    /// a backend may map a larger region, but allocations must yield
     /// identical offsets on every PE, so the allocator works in requested
     /// bytes and the bootstrap publishes this capacity for the symmetry
     /// check.
@@ -240,11 +252,13 @@ impl SymHeap {
         if size < HEAP_ALIGNMENT {
             return Err(Error::Usage("symmetric heap is too small"));
         }
-        let words = size
-            .checked_add(std::mem::size_of::<u64>() - 1)
+        let units = size
+            .checked_add(HEAP_ALIGNMENT - 1)
             .ok_or(Error::Usage("symmetric heap size overflow"))?
-            / std::mem::size_of::<u64>();
-        let capacity = words * std::mem::size_of::<u64>();
+            / HEAP_ALIGNMENT;
+        let capacity = units
+            .checked_mul(HEAP_ALIGNMENT)
+            .ok_or(Error::Usage("symmetric heap size overflow"))?;
         let segment = transport.register_heap(size, mode)?;
         Ok(Self {
             local_base: segment.local_base(),
@@ -259,7 +273,9 @@ impl SymHeap {
         })
     }
 
-    /// Allocate at least `size` bytes, aligned to eight bytes.
+    /// Allocate at least `size` bytes, aligned to [`HEAP_ALIGNMENT`]
+    /// (16: `max_align_t`, per the 1.3 "suitably aligned for any use"
+    /// requirement).
     pub fn malloc(&mut self, size: usize) -> Result<SymPtr> {
         if size == 0 {
             return Err(Error::Usage("symmetric allocation size must be nonzero"));
@@ -327,7 +343,7 @@ impl SymHeap {
         self.segment.packed_descriptor()
     }
     /// The registered capacity in bytes (the requested size rounded up to the
-    /// 8-byte alignment), identical on every PE.
+    /// 16-byte [`HEAP_ALIGNMENT`]), identical on every PE.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -537,6 +553,32 @@ mod tests {
         let heap = SymHeap::with_size(&transport, 4096).unwrap();
         assert_ne!(heap.local_base(), 0);
         assert!(!heap.packed_rkey().is_empty());
+    }
+
+    /// 1.3 `shmem_malloc` must return memory "suitably aligned for any
+    /// use": the heap base AND every allocation are `max_align_t`-aligned
+    /// (16 on x86_64/aarch64; post-merge review of #60, blocker 4). The
+    /// private backing is `HeapUnit`-based precisely so the base is
+    /// 16-aligned.
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn heap_base_and_allocations_are_max_align_t_aligned() {
+        assert_eq!(HEAP_ALIGNMENT, 16);
+        assert_eq!(std::mem::align_of::<HeapUnit>(), 16);
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        let mut heap = SymHeap::with_size(&transport, 4096).unwrap();
+        assert_eq!(heap.local_base() as usize % 16, 0);
+        let a = heap.malloc(1).unwrap();
+        let b = heap.malloc(9).unwrap();
+        let c = heap.malloc(24).unwrap();
+        assert_eq!(a.0 % 16, 0);
+        assert_eq!(b.0 % 16, 0);
+        assert_eq!(c.0 % 16, 0);
+        // Odd sizes round up to 16-byte strides, so the allocations do
+        // not overlap (each stride is the previous allocation's rounded
+        // size: 16 and 16).
+        assert_eq!(b.0 - a.0, 16);
+        assert_eq!(c.0 - b.0, 16);
     }
 
     #[cfg(feature = "ucx")]

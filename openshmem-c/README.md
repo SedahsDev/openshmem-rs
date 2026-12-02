@@ -16,7 +16,7 @@ library implements only part of 1.3 (see the symbol audit below).
 OpenSHMEM 1.3 §Execution Model, *Progress of OpenSHMEM Operations*, has
 one requirement this library meets only under certain conditions. A PE
 that is **computing and makes no OpenSHMEM calls** must still let its peers
-complete puts, gets, AMOs and collectives that target it.
+complete puts, gets, and AMOs that target it.
 
 - **Transports with hardware or kernel one-sided offload** conform in the
   default build: UCX sm/cma, rc/dc (InfiniBand/RoCE), and later libfabric
@@ -127,7 +127,8 @@ The audit fails on any of these:
   `shmem_global_exit(1)` semantics.
 - **Implicit finalize.** `shmem_init` registers an `atexit` handler that
   finalizes if the program never calls `shmem_finalize`, as the 1.3 notes
-  require. The handler is skipped during a `shmem_global_exit`.
+  require. The handler is skipped during a `shmem_global_exit` — this
+  PE's or a peer's (the exit-event handler sets the same flag).
 - **Symmetric objects.** Phase 0 handles symmetric **heap** objects only.
   Static and global C data, which 1.3 also makes symmetric, comes with the
   core address resolver (#53).
@@ -135,6 +136,15 @@ The audit fails on any of these:
   fence over the whole job while the waiting thread keeps driving
   transport progress, so peers' RMA into this PE still completes. This is the transport-independent interim barrier.
   The native collectives engine (#56) will replace it.
+- **`shmem_finalize`** is collective: it completes this PE's pending
+  communication (a progress-aware barrier runs while every PE's worker
+  still serves its peers), then closes endpoints, waits on a
+  non-blocking PMIx fence for every PE to finish closing, and only then
+  releases resources.
+- **`shmem_global_exit`** notifies every PE first (a PMIx event whose
+  handler on each PE exits cleanly with the caller's status — stdio
+  flushed, `atexit` handlers run), then falls back to the runtime's
+  abort path for any PE the event did not reach.
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 
@@ -146,9 +156,14 @@ export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
 openshmem-c/tools/dvm_smoke.sh 2 3 4
 ```
 
-The smoke script builds and runs every example at np 2, 3 and 4 and checks
-three things:
+The smoke script builds and runs every example at np 2, 3 and 4 and checks:
 
-- every example except `global_exit` exits with rc 0,
+- every example except `global_exit` exits with rc 0 (including
+  `finalize_put`, which drives a put issued with no quiet or barrier of
+  its own into `shmem_finalize` and asserts the whole job finalizes
+  cleanly — no hang, no teardown noise),
 - `global_exit` terminates the whole job with exactly status 3 (no hang),
-- the runs produce zero teardown-noise lines.
+  with every PE's buffered stdout flushed — the exit-event handler ran on
+  each PE — and no teardown noise,
+- the runs produce zero teardown-noise lines (including the endpoint
+  close-drain timeout).

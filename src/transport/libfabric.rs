@@ -306,9 +306,12 @@ pub struct FiHeap {
     mr: libfabric_rs::Mr<'static>,
     /// The registered backing storage. Never read directly: the field
     /// owns (and keeps at a stable address) the registered memory until
-    /// after `mr` deregisters it.
+    /// after `mr` deregisters it. [`crate::symheap::HeapUnit`] (16-byte
+    /// aligned) backing, so the base is `max_align_t`-aligned (1.3
+    /// `shmem_malloc` alignment contract; a `Vec<u64>` is only
+    /// 8-aligned).
     #[allow(dead_code)]
-    region: Vec<u64>,
+    region: Vec<crate::symheap::HeapUnit>,
     local_base: u64,
     /// The job-wide key (retained as the segment's own record of what
     /// it registered; the bootstrap reads it through
@@ -844,12 +847,18 @@ impl Transport for FiTransport {
         if size < crate::symheap::HEAP_ALIGNMENT {
             return Err(Error::Usage("symmetric heap is too small"));
         }
-        let words = size
-            .checked_add(std::mem::size_of::<u64>() - 1)
+        let units = size
+            .checked_add(crate::symheap::HEAP_ALIGNMENT - 1)
             .ok_or(Error::Usage("symmetric heap size overflow"))?
-            / std::mem::size_of::<u64>();
-        let capacity = words * std::mem::size_of::<u64>();
-        let region = vec![0_u64; words];
+            / crate::symheap::HEAP_ALIGNMENT;
+        let capacity = units
+            .checked_mul(crate::symheap::HEAP_ALIGNMENT)
+            .ok_or(Error::Usage("symmetric heap size overflow"))?;
+        let region = vec![crate::symheap::HeapUnit([0; 2]); units];
+        // The `HeapUnit` backing guarantees a 16-aligned base (Rust
+        // aligns `Vec<T>` to `align_of::<T>`); the assert documents the
+        // 1.3 `shmem_malloc` alignment contract's premise.
+        debug_assert_eq!(region.as_ptr() as usize % crate::symheap::HEAP_ALIGNMENT, 0);
         // SAFETY: the slice covers exactly the initialized `region`
         // allocation (capacity bytes) for the lifetime of the heap —
         // the `Mr` and the `Vec` live together in `FiHeap` (`mr`

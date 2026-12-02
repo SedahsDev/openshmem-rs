@@ -5,11 +5,14 @@
 #
 # Builds every examples/*.c with oshcc into $OUT (default $TMPDIR/oshmem-c-smoke),
 # runs each at every np through oshrun, and checks:
-#   * rc == 0 for every example except global_exit.c,
+#   * rc == 0 and zero teardown noise for every example except global_exit.c,
 #   * global_exit.c terminates the whole job (no hang) with exactly the
-#     status PE 0 passed to shmem_global_exit (3),
+#     status PE 0 passed to shmem_global_exit (3), with every PE's buffered
+#     stdout flushed (the exit-event handler ran on each PE) and zero
+#     teardown noise,
 #   * zero teardown noise lines (endpoint close failed / Connection reset /
-#     exited improperly) — the openshmem-dvm-gates criterion.
+#     exited improperly / endpoint close drain timed out) — the
+#     openshmem-dvm-gates criterion.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -35,17 +38,24 @@ for np in "${nps[@]}"; do
         log="$out/$name.np$np.log"
         timeout 120 "$here/bin/oshrun" -np "$np" "$out/$name" > "$log" 2>&1 < /dev/null
         rc=$?
-        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly" "$log")
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+        waiting=0
         verdict=PASS
         if [ "$name" = global_exit ]; then
             # Exactly the shmem_global_exit status; 124 would be timeout(1)
-            # firing — the job hung instead of terminating.
-            if [ "$rc" -ne 3 ]; then verdict=FAIL; fi
+            # firing — the job hung instead of terminating. Every non-0 PE
+            # must also have flushed its buffered stdout line on the way
+            # out (the exit-event handler ran), and teardown noise is a
+            # failure here too (post-merge review of #60).
+            waiting=$(grep -c "is waiting in the barrier" "$log")
+            if [ "$rc" -ne 3 ] || [ "$noise" -ne 0 ] || [ "$waiting" -ne $((np - 1)) ]; then
+                verdict=FAIL
+            fi
         else
             if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ]; then verdict=FAIL; fi
         fi
         [ "$verdict" = PASS ] || fail=1
-        printf '%-4s np%-2s %-20s rc=%-3s noise=%s  (%s)\n' "$verdict" "$np" "$name" "$rc" "$noise" "$log"
+        printf '%-4s np%-2s %-20s rc=%-3s noise=%-3s waiting=%s  (%s)\n' "$verdict" "$np" "$name" "$rc" "$noise" "${waiting:-0}" "$log"
     done
 done
 exit "$fail"

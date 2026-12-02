@@ -44,7 +44,7 @@
 //! thread per PE) is unchanged.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -60,6 +60,11 @@ pub(crate) const ENV_INTERVAL_US: &str = "OPENSHMEM_RS_PROGRESS_INTERVAL_US";
 /// thread's worker-lock acquisitions are negligible next to the
 /// application's own.
 pub(crate) const DEFAULT_INTERVAL_US: u64 = 100;
+/// The largest accepted [`ENV_INTERVAL_US`] value (60 s). A longer one
+/// would park the thread past `finalize`'s join for the whole interval —
+/// and an unbounded `u64` cannot be represented by `Instant` at all —
+/// so it is a usage error, not a silent cap (post-merge review of #62).
+pub(crate) const MAX_INTERVAL_US: u64 = 60_000_000;
 
 /// The thread configuration read from the environment at init.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +91,11 @@ impl Config {
                 Error::Usage("OPENSHMEM_RS_PROGRESS_INTERVAL_US is not a non-negative integer")
             })?,
         };
+        if interval_us > MAX_INTERVAL_US {
+            return Err(Error::Usage(
+                "OPENSHMEM_RS_PROGRESS_INTERVAL_US must be at most 60000000 (60 s)",
+            ));
+        }
         Ok(Self {
             enabled,
             interval: Duration::from_micros(interval_us),
@@ -100,11 +110,48 @@ impl Config {
     }
 }
 
+/// The wakeable stop signal: the progress loop parks on the condvar for
+/// its interval and [`ProgressThread::stop`] wakes it, so teardown never
+/// waits out the remaining interval (post-merge review of #62).
+#[derive(Debug)]
+struct StopSignal {
+    flag: std::sync::atomic::AtomicBool,
+    lock: std::sync::Mutex<()>,
+    wake: std::sync::Condvar,
+}
+
+/// The live progress thread's stop signal, published for the one
+/// off-thread stopper that exists: the `shmem_global_exit` event handler
+/// (PMIx's progress thread), which must not touch the lifecycle mutex
+/// the application thread may hold. Published at spawn, cleared at
+/// `stop`/drop (both on the owning thread). `request_stop` does not
+/// join — the handler's `exit(3)` follows immediately.
+static LIVE_STOP_SIGNAL: std::sync::OnceLock<std::sync::Mutex<Option<Arc<StopSignal>>>> =
+    std::sync::OnceLock::new();
+
+fn live_stop_signal() -> &'static std::sync::Mutex<Option<Arc<StopSignal>>> {
+    LIVE_STOP_SIGNAL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Ask the progress thread to stop WITHOUT joining it (for the exit
+/// event handler, which runs on PMIx's progress thread and exits the
+/// process right after; the pass-2 review of #65 forbids taking the
+/// lifecycle mutex from there). A no-op when no progress thread is
+/// running.
+pub(crate) fn request_stop_from_event_thread() {
+    if let Ok(guard) = live_stop_signal().lock() {
+        if let Some(signal) = guard.as_ref() {
+            signal.flag.store(true, Ordering::Release);
+            signal.wake.notify_all();
+        }
+    }
+}
+
 /// A running progress thread; stopped and joined by [`Self::stop`] or on
 /// drop.
 #[derive(Debug)]
 pub(crate) struct ProgressThread {
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -112,18 +159,63 @@ impl ProgressThread {
     /// Spawn the thread over `worker` (a clone of the transport's
     /// Serialized-mode `MtWorker`; the thread holds it until joined).
     pub(crate) fn spawn(worker: ucx_sys::worker::MtWorker, interval: Duration) -> Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+        let stop = Arc::new(StopSignal {
+            flag: std::sync::atomic::AtomicBool::new(false),
+            lock: std::sync::Mutex::new(()),
+            wake: std::sync::Condvar::new(),
+        });
+        // Publish the stop signal for the exit-event handler (see
+        // [`request_stop_from_event_thread`]). Best-effort: a poisoned
+        // guard means the process is on fire anyway.
+        if let Ok(mut published) = live_stop_signal().lock() {
+            *published = Some(Arc::clone(&stop));
+        }
+        let signal = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("openshmem-progress".into())
             .spawn(move || {
-                while !flag.load(Ordering::Acquire) {
-                    worker.progress();
-                    if interval.is_zero() {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(interval);
+                // A panic must not kill the thread silently: the feature
+                // is load-bearing for 1.3 passive progress, and a dead
+                // progress thread is a silent conformance failure — so
+                // contain the unwind and abort the process loudly
+                // (post-merge review of #62). (`worker` is not UnwindSafe
+                // by construction; the thread owns it exclusively and the
+                // process aborts before any observer could see a torn
+                // state.)
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        if signal.flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // DRAIN, then park: one `progress()` call is one
+                        // `uct_worker_progress` round, so a burst of
+                        // completions needs them all before sleeping.
+                        while worker.progress() {}
+                        if signal.flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if interval.is_zero() {
+                            std::thread::yield_now();
+                        } else {
+                            // `wait_timeout` (not `thread::sleep`): the
+                            // stop signal wakes the sleeper, and the park
+                            // cannot panic on an interval that overflows
+                            // `Instant` (the config bounds it anyway).
+                            let guard = signal.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = signal
+                                .wake
+                                .wait_timeout(guard, interval)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
                     }
+                }));
+                if result.is_err() {
+                    // `abort` (unlike `exit`) does not flush stdio
+                    // buffers — deliberate: the library is in an
+                    // unknown state, and the message above is already
+                    // on stderr (unbuffered).
+                    eprintln!("openshmem: the progress thread panicked; aborting the process");
+                    std::process::abort();
                 }
                 // `worker` (the MtWorker clone) drops HERE, on this
                 // thread, before `join` returns — so the transport's
@@ -136,12 +228,20 @@ impl ProgressThread {
         })
     }
 
-    /// Signal the thread and wait for it to exit. Idempotent.
+    /// Signal the thread, wake it out of a park, and wait for it to
+    /// exit. Idempotent.
     pub(crate) fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.flag.store(true, Ordering::Release);
+        // Wake a parked sleeper so the join does not wait out the
+        // interval, and retire the published signal (the thread is no
+        // longer stoppable off-thread from here on).
+        self.stop.wake.notify_all();
+        if let Ok(mut published) = live_stop_signal().lock() {
+            *published = None;
+        }
         if let Some(handle) = self.handle.take() {
-            // A panic inside `progress()` would already have aborted the
-            // loop; there is nothing to recover at teardown either way.
+            // The loop body is `catch_unwind`-contained and aborts the
+            // process on panic, so the join cannot observe an unwind.
             let _ = handle.join();
         }
     }
@@ -157,6 +257,7 @@ impl Drop for ProgressThread {
 mod tests {
     use super::*;
     use crate::transport::Transport;
+    use std::time::Instant;
 
     #[test]
     fn config_defaults_to_enabled_with_the_default_interval() {
@@ -189,6 +290,33 @@ mod tests {
         );
         assert!(Config::parse(None, Some("fast")).is_err());
         assert!(Config::parse(None, Some("-5")).is_err());
+        // The park bound (post-merge review of #62): an interval larger
+        // than MAX_INTERVAL_US is a usage error, not a silent cap.
+        assert!(Config::parse(None, Some(&(MAX_INTERVAL_US + 1).to_string())).is_err());
+        assert!(Config::parse(None, Some(&MAX_INTERVAL_US.to_string())).is_ok());
+    }
+
+    /// `stop` wakes a parked sleeper: with a 60 s interval the join must
+    /// return in milliseconds, not wait out the park (post-merge review
+    /// of #62).
+    #[test]
+    fn stop_wakes_a_parked_sleeper() {
+        let transport =
+            crate::transport::ucx::UcxTransport::new(1).expect("UCX context and worker");
+        let mut thread = ProgressThread::spawn(
+            transport.progress_handle(),
+            Duration::from_secs(MAX_INTERVAL_US / 1_000_000),
+        )
+        .expect("spawn");
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        thread.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "join waited out the park: {:?}",
+            started.elapsed()
+        );
+        assert!(thread.handle.is_none());
     }
 
     /// Spawn over a real Serialized worker, let it progress, then stop:

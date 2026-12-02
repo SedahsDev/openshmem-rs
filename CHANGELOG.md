@@ -8,6 +8,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
+  - **`shmem_global_exit` now terminates every PE cleanly.** `init`
+    registers a PMIx notification handler for a private exit-event code
+    family (derived from `PMIX_EXTERNAL_ERR_BASE` + exit status);
+    `shmem_global_exit` notifies the job first, so each PE's handler
+    completes the PMIx event chain and runs `exit(3)` with the aborting
+    PE's status — stdio flushed, `atexit` handlers run, the
+    implicit-finalize handler skipped via the new `init::is_exiting`
+    flag — and only then falls back to `PMIx_Abort` for PEs the event
+    did not reach. The originator's self-delivery is ignored while its
+    own notify is in flight (exiting there would kill the PMIx progress
+    thread with the peers' notification still queued). The aborting
+    PE's status is latched job-wide, so a survivor's fatal path exits
+    with THAT status instead of overriding it, and a partial-success
+    fence error latches the same dying flag. `finalize` deregisters
+    the handler before the PMIx client disconnects.
+  - **`shmem_finalize` completes pending communication before it tears
+    down.** A progress-aware barrier runs first, while every PE's worker
+    still serves its peers, and the post-close teardown fence is now
+    `fence_nb` + a yield loop (driving the worker, which a peer still
+    inside its own endpoint close needs) instead of the blocking
+    `PMIx_Fence`. The fence wait loops `yield_now` (not a pure spin) so
+    PMIx's own progress thread is not starved under a single-core
+    binding. New example `examples/finalize_put.c` drives a put into
+    finalize with no quiet/barrier of its own and asserts the whole job
+    finalizes cleanly.
+  - **`shmem_malloc` returns `max_align_t`-aligned memory** (16 bytes on
+    x86_64/aarch64, per 1.3 "suitably aligned for any use"). The private
+    heap backing is now 16-aligned (`symheap::HeapUnit`), and the
+    UCX-allocated mode checks the returned base.
+  - The progress-thread spawn-failure path now drops the boot state in
+    teardown order (peers → heap → transport) explicitly, fixing the
+    UCX-context-before-`ucp_mem_unmap` use-after-free grok-4.7 found in
+    the #62 review.
+  - `shmem_putmem`/`shmem_getmem` validate the PE argument before the
+    zero-count early return (a negative PE is an error even with nothing
+    to transfer); the putmem doc now states the local-vs-remote
+    completion contract accurately per transport.
+  - `tools/dvm_smoke.sh` now fails `global_exit` on teardown noise,
+    checks that every PE flushed its buffered stdout (the exit-event
+    handler ran), and counts the endpoint close-drain timeout as noise.
+    `tools/progress_matrix.sh` exits non-zero unless every row matches
+    its expected verdict (a FAIL row is satisfied only by the designed
+    rc=2 no-passive-progress signal). CI runs `cargo test --doc` and
+    `cargo test --doc --features progress-thread` (the `!Send`/`!Sync`
+    `compile_fail` gates included).
+
 - **Opt-in dedicated progress thread: the `progress-thread` feature (#61, NOT
   the default).** It closes OpenSHMEM 1.3 §Execution Model *Progress of
   OpenSHMEM Operations* on transports without hardware one-sided offload
@@ -24,12 +71,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     thread serialize on that one lock.
   - `init` spawns one `openshmem-progress` thread per PE once all
     endpoints exist. It runs `ucp_worker_progress` every
-    `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs (default 100; `0` = yield-spin).
-    `finalize` stops and joins it at the start of the committed teardown,
-    before any endpoint, rkey, registration or worker release; a refused
-    finalize leaves it running. `OPENSHMEM_RS_PROGRESS_THREAD=0` disables
-    the thread at runtime in a feature build, and a malformed interval
-    fails `init`.
+    `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs (default 100; `0` = yield-spin;
+    at most 60000000, larger values fail `init`). It drains the worker
+    each round and parks on a condvar, so `stop`/`finalize` never wait
+    out the remaining interval. `finalize` stops and joins it at the
+    start of the committed teardown, before any endpoint, rkey,
+    registration or worker release; the held-request refusal path
+    leaves it running (the PMIx-fence error path has already joined it —
+    a later `finalize` retry re-runs the teardown as a no-op drain).
+    `OPENSHMEM_RS_PROGRESS_THREAD=0` disables the thread at runtime in a
+    feature build, and a malformed interval fails `init`. A panic inside
+    the thread aborts the process loudly instead of dying silently.
   - The default build is unchanged: the Single-mode `StWorker`, with zero
     locks on the hot path.
   - `progress-thread` + `libfabric` is a `compile_error!` for now:

@@ -41,8 +41,13 @@ build() { # build <name> <cargo feature args...>
 build default
 build progress --features progress-thread
 
-run() { # run <label> <binary-suffix> <env assignments...>
-    local label=$1 bin=$2; shift 2
+run() { # run <label> <expected> <binary-suffix> <env assignments...>
+    # `expected` is PASS or FAIL; a FAIL row is satisfied ONLY by the
+    # test's designed no-passive-progress signal (rc=2) — a hang (124)
+    # or a data error (1) is a matrix failure, not an expected FAIL
+    # (post-merge review of #62: the script must exit non-zero unless
+    # every row matches its expected verdict).
+    local label=$1 expected=$2 bin=$3; shift 3
     for np in "${nps[@]}"; do
         local slug
         slug=$(printf '%s' "$label" | tr -cs 'A-Za-z0-9' '_')
@@ -50,15 +55,22 @@ run() { # run <label> <binary-suffix> <env assignments...>
         env "$@" timeout 90 "$here/bin/oshrun" -np "$np" "$out/passive_progress-$bin" \
             >"$log" 2>&1 </dev/null
         local rc=$?
-        local verdict=FAIL
-        [ "$rc" -eq 0 ] && verdict=PASS
-        [ "$rc" -eq 124 ] && verdict=HANG
-        printf '%-4s %-44s np%-2s rc=%-3s (%s)\n' "$verdict" "$label" "$np" "$rc" "$log"
+        local verdict=UNEXPECTED
+        if [ "$expected" = PASS ]; then
+            [ "$rc" -eq 0 ] && verdict=PASS
+        else
+            [ "$rc" -eq 2 ] && verdict=PASS
+        fi
+        [ "$verdict" = PASS ] || fail=1
+        printf '%-4s %-44s np%-2s expected=%s rc=%-3s (%s)\n' \
+            "$verdict" "$label" "$np" "$expected" "$rc" "$log"
     done
 }
 
-run "default / UCX offload (default TLS)"        default   UCX_TLS=all
-run "default / UCX_TLS=tcp,self"                 default   UCX_TLS=tcp,self
-run "progress-thread / UCX offload"              progress  UCX_TLS=all
-run "progress-thread / UCX_TLS=tcp,self"         progress  UCX_TLS=tcp,self
-run "progress-thread (runtime off) / tcp,self"   progress  UCX_TLS=tcp,self OPENSHMEM_RS_PROGRESS_THREAD=0
+fail=0
+run "default / UCX offload (default TLS)"       PASS default   UCX_TLS=all
+run "default / UCX_TLS=tcp,self"                FAIL default   UCX_TLS=tcp,self
+run "progress-thread / UCX offload"             PASS progress  UCX_TLS=all
+run "progress-thread / UCX_TLS=tcp,self"        PASS progress  UCX_TLS=tcp,self
+run "progress-thread (runtime off) / tcp,self"  FAIL progress  UCX_TLS=tcp,self OPENSHMEM_RS_PROGRESS_THREAD=0
+exit "$fail"

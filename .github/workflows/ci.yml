@@ -118,6 +118,9 @@ jobs:
       - name: test (lib)
         run: cargo test --lib
 
+      - name: test (doc)
+        run: cargo test --doc
+
       # ── C API (openshmem-c, #52) ──
       # The header is generated from the committed v1.3 inventory and
       # must be up to date; it must compile as C99, C11 (incl. the
@@ -153,6 +156,8 @@ jobs:
         run: cargo clippy --all-targets --features progress-thread -- -D warnings
       - name: "progress-thread: test (lib)"
         run: cargo test --lib --features progress-thread
+      - name: "progress-thread: test (doc)"
+        run: cargo test --doc --features progress-thread
       - name: "progress-thread: C API clippy + build + audit"
         shell: bash -eo pipefail {0}
         run: |

@@ -1382,8 +1382,10 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// ordering is the honest mapping. It is not a completion operation:
 /// use [`quiet`] when remote data must be complete before proceeding.
 ///
-/// Snapshot read + the backend fence call: no lock is taken anywhere
-/// (the single-thread contract replaces the old worker mutex).
+/// Snapshot read + the backend fence call. In the default build no lock
+/// is taken anywhere (the single-thread contract replaces the old
+/// worker mutex); with the `progress-thread` feature the backend's
+/// worker touch takes the `MtWorker` mutex.
 pub fn fence() -> Result<()> {
     crate::init::with_hot(|hot| hot.transport.fence())
 }
@@ -1401,8 +1403,10 @@ pub fn fence() -> Result<()> {
 /// reusing data that was the source of a put. The endpoint list is
 /// resolved from the snapshot's dense peer table.
 ///
-/// Lock cost: ZERO — one lock-free snapshot read; the backend's own
-/// wait drives its progress mechanism.
+/// Lock cost: zero in the default build — one lock-free snapshot read;
+/// the backend's own wait drives its progress mechanism. With the
+/// `progress-thread` feature the backend's flush holds the `MtWorker`
+/// mutex for the whole wait.
 pub fn quiet() -> Result<()> {
     crate::init::with_hot(|hot| {
         let endpoints: Vec<&<Backend as Transport>::Ep> =
