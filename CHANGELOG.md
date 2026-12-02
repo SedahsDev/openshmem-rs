@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **One atomic domain: every AMO, self-targeted included, goes through
+  the transport (#72).** The decision is now enforced and tested: a
+  source lint (`amo_guard`, run by `cargo test --lib`) fails on any
+  CPU-atomic read-modify-write in the library sources outside an
+  internal-counter allowlist, and the DVM test
+  `rma::tests::dvm_amo_contention_every_pe_including_owner` has every PE,
+  the owner included, fetch-add and post-add one 64-bit and one 32-bit
+  counter and asserts the exact totals and distinct fetched values. The
+  test surfaced that the UCX context never requested `UCP_FEATURE_AMO32`,
+  so every 32-bit AMO failed with `UCS_ERR_INVALID_PARAM`; the context
+  now requests it. The invariant is documented in the `rma` module docs.
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code

@@ -145,6 +145,10 @@ compile_error!(
      progress thread with the default `ucx` transport"
 );
 
+// Decision #72's regression guard: a source lint over the library that
+// fails `cargo test --lib` on any CPU-atomic AMO path (see the module).
+#[cfg(test)]
+mod amo_guard;
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
