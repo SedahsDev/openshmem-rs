@@ -83,8 +83,8 @@ openshmem-c/bin/oshrun -np 4 ./ring
 
 ## The header is generated from the specification
 
-`spec/shmem13-api.json` is the v1.3 inventory: 226 linkable C routines and
-16 C11 type-generic interfaces. It was extracted by
+`spec/shmem13-api.json` is the v1.3 inventory: 226 linkable C routines,
+16 C11 type-generic interfaces and 18 C constant names. It was extracted by
 `tools/extract_spec.py` from the specification's own LaTeX synopses
 (openshmem-org/specification tag `v1.3`, commit 74902a8). The extractor
 expands `<TYPENAME>` and `<SIZE>` from the spec's type tables.
@@ -97,11 +97,51 @@ generated header contains:
   `_SHMEM_*` spellings,
 - `extern "C"` guards and C++ `std::complex` mapping for the complex
   reductions,
-- the C11 `_Generic` interfaces.
+- the C11 `_Generic` interfaces (C11 and later only; absent in C99 and
+  C++).
 
 CI runs `gen_header.py --check`, so a hand edit of the header fails the
 build. The header declares the **whole** 1.3 surface. A routine that is not
 implemented yet causes a link error, never a silent stub.
+
+### Header namespace
+
+Per Language Bindings and Conformance, `shmem.h` contains only spec
+names. The only other identifier it leaves defined is its include guard
+`OPENSHMEM_RS_SHMEM_H`. The complex-type helpers `_OSHRS_COMPLEXF` /
+`_OSHRS_COMPLEXD` are `#undef`'d after the prototypes.
+
+`shmem.h` does **not** include `<complex.h>`, because that header defines
+`complex` and `I` in your program. C99 and later declare the complex
+reductions with `float _Complex` / `double _Complex`, which need no header.
+If you want the `float complex` spelling, include `<complex.h>` yourself,
+before or after `shmem.h`; the types are identical. In C++ the reductions
+take `std::complex<float>` / `std::complex<double>`, so `shmem.h` includes
+`<complex>`, whose names live in namespace `std`.
+
+`shmem.h` **does** include `<stdint.h>`, so `int64_t` and the other
+fixed-width types are available after `#include <shmem.h>` alone. The 1.3
+spec does not require this, but its own alltoall/alltoalls examples rely on
+it. Those are C standard library names, so the namespace check treats
+`<stdint.h>` as part of the baseline.
+
+Two tools check this, and CI runs both with gcc and clang:
+
+```sh
+python3 openshmem-c/tools/header_namespace.py   # identifiers vs the spec inventory
+python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11, -Wall -Wextra -Werror -pedantic
+```
+
+`header_namespace.py` uses the compiler (`-dM -E`, `-E`, `-M`) to list
+what a translation unit sees after `#include <shmem.h>`, minus a
+`<stddef.h>` + `<stdint.h>` baseline, and compares it with
+`spec/shmem13-api.json`. It fails on any non-spec macro or declaration,
+an extra system header, or a missing spec name. `shmemx.h` may add only
+`shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
+translation units: it calls every C11 generic with every type in its
+selection table, and checks a program that declares its own `complex` /
+`I`. Both tools take `--self-test`, which seeds leaks into a copy of the
+headers and asserts that the check fails.
 
 ## Symbol audit
 
