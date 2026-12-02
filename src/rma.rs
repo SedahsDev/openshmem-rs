@@ -27,19 +27,26 @@
 //! selected backend (UCX `ucp_atomic_*`; libfabric `fi_atomic`/
 //! `fi_fetch_atomic`/`fi_compare_atomic`) on the endpoint the bootstrap
 //! created for the target PE, which for the calling PE is the endpoint to
-//! its own address. No AMO is ever executed with CPU atomics on the local
-//! symmetric copy, whatever the PE, transport or negotiated atomic mode:
-//! a CPU read-modify-write is not atomic with a NIC atomic on the same
-//! word (UCX `UCX_ATOMIC_MODE=device` on rc/dc, libfabric CXI), so a
-//! local fast path would split one object across two atomic domains
-//! (§Execution Model, Atomicity Guarantees). An
+//! its own address. This crate never issues a CPU read-modify-write on
+//! the local symmetric copy itself, whatever the PE, transport or
+//! negotiated atomic mode. The transport may still implement the
+//! operation as a CPU atomic (UCX's `self` and shared-memory lanes do,
+//! see below); that stays one atomic domain only because every AMO on
+//! the object takes the transport path. A CPU read-modify-write issued
+//! by this crate beside the transport is not atomic with a NIC atomic
+//! on the same word (UCX `UCX_ATOMIC_MODE=device` on rc/dc, libfabric
+//! CXI), so a local fast path would split one object across two atomic
+//! domains (§Execution Model, Atomicity Guarantees). An
 //! RMA-to-self short-circuit (#64) may bypass the transport for put/get;
 //! the AMO self path may not, and neither may AMO-built operations
 //! (locks, collectives). The crate's `amo_guard` test (plain
-//! `cargo test --lib`) fails on any CPU-atomic read-modify-write in the
-//! library sources outside its internal-counter allowlist; atomic loads
-//! of local symmetric memory (wait/wait_until polling) are not AMOs and
-//! stay allowed.
+//! `cargo test --lib`) is a lexical lint over the library sources: it
+//! fails on the CPU-atomic read-modify-write shapes it lists (the std
+//! `Atomic*` RMW methods, atomic builtins, path-qualified intrinsics,
+//! inline assembly) outside its internal-counter allowlist, and its
+//! module docs list the shapes it cannot see. Atomic loads of local
+//! symmetric memory (wait/wait_until polling) are not AMOs and stay
+//! allowed.
 //!
 //! ## Completion semantics: `atomic_*` vs `atomic_*_post`
 //!
@@ -74,9 +81,11 @@
 //!
 //! Self-targeted AMOs run on the bootstrap's self endpoint like any
 //! other (see "One atomic domain" above): with UCX 1.20 on a single
-//! host, `UCX_PROTO_INFO=y` shows them on the `self` transport's atomic
-//! lane (`self/memory`); the libfabric loopback runs them through the
-//! provider. Atomic operations on
+//! host, `UCX_PROTO_INFO=y` shows them on the `self` transport's 4- and
+//! 8-byte atomic lane (`self/memory`; Ubuntu 24.04's UCX 1.16 picks the
+//! same lane), and intra-node peers' AMOs as software emulation over
+//! `sysv/memory` — CPU atomics inside UCX in both cases; the libfabric
+//! loopback runs them through the provider. Atomic operations on
 //! `ib`/`rc`-class transports require an AMO-capable transport.
 //! Cross-PE atomic tests are DVM-gated.
 use crate::error::{Error, Result};
@@ -429,6 +438,9 @@ mod tests {
         crate::init::init().expect("PMIx init");
         let pe = crate::init::my_pe().expect("rank") as usize;
         let n = crate::init::n_pes().expect("size");
+        // At np1 every AMO is self-targeted and nothing contends: that
+        // would be a pass that proves nothing about contention.
+        assert!(n >= 2, "contention test needs at least 2 PEs, got {n}");
         let base = || crate::symheap::heap_base().unwrap();
         let offset_of = |ptr| crate::symheap::SymPtr::offset_from(ptr, base()).expect("offset");
         // Same allocation sequence on every PE, so the offsets match.

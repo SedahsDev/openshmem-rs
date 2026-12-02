@@ -123,14 +123,14 @@ configuration choice: on a correctly configured DVM, run the same binary with
 | --- | --- | --- |
 | `src/bootstrap.rs::tests::dvm_exchanges_worker_heap_metadata` | Requires a DVM-launched process and PMIx KVS exchange. | Un-gates with a live multi-PE PRRTE/PMIx launch; every PE publishes and retrieves worker address, packed heap rkey, and heap base, and the peer map has one entry per PE. RDMA is required for the resulting peer UCX connections. |
 | `src/init.rs::tests::dvm_reports_rank_and_size` | Requires a live PMIx server/PRRTE DVM. | Un-gates with the DVM launch; each PE initializes, observes its PMIx rank and the common PE count, checks rank is in range, then finalizes. |
-| `src/rma.rs::pod_tests::loopback_integer_atomics_use_real_completion_and_fetch_replies` | The test deliberately creates a one-PE loopback endpoint; UCX self transport cannot execute atomics (no AM handler). | **Does not un-gate merely because RDMA hardware is present.** It still uses a self endpoint, and the limitation from #20 remains. The test should stay ignored until it is deliberately converted to a multi-PE/`ib/rc` fixture; that would be a separate code change, not a configuration flip. |
+| `src/transport/ucx.rs::tests::loopback_integer_atomics_use_real_completion_and_fetch_replies` | **No longer ignored (#72).** It was ignored on the belief that the UCX self transport cannot execute atomics; it can: UCX 1.20.1 and Ubuntu 24.04's libucx 1.16.0 both serve 4- and 8-byte atomics on the `self/memory` lane (`UCX_PROTO_INFO=y`), and the test passes on both, so it runs in plain `cargo test --lib`. | Not an RDMA validation: it uses a self endpoint, so it says nothing about `ib/rc` NIC atomics. Cross-PE AMOs are covered by the DVM tests in `src/rma.rs`. |
 | `src/coll.rs::tests::execution_requires_dvm` | Requires a DVM and UCC. | Un-gates with `--features collectives`, UCC available to all PEs, and the DVM launch; blocking and non-blocking barrier, broadcast, reduce, and collect operations complete, and collect returns one value per PE. |
 | `tests/collectives.rs::prterun_collectives_smoke` | Requires a DVM and UCC. | Un-gates with the same feature/build/runtime prerequisites; PMIx initializes, a UCC barrier completes across the launched PEs, and finalization succeeds. |
 
 Thus four ignored tests are configuration-un-gated on a suitable DVM/RDMA
-setup; the loopback atomic test is explicitly documented as the one exception.
-This distinction prevents a hardware run from falsely claiming to validate
-self-transport AMOs.
+setup; the loopback atomic test was the one exception and has since been
+un-ignored (#72), because the self transport does execute atomics. Passing it
+still does not validate NIC (`ib/rc`) atomics.
 
 ## Troubleshooting
 
@@ -158,7 +158,7 @@ expected environment failure, not evidence that the test should be changed.
 - [x] Documented the DVM/URI/PMIx/UCX preconditions.
 - [x] Audited every `#[ignore]` in `src/` and `tests/`.
 - [x] Listed the four configuration-un-gated tests and the loopback atomic
-      exception.
+      exception (since un-ignored, #72).
 - [x] Kept all tests in-tree and preserved their default ignored status.
 - [ ] Run the ignored suite on RDMA-capable hardware after the DGX Spark is
       available.

@@ -4,9 +4,10 @@
 //! §Execution Model (Atomicity Guarantees) gives exclusivity only among
 //! OpenSHMEM AMOs in ONE atomic domain. A CPU read-modify-write on the
 //! local symmetric copy (a self-targeted "fast path") is not atomic with
-//! a NIC atomic on the same word, so the crate never executes an AMO
-//! with CPU atomics — see the `crate::rma` module docs ("One atomic
-//! domain").
+//! a NIC atomic on the same word, so the crate never issues a CPU
+//! read-modify-write for an AMO itself (the transport may implement one
+//! as a CPU atomic; every AMO then shares that path) — see the
+//! `crate::rma` module docs ("One atomic domain").
 //!
 //! ## What this guard checks
 //!
@@ -19,20 +20,48 @@
 //! * any CPU atomic read-modify-write method (`fetch_add`, `fetch_sub`,
 //!   `fetch_and`, `fetch_nand`, `fetch_or`, `fetch_xor`, `fetch_max`,
 //!   `fetch_min`, `fetch_update`, `compare_exchange[_weak]`,
-//!   `compare_and_swap`, and `swap` called with an atomic `Ordering`)
-//!   reached as `.name` or `::name`, unless the line is on the
-//!   [`ALLOWLIST`] of internal counters (none of which lives in
-//!   symmetric memory);
+//!   `compare_and_swap`) reached as `.name` or `::name` (method call,
+//!   UFCS call or fn pointer), unless an [`ALLOWLIST`] needle of an
+//!   internal counter (none of which lives in symmetric memory) covers
+//!   that very call;
+//! * `swap`, which slices, `Cell` and `mem::swap` share, when reached as
+//!   `.swap`/`::swap` and any of: its arguments name an `Ordering`
+//!   (`SeqCst`, `Ordering::AcqRel`, ...); its path runs through an
+//!   `Atomic*` type (`AtomicU64::swap`, `<AtomicI64>::swap`, with or
+//!   without arguments); or it is a two-argument `.swap` whose second
+//!   argument is not an integer literal (an order held in a variable,
+//!   field or call — a slice swap with a non-literal second index is
+//!   flagged too and needs an allowlist entry);
 //! * raw atomic primitives with no allowlist at all: `intrinsics::atomic_*`,
 //!   inline assembly (`asm!`/`global_asm!`/`naked_asm!`/`llvm_asm!`),
 //!   `__atomic_*`/`__sync_*` builtins, `_Interlocked*`, `cmpxchg*`; and in
 //!   C sources/headers additionally `atomic_fetch_*`, `atomic_exchange*`,
 //!   `atomic_compare_exchange*`, `_Atomic`, `asm`/`__asm__`.
 //!
-//! The pattern is a choke point: an AMO executed with CPU atomics needs
-//! one of these operations whatever pointer it starts from, so a
-//! self-targeted fast path cannot be written in the library without
-//! tripping the lint (or adding an allowlist line a reviewer sees).
+//! A CPU-atomic self AMO written with the std `Atomic*` RMW API, a C11/GCC
+//! atomic builtin, a path-qualified intrinsic or inline assembly trips
+//! the lint (or needs an allowlist line a reviewer sees). The lint is a
+//! lexical pattern match, not name resolution, so it is not a complete
+//! choke point; the shapes below are KNOWN misses, pinned by
+//! `known_residual_misses_stay_documented` so closing one forces this
+//! list to be updated.
+//!
+//! ## Known residual misses (shapes the lexer cannot see)
+//!
+//! * An intrinsic reached through a glob or grouped import
+//!   (`use core::intrinsics::*;` or `use core::intrinsics::{atomic_xadd_seqcst};`
+//!   then a bare `atomic_xadd_seqcst(..)`); only a direct
+//!   `intrinsics::atomic_*` path segment is flagged. The atomic
+//!   intrinsics are unstable (`#![feature(core_intrinsics)]`), so this
+//!   also needs a feature gate in the crate root.
+//! * A method name passed to a macro (`m!(fetch_add)` expanding to
+//!   `atom.$a(..)`): the RMW name never follows `.`/`::` in the source.
+//! * An `Atomic*` type reached through an alias or renamed import
+//!   (`type A = AtomicU64; A::swap(&a, v, o)`, `use AtomicU64 as A`):
+//!   the `Atomic` path test sees only `A`. (`A::fetch_add` is still
+//!   flagged — only `swap` depends on the type name.)
+//! * A call into a dependency that performs the RMW internally (a free
+//!   function whose name is none of the above).
 //!
 //! ## What it does NOT check
 //!
@@ -59,7 +88,8 @@ use std::path::{Path, PathBuf};
 /// Internal counters that ARE CPU atomics and are allowed to be: none of
 /// them lives in symmetric memory (they are Rust-owned process-private
 /// statics or struct fields). Each entry is `(path relative to the repo
-/// root, needle the stripped source line must contain, why)`. Every
+/// root, needle, why)`; the needle blesses a hit only where one of its
+/// occurrences on the stripped line covers that hit's method name. Every
 /// entry must still match a hit (stale entries fail the guard), so the
 /// list is exactly the current set of CPU-atomic RMWs in the library.
 const ALLOWLIST: &[(&str, &str, &str)] = &[
@@ -91,8 +121,8 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
 ];
 
 /// CPU atomic read-modify-write method names (Rust `Atomic*` API).
-/// `swap` is handled separately: it is only atomic when called with an
-/// `Ordering` (slice/`Cell` swaps take none).
+/// `swap` is handled separately (slice, `Cell` and `mem::swap` share the
+/// name; see `scan_rust`).
 const RMW_METHODS: &[&str] = &[
     "fetch_add",
     "fetch_sub",
@@ -141,8 +171,14 @@ struct Hit {
     line: usize,
     /// What matched (`.fetch_add`, `asm!`, `__atomic_fetch_add_8`, ...).
     what: String,
-    /// The stripped source line, trimmed — what allowlist needles match.
+    /// The stripped source line, trimmed (for messages).
     text: String,
+    /// The stripped source line, untrimmed — what allowlist needles match.
+    raw: String,
+    /// Char span of the matched identifier within `raw`: an allowlist
+    /// needle blesses a hit only if one occurrence of the needle covers
+    /// this span, so a second RMW on an allowlisted line is not blessed.
+    span: (usize, usize),
 }
 
 /// Blank comments, string literals (incl. raw/byte strings) and char
@@ -316,14 +352,103 @@ fn call_args(stripped: &[char], mut open: usize) -> Option<String> {
     Some(args)
 }
 
-/// Whether the identifier starting at char `start` of `chars` is reached
-/// as a method or path segment (`.name` / `::name`, whitespace allowed).
-fn reached_as_member(chars: &[char], start: usize) -> bool {
+/// How the identifier starting at char `start` of `chars` is reached:
+/// `Some('.')` as a method/field (`.name`), `Some(':')` as a path segment
+/// (`::name`), `None` otherwise (whitespace allowed before the name).
+fn member_kind(chars: &[char], start: usize) -> Option<char> {
     let mut j = start;
     while j > 0 && chars[j - 1].is_whitespace() {
         j -= 1;
     }
-    j > 0 && (chars[j - 1] == '.' || (j > 1 && chars[j - 1] == ':' && chars[j - 2] == ':'))
+    if j > 0 && chars[j - 1] == '.' {
+        Some('.')
+    } else if j > 1 && chars[j - 1] == ':' && chars[j - 2] == ':' {
+        Some(':')
+    } else {
+        None
+    }
+}
+
+/// The identifiers of the path in front of the `::name` whose name
+/// starts at char `start` of `chars` (may span lines): `a::B::name`
+/// gives `[B, a]`, `<A as T>::name` gives `[A, as, T]`.
+fn path_before(chars: &[char], start: usize) -> Vec<String> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let skip_ws = |mut j: usize| {
+        while j > 0 && chars[j - 1].is_whitespace() {
+            j -= 1;
+        }
+        j
+    };
+    let mut segments = Vec::new();
+    let mut j = skip_ws(start);
+    while j > 1 && chars[j - 1] == ':' && chars[j - 2] == ':' {
+        j = skip_ws(j - 2);
+        if j > 0 && chars[j - 1] == '>' {
+            // Qualified path `<...>`: take every identifier inside.
+            let close = j - 1;
+            let mut depth = 0usize;
+            let mut k = close + 1;
+            while k > 0 {
+                k -= 1;
+                match chars[k] {
+                    '>' => depth += 1,
+                    '<' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let inner: String = chars[k + 1..close].iter().collect();
+            segments.extend(identifiers(&inner).into_iter().map(|(_, word)| word));
+            j = skip_ws(k);
+        } else {
+            let end = j;
+            while j > 0 && is_ident(chars[j - 1]) {
+                j -= 1;
+            }
+            if j == end {
+                break;
+            }
+            segments.push(chars[j..end].iter().collect());
+            j = skip_ws(j);
+        }
+    }
+    segments
+}
+
+/// Top-level comma-separated arguments of a `call_args` text (which
+/// starts with the opening `(`), trimmed, trailing empty one dropped.
+fn split_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for c in args.chars().skip(1) {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(current.trim().to_owned());
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_owned());
+    }
+    out
+}
+
+/// Whether `arg` is an integer literal (`1`, `0usize`, `1_000`).
+fn is_int_literal(arg: &str) -> bool {
+    arg.starts_with(|c: char| c.is_ascii_digit())
+        && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Lint one Rust source text.
@@ -335,25 +460,51 @@ fn scan_rust(src: &str) -> Vec<Hit> {
     let mut line_start = 0usize;
     for (index, line) in stripped.split('\n').enumerate() {
         let chars: Vec<char> = line.chars().collect();
-        let push = |hits: &mut Vec<Hit>, what: String| {
-            hits.push(Hit {
-                line: index + 1,
-                what,
-                text: line.trim().to_owned(),
-            });
-        };
         for (start, ident) in identifiers(line) {
             let end = start + ident.chars().count();
-            let member = reached_as_member(&chars, start);
-            if member && RMW_METHODS.contains(&ident.as_str()) {
+            let push = |hits: &mut Vec<Hit>, what: String| {
+                hits.push(Hit {
+                    line: index + 1,
+                    what,
+                    text: line.trim().to_owned(),
+                    raw: line.to_owned(),
+                    span: (start, end),
+                });
+            };
+            let member = member_kind(&chars, start);
+            if member.is_some() && RMW_METHODS.contains(&ident.as_str()) {
                 push(&mut hits, format!(".{ident}"));
-            } else if member && ident == "swap" {
-                let args = call_args(&all, line_start + end).unwrap_or_default();
-                let ordered = identifiers(&args)
-                    .iter()
-                    .any(|(_, word)| ORDERING_WORDS.contains(&word.as_str()));
+            } else if member.is_some() && ident == "swap" {
+                // Atomic `swap(val, order)` vs slice `swap(i, j)`, `Cell`/
+                // `RefCell` `swap(&other)` and `mem::swap(a, b)`. Flag:
+                // * any `swap` whose arguments name an `Ordering`;
+                // * `::swap` on a path through an `Atomic*` type (UFCS
+                //   call or fn pointer, with or without arguments);
+                // * a two-argument `.swap` whose second argument is not an
+                //   integer literal — an atomic's order may sit in a
+                //   variable/field/call; a slice swap with a non-literal
+                //   second index is flagged too (allowlist it).
+                let args = call_args(&all, line_start + end);
+                let ordered = args.as_deref().is_some_and(|args| {
+                    identifiers(args)
+                        .iter()
+                        .any(|(_, word)| ORDERING_WORDS.contains(&word.as_str()))
+                });
+                let atomic_path = member == Some(':')
+                    && path_before(&all, line_start + start)
+                        .iter()
+                        .any(|segment| segment.starts_with("Atomic"));
+                let order_arg = member == Some('.')
+                    && args.as_deref().is_some_and(|args| {
+                        let args = split_args(args);
+                        args.len() == 2 && !is_int_literal(&args[1])
+                    });
                 if ordered {
-                    push(&mut hits, ".swap(.., Ordering)".to_owned());
+                    push(&mut hits, "swap(.., Ordering)".to_owned());
+                } else if atomic_path {
+                    push(&mut hits, "Atomic*::swap".to_owned());
+                } else if order_arg {
+                    push(&mut hits, ".swap(_, <non-literal>)".to_owned());
                 }
             } else if ident.starts_with("atomic_") {
                 // `intrinsics::atomic_*` (core/std intrinsics module).
@@ -383,14 +534,17 @@ fn scan_c(src: &str) -> Vec<Hit> {
     let stripped = strip(src, false);
     let mut hits = Vec::new();
     for (index, line) in stripped.split('\n').enumerate() {
-        for (_, ident) in identifiers(line) {
+        for (start, ident) in identifiers(line) {
             if C_RAW_PREFIXES.iter().any(|p| ident.starts_with(p))
                 || C_RAW_WORDS.contains(&ident.as_str())
             {
+                let end = start + ident.chars().count();
                 hits.push(Hit {
                     line: index + 1,
                     what: ident,
                     text: line.trim().to_owned(),
+                    raw: line.to_owned(),
+                    span: (start, end),
                 });
             }
         }
@@ -454,6 +608,39 @@ fn scan_library() -> (Vec<(String, Hit)>, Vec<String>) {
     (hits, scanned)
 }
 
+/// Whether an occurrence of `needle` in the hit's line covers the hit's
+/// own identifier span (not merely appears somewhere on the line).
+fn needle_covers(hit: &Hit, needle: &str) -> bool {
+    let line: Vec<char> = hit.raw.chars().collect();
+    let needle: Vec<char> = needle.chars().collect();
+    let (start, end) = hit.span;
+    (0..=line.len().saturating_sub(needle.len()))
+        .any(|at| line[at..].starts_with(&needle) && at <= start && end <= at + needle.len())
+}
+
+/// Split `hits` into violations (formatted) and, per `allowlist` entry,
+/// whether it blessed at least one hit.
+fn check_allowlist(
+    hits: &[(String, Hit)],
+    allowlist: &[(&str, &str, &str)],
+) -> (Vec<String>, Vec<bool>) {
+    let mut violations = Vec::new();
+    let mut used = vec![false; allowlist.len()];
+    for (path, hit) in hits {
+        let allowed = allowlist
+            .iter()
+            .position(|(file, needle, _)| file == path && needle_covers(hit, needle));
+        match allowed {
+            Some(index) => used[index] = true,
+            None => violations.push(format!(
+                "  {path}:{}: `{}` in `{}`",
+                hit.line, hit.what, hit.text
+            )),
+        }
+    }
+    (violations, used)
+}
+
 #[test]
 fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
     let (hits, scanned) = scan_library();
@@ -476,20 +663,7 @@ fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
         );
     }
 
-    let mut violations = Vec::new();
-    let mut used = vec![false; ALLOWLIST.len()];
-    for (path, hit) in &hits {
-        let allowed = ALLOWLIST
-            .iter()
-            .position(|(file, needle, _)| file == path && hit.text.contains(needle));
-        match allowed {
-            Some(index) => used[index] = true,
-            None => violations.push(format!(
-                "  {path}:{}: `{}` in `{}`",
-                hit.line, hit.what, hit.text
-            )),
-        }
-    }
+    let (violations, used) = check_allowlist(&hits, ALLOWLIST);
     assert!(
         violations.is_empty(),
         "decision #72: no AMO may run with CPU atomics on symmetric memory — every AMO, \
@@ -534,6 +708,15 @@ fn guard_flags_every_cpu_atomic_self_amo_shape() {
         "cell\n    .fetch_add(1, SeqCst)",
         "atom.swap(v, Ordering::AcqRel)",
         "atom.swap(\n    v,\n    std::sync::atomic::Ordering::SeqCst,\n)",
+        // `swap` with an Ordering held in a variable / field / call, and
+        // `swap` named as a path on an `Atomic*` type (fn pointer, UFCS).
+        "let o = Ordering::SeqCst;\nunsafe { AtomicU64::from_ptr(p).swap(1, o) };",
+        "atom.swap(v, self.order)",
+        "atom.swap(v, order())",
+        "let f = AtomicU64::swap;\nf(atom, v, o);",
+        "AtomicU32::swap(&*p.cast::<AtomicU32>(), v, o)",
+        "core::sync::atomic::AtomicPtr::swap(&a, q, o)",
+        "<AtomicI64>::swap(&a, v, o)",
         "core::intrinsics::atomic_xadd_seqcst(p, 1)",
         "std::intrinsics::atomic_cxchg_seqcst_seqcst(p, e, r)",
         "asm!(\"lock xadd [{p}], {v}\", p = in(reg) p, v = inout(reg) v)",
@@ -543,9 +726,11 @@ fn guard_flags_every_cpu_atomic_self_amo_shape() {
         "_InterlockedExchangeAdd64(p, 1)",
         "core::arch::x86_64::cmpxchg16b(p, e, r, o, o)",
     ];
-    for snippet in rust_bad {
-        assert!(!scan_rust(snippet).is_empty(), "guard missed: {snippet}");
-    }
+    let missed: Vec<_> = rust_bad
+        .iter()
+        .filter(|snippet| scan_rust(snippet).is_empty())
+        .collect();
+    assert!(missed.is_empty(), "guard missed: {missed:#?}");
     let c_bad = [
         "static inline long f(long *p) { return __atomic_fetch_add(p, 1, 5); }",
         "__sync_fetch_and_add(p, 1);",
@@ -578,6 +763,9 @@ fn guard_ignores_non_rmw_atomics_transport_calls_and_prose() {
         "crate::rma::atomic_fadd::<u64>(0, offset, 1)",
         "crate::rma::atomic_add_post::<u32>(pe, offset, 1)",
         "slots.swap(0, 1); std::mem::swap(&mut a, &mut b);",
+        "core::mem::swap(x, y); mem::swap(&mut a, &mut b); swap(&mut a, &mut b);",
+        "cell.swap(&other); ring.swap(3, 7);",
+        "let f = std::mem::swap::<u64>;",
         "// a.fetch_add(1, SeqCst) in a line comment",
         "/* outer /* nested a.fetch_add(1, SeqCst) */ still a comment */ let x = 1;",
         "/// docs: `AtomicU64::from_ptr(p).fetch_add(1, SeqCst)` and asm!(..)",
@@ -612,4 +800,50 @@ fn stripping_preserves_line_numbers() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].line, 5);
     assert_eq!(hits[0].what, ".fetch_add");
+}
+
+#[test]
+fn allowlist_blesses_only_the_rmw_its_needle_names() {
+    const LIST: &[(&str, &str, &str)] = &[("src/x.rs", "self.count.fetch_add(", "test")];
+    let scan = |src: &str| -> Vec<(String, Hit)> {
+        scan_rust(src)
+            .into_iter()
+            .map(|hit| ("src/x.rs".to_owned(), hit))
+            .collect()
+    };
+    // The allowlisted counter alone: blessed, entry used.
+    let (violations, used) = check_allowlist(&scan("self.count.fetch_add(1, Relaxed);"), LIST);
+    assert!(violations.is_empty(), "{violations:?}");
+    assert_eq!(used, [true]);
+    // A second RMW on the SAME line as the allowlisted counter is not
+    // blessed by it.
+    let (violations, _) = check_allowlist(
+        &scan("self.count.fetch_add(1, Relaxed); local.fetch_or(m, SeqCst);"),
+        LIST,
+    );
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains(".fetch_or"), "{violations:?}");
+    // Same counter name, different method: not blessed either.
+    let (violations, used) = check_allowlist(&scan("self.count.fetch_xor(1, Relaxed);"), LIST);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(used, [false]);
+}
+
+#[test]
+fn known_residual_misses_stay_documented() {
+    // The module docs list these as shapes the lexical lint does NOT
+    // flag. If one starts being flagged, update "Known residual misses".
+    let residual = [
+        "use core::intrinsics::*;\nunsafe { atomic_xadd_seqcst(p, 1) }",
+        "use core::intrinsics::{atomic_xadd_seqcst};\nunsafe { atomic_xadd_seqcst(p, 1) }",
+        "macro_rules! m { ($a:ident) => { atom.$a(1, o) }; }\nm!(fetch_add);",
+        "type A = AtomicU64;\nA::swap(&a, v, o);",
+    ];
+    for snippet in residual {
+        let hits = scan_rust(snippet);
+        assert!(
+            hits.is_empty(),
+            "now flagged — update the module's residual-miss list: `{snippet}`: {hits:?}"
+        );
+    }
 }

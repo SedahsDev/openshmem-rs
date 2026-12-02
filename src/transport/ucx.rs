@@ -344,8 +344,8 @@ impl Transport for UcxTransport {
     type GetOp = UcxGetOp;
     type Worker = ucx_sys::worker::Worker;
 
-    /// Create a context requesting RMA, exported-memory-handle, and 64-bit
-    /// AMO support.
+    /// Create a context requesting tag matching, RMA, and 32- and 64-bit
+    /// AMO support (`Tag | Rma | Amo32 | Amo64`).
     ///
     /// Context creation is the capability gate: UCX returns an error when no
     /// usable transport satisfies the requested feature set. The worker is
@@ -1602,15 +1602,19 @@ mod tests {
         assert_eq!(&lb.target[..source.len()], &source[..]);
     }
 
-    /// The public `atomic_*` wrappers and signed bit-pattern casts are
-    /// runtime-untested pending a multi-PE AMO-capable fixture; the
-    /// loopback endpoint cannot exercise UCX atomics (no AM handler).
-    /// This test pins the backend's own AMO surface over a locally
-    /// registered target, kept `#[ignore]`d for the same reason it
-    /// always was: a loopback self transport cannot execute UCX
-    /// atomics, so it only runs where the transport can serve them.
+    /// Pins the backend's own 64-bit AMO surface (strict swap/add/xor/
+    /// and/or/cswap, then the fetch family, each value checked) over a
+    /// locally registered target through the loopback (self) endpoint —
+    /// the same endpoint kind a self-targeted SHMEM AMO uses (#72). The
+    /// UCX `self` transport serves 4- and 8-byte atomics on its
+    /// `self/memory` lane (`UCX_PROTO_INFO=y`), so this runs in
+    /// plain `cargo test --lib`: verified against UCX 1.20.1 (Beast) and
+    /// Ubuntu 24.04's libucx 1.16.0 (what CI links) with CI's
+    /// `UCX_TLS=self,sm,tcp`. It does NOT cover the public `atomic_*`
+    /// wrappers, the 32-bit lane or cross-PE AMOs; those are the DVM
+    /// tests in `crate::rma` (`dvm_amo_contention_every_pe_including_owner`
+    /// and its siblings), which CI skips.
     #[test]
-    #[ignore = "loopback self transport cannot execute UCX atomics (no AM handler); requires a multi-PE AMO-capable fixture"]
     fn loopback_integer_atomics_use_real_completion_and_fetch_replies() {
         let transport = UcxTransport::new(1).expect("UCX transport");
         let mut target = vec![0_u64; 1];
