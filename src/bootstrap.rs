@@ -1,5 +1,6 @@
-//! PMIx KVS bootstrap for transport addresses and symmetric-region
-//! records (the heap and the executable's data segment).
+//! PMIx KVS bootstrap for transport addresses, symmetric-region records
+//! (the heap and the executable's data segment), and the executable
+//! identity (#76, see [`crate::exeid`]).
 
 use std::{collections::BTreeMap, ffi::CStr};
 
@@ -8,6 +9,7 @@ use pmix::{PmixClient, PmixScope, PmixValueBuilder, get_value, put_value};
 use crate::{
     dataseg::DataSegment,
     error::{Error, Result},
+    exeid::ExecutableId,
     symheap::{PeerRkeys, SymHeap},
     transport::{PeerSegment, Transport},
 };
@@ -26,6 +28,8 @@ pub static DATA_SIZE_KEY: &CStr = c"shmem.data.size";
 /// This PE's data-segment remote-access descriptor (published only when
 /// the size is nonzero: a PMIx byte object cannot be empty).
 pub static DATA_RKEY_KEY: &CStr = c"shmem.data.rkey";
+/// This PE's executable identity ([`ExecutableId::as_bytes`]).
+pub static EXE_ID_KEY: &CStr = c"shmem.exe.id";
 
 const WORKER_ADDR_GET_KEY: &[u8] = b"shmem.worker.addr\0";
 const HEAP_RKEY_GET_KEY: &[u8] = b"shmem.heap.rkey\0";
@@ -35,11 +39,13 @@ const HEAP_SIZE_GET_KEY: &[u8] = b"shmem.heap.size\0";
 const DATA_BASE_GET_KEY: &[u8] = b"shmem.data.base\0";
 const DATA_SIZE_GET_KEY: &[u8] = b"shmem.data.size\0";
 const DATA_RKEY_GET_KEY: &[u8] = b"shmem.data.rkey\0";
+const EXE_ID_GET_KEY: &[u8] = b"shmem.exe.id\0";
 
-/// One connected peer: the backend's fully-addressed endpoint plus the
+/// One connected peer: the backend's fully-addressed endpoint, the
 /// peer's heap base (the geometry the hot path validates offsets
-/// against). The endpoint handle owns its own destroy-order discipline
-/// (see the backend's `Ep` type); this wrapper is plain composition.
+/// against), and whether the peer runs this PE's executable. The
+/// endpoint handle owns its own destroy-order discipline (see the
+/// backend's `Ep` type); this wrapper is plain composition.
 // The sealed crate-internal transport trait bounds a `pub` struct:
 // `private_bounds` fires because the bound is not public — externally
 // only the compile-time `Backend` alias can ever instantiate this
@@ -48,6 +54,13 @@ const DATA_RKEY_GET_KEY: &[u8] = b"shmem.data.rkey\0";
 pub struct PeerConnection<T: Transport> {
     pub(crate) ep: T::Ep,
     pub heap_base: u64,
+    /// The peer published the same [`ExecutableId`] as this PE (always
+    /// true for this PE itself). When false the peer's data segment is
+    /// not connected: static and global variables are not symmetric
+    /// between different executables (§shmem_addr_accessible), so RMA and
+    /// AMO to a data-segment address on that peer are refused (see
+    /// `crate::rma`), and §shmem_pe_accessible reports 0 for it.
+    pub(crate) same_executable: bool,
 }
 
 // SAFETY: the backend `Ep` handles may embed raw, intentionally
@@ -132,10 +145,18 @@ fn get_u64(peer_proc: &pmix::Proc, get_key: &[u8]) -> Result<u64> {
 ///
 /// The data segment (global and static variables, §Memory Model; see
 /// [`crate::dataseg`]) is exchanged the same way — base, size, and
-/// descriptor under `shmem.data.*` — and a peer whose segment size differs
-/// fails the bootstrap: the same variable can only be at the same offset
-/// on every PE when every PE runs the same executable, and unequal sizes
-/// prove they do not.
+/// descriptor under `shmem.data.*` — together with each PE's
+/// [`ExecutableId`] (`shmem.exe.id`). Static data is symmetric only
+/// between PEs running the same executable (§shmem_addr_accessible,
+/// §shmem_pe_accessible), so:
+///
+/// - a peer with the SAME identity must report the same data-segment size
+///   (anything else is an internal inconsistency and fails the
+///   bootstrap), and its data segment is connected;
+/// - a peer with a DIFFERENT identity (an MPMD job's other app context)
+///   is connected for the symmetric heap only: its data-segment record is
+///   not read, and [`PeerConnection::same_executable`] is false.
+///
 /// The bound notes in `SymHeap::new` apply here too: the backend alias is
 /// the compile-time-selected concrete type, so this stays backend-agnostic
 /// across builds while resolving to one transport per build.
@@ -150,6 +171,8 @@ pub fn handshake(
     if size == 0 {
         return Err(Error::Usage("bootstrap job size must be nonzero"));
     }
+    let identity = ExecutableId::current()?;
+    put_bytes(EXE_ID_KEY, identity.as_bytes())?;
     put_bytes(WORKER_ADDR_KEY, transport.packed_address()?)?;
     put_bytes(HEAP_RKEY_KEY, heap.packed_rkey())?;
     let mut base = PmixValueBuilder::new()
@@ -199,18 +222,24 @@ pub fn handshake(
                  SHMEM_SYMMETRIC_SIZE) and SHMEM_SYMMETRIC_HEAP_ALLOCATE",
             ));
         }
+        // Executable identity (§shmem_pe_accessible): only a peer running
+        // this executable shares the data-segment layout.
+        let same_executable = ExecutableId::from_published(
+            get_value(&peer_proc, EXE_ID_GET_KEY, None)
+                .map_err(Error::from)?
+                .bytes_copy(),
+        ) == identity;
         // Data-segment symmetry (§Memory Model: a symmetric object has the
         // same size on every PE) — checked, like the heap's, before the
-        // endpoint exists.
+        // endpoint exists, between PEs of the same executable.
         let peer_data_size = get_u64(&peer_proc, DATA_SIZE_GET_KEY)?;
-        if peer_data_size != data.size() as u64 {
+        if same_executable && peer_data_size != data.size() as u64 {
             return Err(Error::Internal(
-                "peer PE bootstrapped a data segment of a different size: every \
-                 PE must run the same executable for global and static variables \
-                 to be symmetric",
+                "peer PE runs the same executable but bootstrapped a data segment \
+                 of a different size",
             ));
         }
-        let peer_data = if peer_data_size == 0 {
+        let peer_data = if !same_executable || peer_data_size == 0 {
             None
         } else {
             let descriptor = get_value(&peer_proc, DATA_RKEY_GET_KEY, None)
@@ -234,7 +263,14 @@ pub fn handshake(
             }),
         )?;
         peer_rkeys.insert(pe, heap_base, rkey_bytes);
-        peers.insert(pe, std::sync::Arc::new(PeerConnection { ep, heap_base }));
+        peers.insert(
+            pe,
+            std::sync::Arc::new(PeerConnection {
+                ep,
+                heap_base,
+                same_executable,
+            }),
+        );
     }
     Ok(Bootstrap { peer_rkeys, peers })
 }
@@ -254,6 +290,7 @@ mod tests {
             (DATA_BASE_KEY, DATA_BASE_GET_KEY),
             (DATA_SIZE_KEY, DATA_SIZE_GET_KEY),
             (DATA_RKEY_KEY, DATA_RKEY_GET_KEY),
+            (EXE_ID_KEY, EXE_ID_GET_KEY),
         ] {
             assert!(!put.to_bytes().contains(&0));
             assert_eq!(get.last(), Some(&0));
@@ -288,6 +325,8 @@ mod tests {
             handshake(&client, &transport, &heap, &data, size).expect("bootstrap handshake");
         assert_eq!(result.peers.len(), size);
         assert!(result.peers.values().all(|peer| peer.heap_base != 0));
+        // SPMD launch: every peer (this PE included) runs this executable.
+        assert!(result.peers.values().all(|peer| peer.same_executable));
         client.disconnect(None).expect("PMIx finalize");
     }
 }

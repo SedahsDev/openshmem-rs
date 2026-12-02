@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_ptr`, `shmem_addr_accessible`, `shmem_pe_accessible` with
+  same-executable (MPMD) semantics (#76).** `init` now exchanges an
+  executable identity (new `exeid` module: the main program's GNU build ID,
+  else a hash of `/proc/self/exe`) and records per peer whether it runs
+  this PE's executable. A peer running a different executable is connected
+  for the symmetric heap only: RMA/AMO to a data-segment address on it fail
+  with a usage error, and the data-segment size check now applies only
+  between PEs of the same executable (it used to fail `init` for any MPMD
+  job with unequal segment sizes). New core queries
+  `addr::{pe_accessible, addr_accessible, local_pointer}`; `local_pointer` /
+  `shmem_ptr` return the object itself for the calling PE and NULL for
+  peers. New C example `ptr_accessible.c`; `tools/data_segment_checks.sh`
+  now covers MPMD jobs of equal, different, and equal-size-but-different
+  executables.
 - **One atomic domain: every AMO, self-targeted included, goes through
   the transport (#72).** The decision is now enforced and tested: a
   lexical source lint (`amo_guard`, run by `cargo test --lib`) fails on

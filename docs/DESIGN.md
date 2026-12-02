@@ -93,8 +93,14 @@ registers the main executable's writable data. It finds that data with
 `dl_iterate_phdr`: the writable `PT_LOAD` minus `PT_GNU_RELRO`,
 page-widened. The GNU linker symbols are not used, because inside
 `libopenshmem.so` they would name the DSO's own data. The bootstrap
-publishes `shmem.data.{base,size,rkey}` and fails `init` if two PEs report
-different sizes. The same-executable assumption is documented in
+publishes `shmem.data.{base,size,rkey}` next to an executable identity
+(`src/exeid.rs`, #76: the main program's GNU build ID, else a hash of
+`/proc/self/exe`). Static data is symmetric only between PEs running the
+same executable (§shmem_addr_accessible), so a peer with a different
+identity is connected for the heap only: `shmem_pe_accessible` reports 0
+for it, `shmem_addr_accessible` reports its statics as 0, and RMA/AMO to a
+data-segment address on it is refused. Two PEs with the same identity but
+different segment sizes fail `init`. The rule is documented in
 `src/addr.rs`.
 
 Every RMA/AMO routine takes an `addr::SymAddr`, a region (`Heap` | `Data`)
