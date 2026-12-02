@@ -349,7 +349,7 @@ pub fn init() -> Result<()> {
             return Err(error);
         }
     };
-    let heap = match SymHeap::with_mode(&transport, heap_config.size, heap_config.mode) {
+    let mut heap = match SymHeap::with_mode(&transport, heap_config.size, heap_config.mode) {
         Ok(heap) => heap,
         Err(error) => {
             let _ = client.disconnect(None);
@@ -387,6 +387,9 @@ pub fn init() -> Result<()> {
         "init: bootstrap complete, {} peer endpoints",
         peers.len()
     ));
+    // Allocator determinism input (see `crate::symheap`): every PE derives
+    // the same heap-base congruence from the same published bases.
+    heap.agree_base_congruence(peers.values().map(|peer| peer.heap_base));
     // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
     // not for sharing across threads: the backend transport is deliberately
     // `!Send + !Sync` (master-thread-only handles inside, under both
@@ -1265,15 +1268,15 @@ mod tests {
             expected
         );
         let whole = crate::symheap::malloc(expected).expect("whole-heap allocation");
-        assert!(matches!(
+        assert_eq!(
             crate::symheap::malloc(crate::symheap::HEAP_ALIGNMENT),
-            Err(Error::Usage(_))
-        ));
+            Err(Error::HeapExhausted)
+        );
         crate::symheap::free(whole).expect("free");
-        assert!(matches!(
+        assert_eq!(
             crate::symheap::malloc(expected + crate::symheap::HEAP_ALIGNMENT),
-            Err(Error::Usage(_))
-        ));
+            Err(Error::HeapExhausted)
+        );
         finalize().expect("PMIx finalize");
     }
 
