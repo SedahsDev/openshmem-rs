@@ -188,6 +188,53 @@ The audit fails on any of these:
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 
+## Environment variables
+
+The four 1.3 variables (§Environment Variables) are implemented in the
+core crate, so the Rust and C surfaces read them identically:
+
+| Variable | Value | Effect |
+|---|---|---|
+| `SMA_SYMMETRIC_SIZE` | non-negative integer | symmetric heap size in bytes (default 64 MiB = 67108864) |
+| `SMA_VERSION` | any | PE 0 prints the library version line to stdout at `shmem_init` |
+| `SMA_INFO` | any | PE 0 prints help text about these variables to stdout at `shmem_init` |
+| `SMA_DEBUG` | any | every PE prints init/finalize trace lines (`openshmem[debug] pe <n>: ...`) to stderr |
+
+- "Any" means *set*: an empty value enables `SMA_VERSION`, `SMA_INFO` and
+  `SMA_DEBUG`; only unsetting disables them. They print once per process.
+- `SMA_SYMMETRIC_SIZE` is a decimal byte count. **Extension:** a single
+  `K`, `M` or `G` suffix (case-insensitive) multiplies it by 2^10, 2^20 or
+  2^30. The capacity is the value rounded up to the heap's 16-byte
+  allocation unit, and a value below 16 (including `0`) gives the
+  16-byte minimum heap.
+- **`SHMEM_SYMMETRIC_SIZE`** (the 1.4 name) is accepted as an alias with
+  the same syntax. It is read only when `SMA_SYMMETRIC_SIZE` is unset.
+  When both are set, `SMA_SYMMETRIC_SIZE` wins and the alias is not
+  parsed at all.
+- A malformed value (empty, signed, fractional, any other suffix), an
+  overflowing one (above the largest heap size, `isize::MAX` rounded
+  down to 16 bytes, or a suffix product that overflows),
+  or a non-UTF-8 value of the variable in effect is a fatal `shmem_init`
+  error that names the variable, for example
+  `openshmem: shmem_init: usage error: SMA_SYMMETRIC_SIZE is not a
+  non-negative integer byte count (optional K/M/G suffix)`. There is no
+  fallback to the default. The value is checked before PMIx is contacted,
+  so every PE fails on its own and none waits for a peer. Under its
+  default policy prterun terminates the job when the first PE exits
+  non-zero, so a slower PE may be killed before it prints the message.
+- A value that parses but is larger than the host can provide fails at
+  heap registration. For the UCX-allocated heap that is a UCX error. For
+  the private heap, a failed allocation aborts the process (or the
+  kernel's OOM killer ends it while the heap is zeroed).
+- Every PE must use the same size. The bootstrap exchange checks this and
+  fails `shmem_init` on a mismatch.
+
+`tools/sma_env_check.sh [np ...]` (default `2 3`) runs
+`tests-c/sma_symmetric_size.c` under each configuration: sizes, the
+suffix, rounding, precedence, the alias, the default, the abort cases
+(it checks every rank's exit status and stderr), and the three
+informational variables.
+
 ## Local DVM smoke
 
 ```sh
