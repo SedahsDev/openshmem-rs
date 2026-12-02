@@ -18,6 +18,10 @@ license = "MIT"
 
 [dependencies]
 pmix = { path = "../pmix-rs" }
+# `dl_iterate_phdr` + the ELF program-header types/constants that locate
+# the executable's data segment (src/dataseg.rs); already in the graph
+# through pmix-rs and ucx-rs.
+libc = "0.2"
 # Sibling SedahsDev bindings, checked out next to this crate by CI
 # (.github/workflows/ci.yml clones ../ucx-rs, ../pmix-rs, ../ucc-rs), so
 # the path must stay RELATIVE — an absolute home path breaks the

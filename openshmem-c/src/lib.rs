@@ -88,28 +88,18 @@ fn check<T>(routine: &str, result: shmem::error::Result<T>) -> T {
     }
 }
 
-/// Translate a local address range `[addr, addr + len)` into a symmetric
-/// heap offset, or terminate the job when the range is not inside the heap.
+/// Translate a local address range `[addr, addr + len)` into the symmetric
+/// address of the corresponding object on every PE, or terminate the job
+/// when the range is not a symmetric data object.
 ///
-/// Phase 0 supports symmetric HEAP objects only; static/global data objects
-/// (also symmetric in C per the 1.3 memory model) arrive with the core
-/// address resolver in #53.
-fn heap_offset(routine: &str, addr: *const c_void, len: usize) -> usize {
-    let base = check(routine, shmem::symheap::heap_base()) as usize;
-    let capacity = check(routine, shmem::symheap::heap_capacity());
-    let in_heap = (addr as usize)
-        .checked_sub(base)
-        .filter(|offset| offset.checked_add(len).is_some_and(|end| end <= capacity));
-    match in_heap {
-        Some(offset) => offset,
-        None => fatal(
-            routine,
-            Error::Usage(
-                "address range is not inside the symmetric heap (static/global \
-                 symmetric data is not supported yet, see #53)",
-            ),
-        ),
-    }
+/// Every pointer-addressed routine goes through this one function, which
+/// is the core resolver (`shmem::addr::resolve`): symmetric heap first (one
+/// range check), then the executable's data segment — global and static
+/// variables, §Memory Model. Objects in shared libraries are not symmetric
+/// (§Memory Model: they "must not be defined in a DSO").
+#[inline]
+fn symmetric_address(routine: &str, addr: *const c_void, len: usize) -> shmem::addr::SymAddr {
+    check(routine, shmem::addr::resolve(addr as usize, len))
 }
 
 /// Convert a C PE number to the core's `usize`, rejecting negatives.
@@ -301,9 +291,11 @@ pub unsafe extern "C" fn shfree(ptr: *mut c_void) {
 ///
 /// # Safety
 ///
-/// `source` must be valid for `nelems` byte reads; `dest` must be a
-/// symmetric heap address on this PE whose `nelems`-byte range is inside
-/// the heap (checked: a violation terminates the job).
+/// `source` must be valid for `nelems` byte reads; `dest` must be the
+/// address of a symmetric data object on this PE — in the symmetric heap
+/// or a global/static variable of the executable — whose `nelems`-byte
+/// range lies inside that region (checked: a violation terminates the
+/// job).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shmem_putmem(
     dest: *mut c_void,
@@ -319,10 +311,10 @@ pub unsafe extern "C" fn shmem_putmem(
     if nelems == 0 {
         return;
     }
-    let offset = heap_offset(ROUTINE, dest, nelems);
+    let target = symmetric_address(ROUTINE, dest, nelems);
     // SAFETY: caller contract — `source` is valid for `nelems` reads.
     let bytes = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), nelems) };
-    check(ROUTINE, shmem::rma::putmem(pe, bytes, offset));
+    check(ROUTINE, shmem::rma::putmem(pe, bytes, target));
 }
 
 /// `void shmem_getmem(void *dest, const void *source, size_t nelems, int pe)`.
@@ -332,8 +324,9 @@ pub unsafe extern "C" fn shmem_putmem(
 /// # Safety
 ///
 /// `dest` must be valid for `nelems` byte writes and must not overlap the
-/// heap range being read on this PE; `source` must be a symmetric heap
-/// address whose `nelems`-byte range is inside the heap (checked).
+/// symmetric range being read on this PE; `source` must be the address of
+/// a symmetric data object (heap or a global/static variable) whose
+/// `nelems`-byte range lies inside that region (checked).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shmem_getmem(
     dest: *mut c_void,
@@ -348,11 +341,11 @@ pub unsafe extern "C" fn shmem_getmem(
     if nelems == 0 {
         return;
     }
-    let offset = heap_offset(ROUTINE, source, nelems);
+    let target = symmetric_address(ROUTINE, source, nelems);
     // SAFETY: caller contract — `dest` is valid for `nelems` writes and is
     // not otherwise borrowed for the duration of the call.
     let bytes = unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>(), nelems) };
-    check(ROUTINE, shmem::rma::getmem_into(pe, offset, bytes));
+    check(ROUTINE, shmem::rma::getmem_into(pe, target, bytes));
 }
 
 // ───────────────────────────── Ordering / completion / sync ──────────────────

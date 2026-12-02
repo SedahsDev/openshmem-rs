@@ -1,13 +1,15 @@
-//! PMIx KVS bootstrap for transport addresses and symmetric-heap records.
+//! PMIx KVS bootstrap for transport addresses and symmetric-region
+//! records (the heap and the executable's data segment).
 
 use std::{collections::BTreeMap, ffi::CStr};
 
 use pmix::{PmixClient, PmixScope, PmixValueBuilder, get_value, put_value};
 
 use crate::{
+    dataseg::DataSegment,
     error::{Error, Result},
     symheap::{PeerRkeys, SymHeap},
-    transport::Transport,
+    transport::{PeerSegment, Transport},
 };
 
 pub static WORKER_ADDR_KEY: &CStr = c"shmem.worker.addr";
@@ -17,12 +19,22 @@ pub static HEAP_BASE_KEY: &CStr = c"shmem.heap.base";
 pub static HEAP_ALLOC_KEY: &CStr = c"shmem.heap.alloc";
 /// This PE's symmetric-heap capacity in bytes.
 pub static HEAP_SIZE_KEY: &CStr = c"shmem.heap.size";
+/// This PE's data-segment base (the executable's `.data` + `.bss`).
+pub static DATA_BASE_KEY: &CStr = c"shmem.data.base";
+/// This PE's data-segment size in bytes (0 = no data segment).
+pub static DATA_SIZE_KEY: &CStr = c"shmem.data.size";
+/// This PE's data-segment remote-access descriptor (published only when
+/// the size is nonzero: a PMIx byte object cannot be empty).
+pub static DATA_RKEY_KEY: &CStr = c"shmem.data.rkey";
 
 const WORKER_ADDR_GET_KEY: &[u8] = b"shmem.worker.addr\0";
 const HEAP_RKEY_GET_KEY: &[u8] = b"shmem.heap.rkey\0";
 const HEAP_BASE_GET_KEY: &[u8] = b"shmem.heap.base\0";
 const HEAP_ALLOC_GET_KEY: &[u8] = b"shmem.heap.alloc\0";
 const HEAP_SIZE_GET_KEY: &[u8] = b"shmem.heap.size\0";
+const DATA_BASE_GET_KEY: &[u8] = b"shmem.data.base\0";
+const DATA_SIZE_GET_KEY: &[u8] = b"shmem.data.size\0";
+const DATA_RKEY_GET_KEY: &[u8] = b"shmem.data.rkey\0";
 
 /// One connected peer: the backend's fully-addressed endpoint plus the
 /// peer's heap base (the geometry the hot path validates offsets
@@ -117,6 +129,13 @@ fn get_u64(peer_proc: &pmix::Proc, get_key: &[u8]) -> Result<u64> {
 /// initialization instead of producing a silently misaligned heap: symmetric
 /// offsets only denote the same range on every PE when the mode and size
 /// match everywhere.
+///
+/// The data segment (global and static variables, §Memory Model; see
+/// [`crate::dataseg`]) is exchanged the same way — base, size, and
+/// descriptor under `shmem.data.*` — and a peer whose segment size differs
+/// fails the bootstrap: the same variable can only be at the same offset
+/// on every PE when every PE runs the same executable, and unequal sizes
+/// prove they do not.
 /// The bound notes in `SymHeap::new` apply here too: the backend alias is
 /// the compile-time-selected concrete type, so this stays backend-agnostic
 /// across builds while resolving to one transport per build.
@@ -125,6 +144,7 @@ pub fn handshake(
     client: &PmixClient,
     transport: &crate::transport::Backend,
     heap: &SymHeap,
+    data: &DataSegment,
     size: usize,
 ) -> Result<Bootstrap> {
     if size == 0 {
@@ -139,6 +159,11 @@ pub fn handshake(
     put_value(PmixScope::Global.to_raw(), HEAP_BASE_KEY, &mut base).map_err(pmix_error)?;
     put_u64(HEAP_ALLOC_KEY, heap.alloc_mode().as_u64())?;
     put_u64(HEAP_SIZE_KEY, heap.capacity() as u64)?;
+    put_u64(DATA_BASE_KEY, data.base())?;
+    put_u64(DATA_SIZE_KEY, data.size() as u64)?;
+    if let Some(descriptor) = data.packed_descriptor() {
+        put_bytes(DATA_RKEY_KEY, descriptor)?;
+    }
     pmix::commit().map_err(pmix_error)?;
     let wildcard = client
         .proc_with_nspace(pmix::RANK_WILDCARD)
@@ -174,7 +199,40 @@ pub fn handshake(
                  SHMEM_SYMMETRIC_SIZE) and SHMEM_SYMMETRIC_HEAP_ALLOCATE",
             ));
         }
-        let ep = transport.create_endpoint(&address, &rkey_bytes, heap_base)?;
+        // Data-segment symmetry (§Memory Model: a symmetric object has the
+        // same size on every PE) — checked, like the heap's, before the
+        // endpoint exists.
+        let peer_data_size = get_u64(&peer_proc, DATA_SIZE_GET_KEY)?;
+        if peer_data_size != data.size() as u64 {
+            return Err(Error::Internal(
+                "peer PE bootstrapped a data segment of a different size: every \
+                 PE must run the same executable for global and static variables \
+                 to be symmetric",
+            ));
+        }
+        let peer_data = if peer_data_size == 0 {
+            None
+        } else {
+            let descriptor = get_value(&peer_proc, DATA_RKEY_GET_KEY, None)
+                .map_err(Error::from)?
+                .bytes_copy();
+            let base = get_u64(&peer_proc, DATA_BASE_GET_KEY)?;
+            if descriptor.is_empty() || base == 0 {
+                return Err(Error::Internal(
+                    "peer published incomplete data-segment metadata",
+                ));
+            }
+            Some((descriptor, base))
+        };
+        let ep = transport.create_endpoint(
+            &address,
+            &rkey_bytes,
+            heap_base,
+            peer_data.as_ref().map(|(descriptor, base)| PeerSegment {
+                descriptor,
+                base: *base,
+            }),
+        )?;
         peer_rkeys.insert(pe, heap_base, rkey_bytes);
         peers.insert(pe, std::sync::Arc::new(PeerConnection { ep, heap_base }));
     }
@@ -193,6 +251,9 @@ mod tests {
             (HEAP_BASE_KEY, HEAP_BASE_GET_KEY),
             (HEAP_ALLOC_KEY, HEAP_ALLOC_GET_KEY),
             (HEAP_SIZE_KEY, HEAP_SIZE_GET_KEY),
+            (DATA_BASE_KEY, DATA_BASE_GET_KEY),
+            (DATA_SIZE_KEY, DATA_SIZE_GET_KEY),
+            (DATA_RKEY_KEY, DATA_RKEY_GET_KEY),
         ] {
             assert!(!put.to_bytes().contains(&0));
             assert_eq!(get.last(), Some(&0));
@@ -216,13 +277,15 @@ mod tests {
         let client = PmixClient::connect_new(None).expect("PMIx init");
         let transport = UcxTransport::new(2).expect("UCX worker");
         let heap = SymHeap::new(&transport).expect("symmetric heap");
+        let data = DataSegment::register(&transport).expect("data segment");
         let size = client
             .proc_with_nspace(pmix::RANK_WILDCARD)
             .ok()
             .and_then(|proc| get_value(&proc, pmix::JOB_SIZE, None).ok())
             .map(|value| value.uint32() as usize)
             .unwrap_or(2);
-        let result = handshake(&client, &transport, &heap, size).expect("bootstrap handshake");
+        let result =
+            handshake(&client, &transport, &heap, &data, size).expect("bootstrap handshake");
         assert_eq!(result.peers.len(), size);
         assert!(result.peers.values().all(|peer| peer.heap_base != 0));
         client.disconnect(None).expect("PMIx finalize");

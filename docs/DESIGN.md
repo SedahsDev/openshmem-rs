@@ -85,6 +85,29 @@ buffer before completion. Empty operations are no-ops.
 Application code cannot build a `SymPtr` from a raw pointer; only `SymAlloc`
 produces them, and only the crate converts them to remote addresses.
 
+### Static and global data, and the resolver (#69)
+
+OpenSHMEM 1.3 §Memory Model also makes global and static variables
+symmetric, as long as they are not defined in a DSO. `src/dataseg.rs`
+registers the main executable's writable data. It finds that data with
+`dl_iterate_phdr`: the writable `PT_LOAD` minus `PT_GNU_RELRO`,
+page-widened. The GNU linker symbols are not used, because inside
+`libopenshmem.so` they would name the DSO's own data. The bootstrap
+publishes `shmem.data.{base,size,rkey}` and fails `init` if two PEs report
+different sizes. The same-executable assumption is documented in
+`src/addr.rs`.
+
+Every RMA/AMO routine takes an `addr::SymAddr`, a region (`Heap` | `Data`)
+plus an offset from that region's base. A plain `usize` converts as a
+heap offset, so heap-offset callers do not change. `addr::resolve(addr, len)`
+maps a local address to a `SymAddr`: it checks the heap first (one range
+check against the snapshot geometry), then the data segment. The C shim
+calls it for every pointer-addressed routine. Each backend maps the region
+to its own addressing:
+
+- UCX: the region's base plus the offset, with that region's rkey.
+- libfabric: the region's job-wide MR key, with the offset taken directly.
+
 ## Native libs
 
 System PMIx 5.0.7, system UCX 1.19.0, **no system UCC**. PMIx daemon/DVM tests need

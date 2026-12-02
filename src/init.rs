@@ -90,6 +90,10 @@ pub(crate) struct ShmemState {
     #[allow(dead_code)]
     pub(crate) peers: BTreeMap<u32, Arc<PeerConnection<Backend>>>,
     pub(crate) heap: SymHeap,
+    /// The executable's registered data segment (global and static
+    /// variables, #69): a backend registration like the heap's, so it is
+    /// declared before the transport too.
+    pub(crate) data: crate::dataseg::DataSegment,
     pub(crate) transport: Arc<Backend>,
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
@@ -152,6 +156,11 @@ pub(crate) struct HotContext {
     /// The native barrier engine's state (#75): the offset of its
     /// reserved symmetric counter block and this PE's consumed counts.
     pub(crate) barrier: crate::barrier::SyncState,
+    /// This PE's data-segment base and size (immutable geometry; size 0 =
+    /// no data segment) — the resolver's second region
+    /// ([`crate::addr::resolve`]).
+    pub(crate) data_base: u64,
+    pub(crate) data_size: usize,
 }
 
 /// The published [`HotContext`] snapshot: null = not initialized / torn down.
@@ -404,7 +413,15 @@ pub fn init() -> Result<()> {
         }
     };
 
-    let bootstrap = match handshake(&client, &transport, &heap, size) {
+    let data = match crate::dataseg::DataSegment::register(&transport) {
+        Ok(data) => data,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+
+    let bootstrap = match handshake(&client, &transport, &heap, &data, size) {
         Ok(bootstrap) => bootstrap,
         Err(error) => {
             let _ = client.disconnect(None);
@@ -455,6 +472,7 @@ pub fn init() -> Result<()> {
                 drop(peers);
                 drop(peer_rkeys);
                 drop(heap);
+                drop(data);
                 drop(transport);
                 return Err(error);
             }
@@ -467,6 +485,7 @@ pub fn init() -> Result<()> {
         progress,
         peers,
         heap,
+        data,
         transport,
         #[cfg(feature = "collectives")]
         collectives: None,
@@ -512,6 +531,8 @@ pub fn init() -> Result<()> {
         heap_base: state.heap.local_base(),
         heap_capacity: state.heap.capacity(),
         barrier,
+        data_base: state.data.base(),
+        data_size: state.data.size(),
     };
     publish_hot(hot);
     crate::env::debug(format_args!("init: complete"));
@@ -933,7 +954,8 @@ pub fn global_exit(status: i32) -> ! {
 ///   the #44 order: held-request barrier → UCC
 ///   runtime dropped (state's clone) → graceful endpoint close + flush (an
 ///   implicit quiet for any outstanding posted AMO) →
-///   PMIx fence → heap unmap (safe: the leaked snapshot's transport Arc
+///   PMIx fence → heap unmap, then data-segment deregistration (the
+///   executable's memory itself stays; safe: the leaked snapshot's transport Arc
 ///   keeps the UCX context / libfabric domain alive past the unmap —
 ///   1.3's finalize notes make the symmetric heap inaccessible once
 ///   released) → PMIx disconnect.
@@ -1175,6 +1197,7 @@ pub fn finalize() -> Result<()> {
     let crate::init::ShmemState {
         peers,
         heap,
+        data,
         transport,
         client,
         exit_handler,
@@ -1184,6 +1207,7 @@ pub fn finalize() -> Result<()> {
     drop(peer_rkeys);
     drop(peers);
     drop(heap);
+    drop(data);
     drop(transport);
     if let Some(handler) = exit_handler {
         // Deregister before disconnect: no late event delivery can run

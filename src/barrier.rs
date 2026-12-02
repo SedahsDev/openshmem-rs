@@ -114,6 +114,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::addr::SymAddr;
 use crate::error::{Error, Result};
 use crate::init::HotContext;
 use crate::symheap::SymHeap;
@@ -329,7 +330,7 @@ pub fn barrier(pe_start: usize, log_pe_stride: u32, pe_size: usize) -> Result<()
                 AmoPostOp::Add,
                 AmoWidth::W64,
                 1,
-                sync.slot_offset(me) as u64,
+                SymAddr::heap(sync.slot_offset(me)),
             )?;
             let sender = set.member(from);
             let expected = sync.consumed[sender].load(Ordering::Relaxed) + 1;
