@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shmem::error::Error;
 
 mod coll;
+mod memory;
+mod wait;
 
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
 const VENDOR_STRING: &[u8] = b"openshmem-rs\0";
@@ -228,18 +230,15 @@ pub extern "C" fn shmem_global_exit(status: c_int) -> ! {
 
 /// Allocate `size` symmetric bytes, then the `shmem_barrier_all` every
 /// allocation routine performs before returning (the native engine,
-/// `shmem::barrier::barrier_all`). Allocation failure (or a
+/// `shmem::barrier::barrier_all`). Heap exhaustion (or a
 /// zero size) yields NULL — the specification's only error report for
-/// these routines — after the barrier, so every PE still participates.
+/// these routines — after the barrier, so every PE still participates;
+/// every other core error is fatal (see [`memory::allocation`]).
 fn malloc_impl(routine: &str, size: usize) -> *mut c_void {
     let ptr = if size == 0 {
         std::ptr::null_mut()
     } else {
-        match shmem::symheap::malloc(size) {
-            Ok(ptr) => ptr.as_addr() as *mut c_void,
-            Err(Error::NotInitialized) => fatal(routine, Error::NotInitialized),
-            Err(_) => std::ptr::null_mut(),
-        }
+        memory::allocation(routine, shmem::symheap::malloc(size))
     };
     check(routine, shmem::barrier::barrier_all());
     ptr
