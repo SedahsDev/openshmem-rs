@@ -1,0 +1,789 @@
+//! The native active-set barrier engine (#75): [`barrier`] over any
+//! `(PE_start, logPE_stride, PE_size)` active set and [`barrier_all`] over
+//! the whole job, built from transport AMOs and `quiet` only — no PMIx,
+//! no UCC.
+//!
+//! This is the 1.3 §shmem_barrier / §shmem_barrier_all contract: every
+//! store, RMA and AMO a member issued before the call is complete before
+//! any member returns, and no member returns until every member has
+//! entered. User `pSync` arrays are accepted by the C API and left
+//! untouched; the engine's own synchronization state lives in one
+//! internal symmetric block reserved at [`crate::init::init`].
+//!
+//! ## Algorithm: dissemination over per-pair sequence counters
+//!
+//! A call on an active set of `n` members (member index `i` is PE
+//! `PE_start + i * 2^logPE_stride`) runs:
+//!
+//! 1. [`crate::rma::quiet`] — completes every RMA/AMO this PE issued, to
+//!    any PE, before it announces its arrival (the "previously issued ...
+//!    are complete" half of the contract) — followed by a `SeqCst` fence
+//!    so this PE's plain local stores are ordered before its first
+//!    signal too;
+//! 2. `ceil(log2 n)` dissemination rounds: in round `r` (distance
+//!    `d = 2^r < n`) the PE posts one signal to member `(i + d) mod n` and
+//!    then waits for the signal from member `(i - d) mod n` (see
+//!    [`schedule`]). After the last round every member has heard,
+//!    transitively, from every other member *of this barrier instance*,
+//!    and each of those members quieted before its first signal — so
+//!    everything every member issued before entering is complete.
+//!
+//! A signal is a 64-bit transport AMO add of 1 ([`AmoPostOp::Add`],
+//! never a CPU atomic on symmetric memory — locked decision #72) into
+//! the receiver's counter slot **for the sender's global PE number**:
+//! the reserved block holds one `u64` per PE in the job, so slot `s` on PE
+//! `j` counts every signal PE `s` has ever sent PE `j`. The receiver keeps
+//! a process-local `consumed[s]` and waits (an acquire load of its own
+//! slot per iteration) until `slot[s] >= consumed[s] + 1`, then
+//! increments `consumed[s]`. The AMO is atomic at 64-bit granularity, so
+//! a partially applied update can never satisfy the wait. A signal never
+//! targets the sender itself (`d` is never `0 mod n`), and `n == 1` posts
+//! nothing at all — no self-AMO path is needed.
+//!
+//! ## Why counter/epoch confusion is impossible
+//!
+//! The counters are per ordered PE **pair**, not per active set. That is
+//! deliberate: a per-set counter would need a slot every member of the
+//! set derives identically without communicating, for every set the
+//! program might ever use; per-pair counters need `n_pes` slots per PE
+//! and no set identity at all. Correctness then rests on three facts.
+//!
+//! 1. **At most one signal per ordered pair per barrier instance.** The
+//!    round distances `2^r < n` are distinct values in `1..n`, hence
+//!    distinct and nonzero mod `n`: member `i`'s round targets are
+//!    pairwise distinct, so `i` signals any given member at most once per
+//!    call, and `j` expects `i` in round `r` exactly when `i` signals `j`
+//!    in round `r` (both evaluate `j - i == 2^r mod n` on the same
+//!    arguments, which §shmem_barrier requires to be equal on every
+//!    member).
+//! 2. **Every pair sees its common barriers in the same order.** Let PEs
+//!    `p` and `q` both belong to sets `A` and `B`. If `p` calls `A` then
+//!    `B` while `q` calls `B` then `A`, neither call can complete under
+//!    barrier semantics (`p`'s `A` needs `q` to enter `A`, which follows
+//!    `q`'s `B`, which needs `p` to enter `B`, which follows `p`'s `A`) —
+//!    the program deadlocks on every conforming implementation. So in
+//!    every program that completes, the sequence of barrier calls `p`
+//!    shares with `q` is identical on both PEs, whatever other
+//!    (overlapping or disjoint) sets each also synchronizes on.
+//! 3. **Counts are cumulative and monotonic.** By 1 and 2 the `k`-th
+//!    signal `p` sends `q` belongs to the same barrier instance as the
+//!    `k`-th signal `q` waits for from `p`. `slot >= consumed + 1` means
+//!    "`p` has sent at least its signal for this instance": a sender that
+//!    has already moved on to a later common barrier (count ahead) is
+//!    still a sender that completed this one's earlier rounds, which is
+//!    all the dissemination step needs; a count that is behind keeps the
+//!    receiver waiting. No count is ever reset, so there is no epoch to
+//!    wrap or alternate (a `u64` of signals does not overflow).
+//!
+//! Consequently back-to-back barriers on one set need no `pSync`
+//! alternation, interleaved barriers on overlapping sets (PE 1 in both
+//! `{0,1}` and `{1,2}`) cannot steal each other's signals, and
+//! `barrier_all` is simply the active set `(0, 0, n_pes)` on the same
+//! counters. `tests::model_*` replays the protocol on random
+//! overlapping-set programs and asserts the instance invariant.
+//!
+//! ## Progress and locking
+//!
+//! Every wait is [`wait_for_signal`]: one acquire load of the local slot,
+//! then ONE transport progress round through [`Transport::with_worker`]
+//! per iteration (the same shape as the #74 wait helper). In the default
+//! build that takes no lock; under `progress-thread` it takes the
+//! `MtWorker` mutex for that one progress round only — the lock is never
+//! held across the wait, so the progress thread interleaves with it. The
+//! loop yields the CPU every [`YIELD_EVERY`] polls so PMIx's own thread
+//! (which delivers the `shmem_global_exit` event) is not starved on a
+//! single-core binding.
+//!
+//! ## What the engine does NOT do
+//!
+//! The signals are posted AMOs and the barrier returns without flushing
+//! them (a flush would add a round trip, and on UCX tcp its ack needs the
+//! receiver's progress after it may already have left): the receiver of
+//! the final-round signal cannot leave its own barrier before that signal
+//! arrives, and the sender's next `quiet` (every barrier starts with one)
+//! completes it remotely. Where the transport delivers without the
+//! initiator's later progress (UCX shared memory, rc/dc) that is the
+//! whole story. On transports without one-sided offload (UCX tcp,
+//! libfabric `tcp;ofi_rxm`) a sender that leaves the barrier and then
+//! computes without calling the library may delay delivery of its last
+//! signal until its next call — the passive-progress gap of the default
+//! build (#59, out of scope here), which the opt-in `progress-thread`
+//! feature closes. Likewise libfabric's `quiet` is origin-side completion
+//! only (#59), so the visibility half of the contract on that backend is
+//! only as strong as its `quiet`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::{Error, Result};
+use crate::init::HotContext;
+use crate::symheap::SymHeap;
+use crate::transport::{AmoPostOp, AmoWidth, Transport};
+
+/// Bytes per counter slot (one `u64` per PE in the job).
+const SLOT_BYTES: usize = std::mem::size_of::<u64>();
+
+/// Yield the CPU once every this many unsatisfied polls in
+/// [`wait_for_signal`]; between yields the loop only spins (with one
+/// progress round per poll).
+pub(crate) const YIELD_EVERY: u32 = 64;
+
+/// The engine's per-PE state, published in the hot snapshot.
+///
+/// `offset` locates the reserved counter block (identical on every PE,
+/// see [`SyncState::reserve`]); `consumed[s]` counts the signals this PE
+/// has consumed from PE `s`. `consumed` is process-local (not
+/// symmetric) and touched only by the PE's one application thread; it
+/// is atomic only so the immutable snapshot can hold it without a
+/// `RefCell`, so every access is `Relaxed`.
+pub(crate) struct SyncState {
+    offset: usize,
+    consumed: Box<[AtomicU64]>,
+}
+
+impl SyncState {
+    /// Reserve the engine's counter block — `n_pes` zeroed `u64` slots —
+    /// from a freshly created heap.
+    ///
+    /// `init` calls this right after [`SymHeap::new`] and before the
+    /// bootstrap handshake, so it is the heap's FIRST allocation on every
+    /// PE: the allocator is deterministic and every PE's heap has the
+    /// same capacity (the handshake verifies it), so the block lands at
+    /// the same offset (0) on every PE without communication, and user
+    /// allocations can never alias it. Zeroing here is race-free: no peer
+    /// holds this heap's remote-access descriptor before the handshake
+    /// publishes it. The block costs the user-visible heap `n_pes * 8`
+    /// bytes (rounded up to the 16-byte allocation alignment).
+    pub(crate) fn reserve(heap: &mut SymHeap, n_pes: usize) -> Result<Self> {
+        if n_pes == 0 {
+            return Err(Error::Usage("job size must be nonzero"));
+        }
+        let bytes = n_pes
+            .checked_mul(SLOT_BYTES)
+            .ok_or(Error::Usage("barrier sync block size overflow"))?;
+        let block = heap.malloc(bytes)?;
+        let offset = block.offset_from(heap.local_base())?;
+        // SAFETY: `block` is a live `bytes`-byte allocation inside this
+        // PE's registered heap (the allocator just returned it), and no
+        // peer can write it yet (its descriptor is published only by the
+        // handshake that follows), so this plain write has no concurrent
+        // accessor.
+        unsafe { std::ptr::write_bytes(block.as_addr() as *mut u8, 0, bytes) };
+        let consumed = (0..n_pes).map(|_| AtomicU64::new(0)).collect();
+        Ok(Self { offset, consumed })
+    }
+
+    /// The symmetric offset of PE `sender`'s counter slot (on any PE).
+    fn slot_offset(&self, sender: usize) -> usize {
+        self.offset + sender * SLOT_BYTES
+    }
+
+    /// This PE's local counter slot for signals from `sender`.
+    fn slot<'a>(&self, hot: &'a HotContext, sender: usize) -> &'a AtomicU64 {
+        let address = hot.heap_base as usize + self.slot_offset(sender);
+        // SAFETY: `sender < n_pes` (callers pass a validated member PE),
+        // so the address is inside the block `reserve` carved out of this
+        // PE's registered heap; the heap base is 16-aligned and every
+        // slot offset is a multiple of 8, so the `u64` is naturally
+        // aligned. The memory stays mapped while the snapshot is
+        // published (`finalize` unpublishes before it releases the heap,
+        // and the single-thread contract rules out a barrier racing
+        // `finalize`). Peers update it only through transport AMOs, and
+        // this PE only ever reads it through this atomic, never through
+        // a plain reference.
+        unsafe { AtomicU64::from_ptr(address as *mut u64) }
+    }
+}
+
+/// A validated `(PE_start, logPE_stride, PE_size)` active set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveSet {
+    start: usize,
+    stride: usize,
+    size: usize,
+}
+
+impl ActiveSet {
+    /// Validate an active set against a job of `n_pes` PEs: a nonzero
+    /// size, a representable stride, and every member PE inside the job.
+    pub(crate) fn new(start: usize, log_stride: u32, size: usize, n_pes: usize) -> Result<Self> {
+        if size == 0 {
+            return Err(Error::Usage("active set size must be at least 1"));
+        }
+        let stride = 1usize
+            .checked_shl(log_stride)
+            .ok_or(Error::Usage("active set logPE_stride is too large"))?;
+        let last = (size - 1)
+            .checked_mul(stride)
+            .and_then(|span| span.checked_add(start))
+            .ok_or(Error::Usage("active set does not fit in the job"))?;
+        if last >= n_pes {
+            return Err(Error::Usage("active set does not fit in the job"));
+        }
+        Ok(Self {
+            start,
+            stride,
+            size,
+        })
+    }
+
+    /// The global PE number of member `index` (`index < size`).
+    fn member(&self, index: usize) -> usize {
+        self.start + index * self.stride
+    }
+
+    /// The member index of global PE `pe`, or `None` when `pe` is not in
+    /// the set.
+    fn index_of(&self, pe: usize) -> Option<usize> {
+        let offset = pe.checked_sub(self.start)?;
+        if offset % self.stride != 0 {
+            return None;
+        }
+        let index = offset / self.stride;
+        (index < self.size).then_some(index)
+    }
+}
+
+/// The dissemination schedule of member `index` in a set of `size`
+/// members: one `(signal_to, wait_from)` pair of member indices per
+/// round, at distances `1, 2, 4, ... < size`. Empty for `size == 1`.
+pub(crate) fn schedule(index: usize, size: usize) -> impl Iterator<Item = (usize, usize)> {
+    std::iter::successors(Some(1usize), |distance| distance.checked_mul(2))
+        .take_while(move |&distance| distance < size)
+        .map(move |distance| ((index + distance) % size, (index + size - distance) % size))
+}
+
+/// The #74-style progress-driving wait: return once `slot >= target`,
+/// driving ONE transport progress round per unsatisfied poll.
+///
+/// Under `progress-thread`, `with_worker` takes the worker mutex for
+/// that one round only (never across the wait). See the module docs for
+/// the yield cadence.
+fn wait_for_signal(hot: &HotContext, slot: &AtomicU64, target: u64) {
+    let mut polls: u32 = 0;
+    while slot.load(Ordering::Acquire) < target {
+        hot.transport
+            .with_worker(crate::transport::WorkerProgress::progress);
+        polls = polls.wrapping_add(1);
+        if polls % YIELD_EVERY == 0 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Barrier over the active set `(pe_start, log_pe_stride, pe_size)`,
+/// mirroring 1.3 §shmem_barrier (without the unused `pSync`).
+///
+/// Every member must call it with the same arguments; control returns
+/// after every member has called it, and every store, RMA and AMO any
+/// member issued before its call is complete. A call by a PE outside the
+/// set — undefined behavior in the specification — is rejected with
+/// [`Error::Usage`], as is a set that does not fit in the job; both
+/// checks run before anything is posted. Consecutive calls on the same
+/// set, and interleaved calls on overlapping sets, need no extra
+/// synchronization (see the module docs for why).
+///
+/// An `Err` from the transport mid-barrier leaves this PE's sequence
+/// state for the failing pair undefined; the C API treats every such
+/// error as fatal to the job.
+pub fn barrier(pe_start: usize, log_pe_stride: u32, pe_size: usize) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let set = ActiveSet::new(pe_start, log_pe_stride, pe_size, hot.size)?;
+        let me = hot.rank as usize;
+        let index = set
+            .index_of(me)
+            .ok_or(Error::Usage("the calling PE is not in the active set"))?;
+        // Quiet BEFORE arriving: everything this PE issued completes
+        // before any member can learn of its arrival; the fence orders
+        // this PE's plain stores (§shmem_barrier: "all previously issued
+        // stores") before its first signal.
+        crate::rma::quiet()?;
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let sync = &hot.barrier;
+        for (to, from) in schedule(index, set.size) {
+            let target = set.member(to);
+            let peer = hot
+                .peers
+                .get(target)
+                .and_then(|peer| peer.as_ref())
+                .ok_or(Error::Internal("active-set member has no peer endpoint"))?;
+            hot.transport.amo_post(
+                &peer.ep,
+                AmoPostOp::Add,
+                AmoWidth::W64,
+                1,
+                sync.slot_offset(me) as u64,
+            )?;
+            let sender = set.member(from);
+            let expected = sync.consumed[sender].load(Ordering::Relaxed) + 1;
+            wait_for_signal(hot, sync.slot(hot, sender), expected);
+            sync.consumed[sender].store(expected, Ordering::Relaxed);
+        }
+        Ok(())
+    })
+}
+
+/// Barrier over every PE in the job, mirroring 1.3 §shmem_barrier_all:
+/// [`barrier`] on the active set `(0, 0, n_pes)`.
+pub fn barrier_all() -> Result<()> {
+    let n_pes = crate::init::n_pes()?;
+    barrier(0, 0, n_pes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn active_set_validation_and_membership() {
+        // Stride 2^1 from PE 1, three members: PEs 1, 3, 5.
+        let set = ActiveSet::new(1, 1, 3, 6).unwrap();
+        assert_eq!((0..3).map(|i| set.member(i)).collect::<Vec<_>>(), [1, 3, 5]);
+        assert_eq!(set.index_of(1), Some(0));
+        assert_eq!(set.index_of(5), Some(2));
+        for outside in [0, 2, 4, 7] {
+            assert_eq!(set.index_of(outside), None, "PE {outside}");
+        }
+        // The last member must exist in the job.
+        assert!(matches!(ActiveSet::new(1, 1, 3, 5), Err(Error::Usage(_))));
+        // Size 0, an unrepresentable stride, and an overflowing span.
+        assert!(matches!(ActiveSet::new(0, 0, 0, 4), Err(Error::Usage(_))));
+        assert!(matches!(ActiveSet::new(0, 64, 2, 4), Err(Error::Usage(_))));
+        assert!(matches!(
+            ActiveSet::new(usize::MAX, 0, 2, 4),
+            Err(Error::Usage(_))
+        ));
+        // A size-1 set is its own start PE; any stride is fine.
+        let single = ActiveSet::new(3, 5, 1, 4).unwrap();
+        assert_eq!(single.index_of(3), Some(0));
+        assert_eq!(single.index_of(2), None);
+    }
+
+    /// Fact 1 of the module docs, exhaustively for every size up to 130:
+    /// a member's round targets are distinct and never itself, there are
+    /// `ceil(log2 n)` rounds, and `j` waits on `i` in round `r` exactly
+    /// when `i` signals `j` in round `r`.
+    #[test]
+    fn schedule_signals_each_pair_at_most_once_and_matches_the_waits() {
+        assert_eq!(schedule(0, 1).count(), 0, "a size-1 set has no rounds");
+        for size in 2..=130usize {
+            let rounds = size.next_power_of_two().trailing_zeros() as usize;
+            for index in 0..size {
+                let rounds_of: Vec<_> = schedule(index, size).collect();
+                assert_eq!(rounds_of.len(), rounds, "size {size}");
+                let mut targets: Vec<_> = rounds_of.iter().map(|&(to, _)| to).collect();
+                assert!(targets.iter().all(|&to| to != index), "self signal");
+                targets.sort_unstable();
+                targets.dedup();
+                assert_eq!(targets.len(), rounds, "repeated target, size {size}");
+                for (round, &(to, _)) in rounds_of.iter().enumerate() {
+                    let (_, from) = schedule(to, size).nth(round).unwrap();
+                    assert_eq!(from, index, "size {size} round {round}");
+                }
+            }
+        }
+    }
+
+    /// A tiny deterministic generator (no dev-dependencies).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    /// One modelled PE: its barrier program and where it is in it.
+    struct ModelPe {
+        program: Vec<ActiveSet>,
+        call: usize,
+        /// `Some(round)` while inside call `call` at that round, having
+        /// already posted that round's signal.
+        round: Option<usize>,
+        consumed: Vec<u64>,
+    }
+
+    /// Replay the engine's protocol (the real [`schedule`], per-pair
+    /// cumulative counters, `slot >= consumed + 1` waits) on `n_pes`
+    /// modelled PEs under a random interleaving, for a program drawn as a
+    /// random global sequence of overlapping active sets (each PE runs
+    /// the subsequence it belongs to — a program that completes under
+    /// barrier semantics). Asserts the instance invariant: when a PE
+    /// leaves its m-th call on set S, every member of S has entered its
+    /// m-th call on S. Also asserts the run completes (no deadlock).
+    ///
+    /// `flawed` swaps in a deliberately wrong wait (`slot >= 1`: "has the
+    /// sender EVER signalled me", i.e. a non-cumulative flag that is never
+    /// re-armed) so the negative control can show the invariant check has
+    /// teeth.
+    fn model_run(n_pes: usize, calls: usize, seed: u64, flawed: bool) {
+        let mut rng = Lcg(seed);
+        let mut global = Vec::new();
+        while global.len() < calls {
+            let start = rng.below(n_pes);
+            let log_stride = rng.below(3) as u32;
+            let max = (n_pes - 1 - start) / (1 << log_stride) + 1;
+            let size = 1 + rng.below(max);
+            global.push(ActiveSet::new(start, log_stride, size, n_pes).unwrap());
+        }
+        let mut pes: Vec<ModelPe> = (0..n_pes)
+            .map(|pe| ModelPe {
+                program: global
+                    .iter()
+                    .copied()
+                    .filter(|set| set.index_of(pe).is_some())
+                    .collect(),
+                call: 0,
+                round: None,
+                consumed: vec![0; n_pes],
+            })
+            .collect();
+        // slots[receiver][sender]: the cumulative AMO-add counters.
+        let mut slots = vec![vec![0u64; n_pes]; n_pes];
+        // entered[(set, pe)] = how many calls on `set` PE `pe` has entered.
+        let mut entered: BTreeMap<((usize, usize, usize), usize), usize> = BTreeMap::new();
+        let key = |set: &ActiveSet| (set.start, set.stride, set.size);
+        let mut idle_sweeps = 0;
+        while pes.iter().any(|pe| pe.call < pe.program.len()) {
+            let pe = rng.below(n_pes);
+            let state = &mut pes[pe];
+            if state.call == state.program.len() {
+                idle_sweeps += 1;
+                assert!(idle_sweeps < 100_000, "seed {seed}: the model deadlocked");
+                continue;
+            }
+            let set = state.program[state.call];
+            let index = set.index_of(pe).unwrap();
+            let rounds: Vec<_> = schedule(index, set.size).collect();
+            let mut progressed = false;
+            match state.round {
+                None => {
+                    // Enter the call (the quiet is not modelled), then
+                    // post round 0's signal, or leave a size-1 set.
+                    *entered.entry((key(&set), pe)).or_default() += 1;
+                    progressed = true;
+                    if let Some(&(to, _)) = rounds.first() {
+                        slots[set.member(to)][pe] += 1;
+                        state.round = Some(0);
+                    } else {
+                        state.call += 1;
+                    }
+                }
+                Some(round) => {
+                    let sender = set.member(rounds[round].1);
+                    let ready = if flawed {
+                        slots[pe][sender] >= 1
+                    } else {
+                        slots[pe][sender] > state.consumed[sender]
+                    };
+                    if ready {
+                        state.consumed[sender] += 1;
+                        progressed = true;
+                        if let Some(&(to, _)) = rounds.get(round + 1) {
+                            slots[set.member(to)][pe] += 1;
+                            state.round = Some(round + 1);
+                        } else {
+                            // Leaving call m on `set`: every member must
+                            // have entered its m-th call on `set`.
+                            let m = entered[&(key(&set), pe)];
+                            for member in (0..set.size).map(|i| set.member(i)) {
+                                let theirs = entered.get(&(key(&set), member)).copied();
+                                assert!(
+                                    theirs.unwrap_or(0) >= m,
+                                    "seed {seed}: PE {pe} left call {m} on {set:?} before \
+                                     PE {member} entered it"
+                                );
+                            }
+                            state.round = None;
+                            state.call += 1;
+                        }
+                    }
+                }
+            }
+            idle_sweeps = if progressed { 0 } else { idle_sweeps + 1 };
+            assert!(idle_sweeps < 100_000, "seed {seed}: the model deadlocked");
+        }
+    }
+
+    #[test]
+    fn model_overlapping_sets_never_confuse_instances() {
+        for seed in 0..300 {
+            for n_pes in [2, 3, 4, 5, 7, 8] {
+                model_run(n_pes, 40, seed * 31 + n_pes as u64, false);
+            }
+        }
+    }
+
+    /// Negative control for the model above: the same programs with a
+    /// never-re-armed flag wait must trip the instance invariant (a PE
+    /// leaves a later barrier on a stale signal), so a passing
+    /// `model_overlapping_sets_never_confuse_instances` is evidence, not a
+    /// vacuous check.
+    #[test]
+    fn model_negative_control_catches_a_stale_signal_design() {
+        let caught = (0..50u64)
+            .any(|seed| std::panic::catch_unwind(|| model_run(4, 40, seed, true)).is_err());
+        assert!(
+            caught,
+            "the flawed wait was never caught: the model has no teeth"
+        );
+    }
+
+    #[test]
+    fn barrier_requires_initialization() {
+        assert!(matches!(barrier(0, 0, 1), Err(Error::NotInitialized)));
+        assert!(matches!(barrier_all(), Err(Error::NotInitialized)));
+    }
+
+    // ── DVM tests: run ONE per prterun invocation, e.g.
+    // `prterun -np 3 <lib test binary> --ignored --exact --nocapture
+    //  barrier::tests::dvm_barrier_active_set_matrix` ──
+
+    /// Symmetric allocation of `words` u64s, zeroed locally; returns the
+    /// heap offset and this PE's local pointer. Every PE must call it in
+    /// the same sequence (symmetric offsets).
+    fn dvm_alloc_words(words: usize) -> (usize, *mut u64) {
+        let ptr = crate::symheap::malloc(words * 8).expect("symmetric allocation");
+        let offset = ptr
+            .offset_from(crate::symheap::heap_base().unwrap())
+            .expect("offset");
+        let local = crate::symheap::malloc_local_ptr(ptr).expect("local pointer") as *mut u64;
+        for word in 0..words {
+            // SAFETY: inside the fresh `words`-u64 allocation; no peer
+            // writes it before the barrier that follows every caller.
+            unsafe { local.add(word).write_volatile(0) };
+        }
+        (offset, local)
+    }
+
+    /// A volatile read of local word `index` (written by peers' RMA).
+    fn dvm_read(local: *const u64, index: usize) -> u64 {
+        // SAFETY: callers index inside their own allocation.
+        unsafe { local.add(index).read_volatile() }
+    }
+
+    /// Delay the member chosen by `step` so a barrier that returned before
+    /// every member arrived would read its not-yet-written values.
+    fn dvm_jitter(step: usize, index: usize, size: usize) {
+        if size > 1 && step % size == index {
+            std::thread::sleep(std::time::Duration::from_micros(
+                300 + 100 * (step % 7) as u64,
+            ));
+        }
+    }
+
+    /// Acceptance #1/#2: puts and posted AMOs issued before `barrier_all`
+    /// are visible after it on every peer, and no PE returns before every
+    /// PE arrived.
+    ///
+    /// Each round, every PE puts a round-unique token into its own slot
+    /// of every peer's array and posts one AMO add into every peer's
+    /// counter — with NO user quiet — then calls `barrier_all` and checks
+    /// with LOCAL loads that every peer's token and all `n - 1` adds are
+    /// present; a second `barrier_all` keeps the next round's writes out
+    /// of a slow reader's check (back-to-back barriers, no `pSync`). One
+    /// PE per round sleeps before writing, so an early return reads a
+    /// stale token.
+    ///
+    /// What it does NOT prove: that the barrier's own `quiet` is what made
+    /// the data visible — on UCX `putmem` already completes at the target
+    /// inside the call and sm completes posted AMOs inline, so on this
+    /// host the values would be there anyway; the test pins the
+    /// lower-bound contract (visible by the time the barrier returns).
+    #[test]
+    #[ignore = "requires a PMIx DVM"]
+    fn dvm_barrier_all_makes_prior_puts_and_amos_visible() {
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap();
+        let (data, data_local) = dvm_alloc_words(n);
+        let (counter, counter_local) = dvm_alloc_words(1);
+        barrier_all().expect("barrier after zeroing");
+        const ROUNDS: usize = 64;
+        for round in 0..ROUNDS {
+            dvm_jitter(round, me, n);
+            let token = |pe: usize| ((round as u64 + 1) << 16) | pe as u64;
+            for peer in (0..n).filter(|&peer| peer != me) {
+                crate::rma::putmem(peer, &token(me).to_ne_bytes(), data + 8 * me)
+                    .expect("token put");
+                crate::rma::atomic_add_post::<u64>(peer, counter, 1).expect("posted add");
+            }
+            barrier_all().expect("barrier_all");
+            for peer in (0..n).filter(|&peer| peer != me) {
+                assert_eq!(
+                    dvm_read(data_local, peer),
+                    token(peer),
+                    "round {round}: PE {me} missed PE {peer}'s pre-barrier put"
+                );
+            }
+            assert_eq!(
+                dvm_read(counter_local, 0),
+                (round as u64 + 1) * (n as u64 - 1),
+                "round {round}: PE {me} missed a pre-barrier posted AMO"
+            );
+            barrier_all().expect("barrier_all (reuse fence)");
+        }
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// The active sets the matrix test drives on `n` PEs (those that fit):
+    /// the full set, `PE_start != 0` (`{1..n-1}`, odd at np4), stride 2
+    /// from 0 and from 1 (a size-1 `{1}` at np3), the overlapping pairs
+    /// `{0,1}` / `{1,2}`, and the overlapping pair again interleaved.
+    fn dvm_matrix_sets(n: usize) -> Vec<(usize, u32, usize)> {
+        [
+            (0, 0, n),
+            (1, 0, n.saturating_sub(1)),
+            (0, 1, n.div_ceil(2)),
+            (1, 1, n / 2),
+            (0, 0, 2),
+            (1, 0, 2),
+            (0, 0, 2),
+            (1, 0, 2),
+        ]
+        .into_iter()
+        .filter(|&(start, log, size)| ActiveSet::new(start, log, size, n).is_ok())
+        .collect()
+    }
+
+    /// Acceptance #3: back-to-back barriers on the same and on overlapping
+    /// active sets (`PE_start != 0`, `logPE_stride > 0`, `PE_size == 1`,
+    /// odd sizes) with no `pSync` alternation.
+    ///
+    /// The program is one global sequence of sets (see
+    /// [`dvm_matrix_sets`], plus each PE's own size-1 set `{me}`); each PE
+    /// runs the subsequence containing it, so PE 1 interleaves `{0,1}`
+    /// and `{1,2}` while PE 0 and PE 2 each see only one of them. At each
+    /// step every member puts a step-unique token into its slot of every
+    /// other member's per-set region, calls `barrier`, checks all the
+    /// other members' tokens with local loads, and calls `barrier` again
+    /// on the same set (the back-to-back case). One member per step
+    /// sleeps first, so a barrier that returned before every member
+    /// arrived — or consumed a signal from the wrong instance — reads a
+    /// stale token. Also checks that a non-member call and a set that does
+    /// not fit are rejected before anything is posted.
+    ///
+    /// What it does NOT prove: anything about pairs beyond np4, or
+    /// timing-dependent interleavings the scheduler never produced here
+    /// (the in-process model test covers random interleavings).
+    #[test]
+    #[ignore = "requires a PMIx DVM (np3/np4 for the overlapping sets)"]
+    fn dvm_barrier_active_set_matrix() {
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap();
+        let sets = dvm_matrix_sets(n);
+        let (region, local) = dvm_alloc_words(sets.len() * n);
+        barrier_all().expect("barrier after zeroing");
+        // Rejected before posting anything (so no peer is left waiting).
+        assert!(matches!(barrier(0, 0, n + 1), Err(Error::Usage(_))));
+        if n > 1 {
+            let outside = if me == 0 { (1, 0, n - 1) } else { (0, 0, me) };
+            assert!(matches!(
+                barrier(outside.0, outside.1, outside.2),
+                Err(Error::Usage(_))
+            ));
+        }
+        const ITERATIONS: usize = 25;
+        let mut step = 0usize;
+        let mut joined = 0usize;
+        for _ in 0..ITERATIONS {
+            for (slot, &(start, log, size)) in sets.iter().enumerate() {
+                step += 1;
+                let set = ActiveSet::new(start, log, size, n).unwrap();
+                let Some(index) = set.index_of(me) else {
+                    continue;
+                };
+                joined += 1;
+                let token = |pe: usize| ((step as u64) << 16) | pe as u64;
+                let base = region + 8 * slot * n;
+                dvm_jitter(step, index, size);
+                for member in (0..size).map(|i| set.member(i)).filter(|&pe| pe != me) {
+                    crate::rma::putmem(member, &token(me).to_ne_bytes(), base + 8 * me)
+                        .expect("token put");
+                }
+                barrier(start, log, size).expect("active-set barrier");
+                for member in (0..size).map(|i| set.member(i)).filter(|&pe| pe != me) {
+                    assert_eq!(
+                        dvm_read(local, slot * n + member),
+                        token(member),
+                        "step {step} set ({start},{log},{size}): PE {me} passed the \
+                         barrier before PE {member}'s put"
+                    );
+                }
+                barrier(start, log, size).expect("back-to-back barrier, same set");
+            }
+            // Every PE's own size-1 set.
+            barrier(me, 0, 1).expect("size-1 barrier");
+        }
+        eprintln!(
+            "PE {me}/{n}: {joined} checked active-set steps over {} sets",
+            sets.len()
+        );
+        barrier_all().expect("final barrier");
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// Acceptance #5 (latency half): native `barrier_all` vs the PMIx
+    /// interim `barrier_all_oob`, interleaved rounds (alternating which
+    /// goes first), medians printed by PE 0. Not an assertion test — run
+    /// with `--nocapture`; numbers from a shared host are indicative only.
+    #[test]
+    #[ignore = "requires a PMIx DVM; run with --nocapture"]
+    fn dvm_barrier_latency_vs_pmix_interim() {
+        use std::time::Instant;
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().unwrap();
+        let n = crate::init::n_pes().unwrap();
+        const ROUNDS: usize = 7;
+        const NATIVE: usize = 2_000;
+        const OOB: usize = 200;
+        let time = |native: bool| {
+            barrier_all().unwrap();
+            let iterations = if native { NATIVE } else { OOB };
+            let start = Instant::now();
+            for _ in 0..iterations {
+                if native {
+                    barrier_all().unwrap();
+                } else {
+                    crate::init::barrier_all_oob().unwrap();
+                }
+            }
+            start.elapsed().as_nanos() as f64 / iterations as f64 / 1_000.0
+        };
+        let (mut native, mut oob) = (Vec::new(), Vec::new());
+        for round in 0..ROUNDS {
+            if round % 2 == 0 {
+                native.push(time(true));
+                oob.push(time(false));
+            } else {
+                oob.push(time(false));
+                native.push(time(true));
+            }
+        }
+        let median = |values: &mut Vec<f64>| {
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            values[values.len() / 2]
+        };
+        if me == 0 {
+            println!("np{n} native barrier_all us/op per round: {native:.2?}");
+            println!("np{n} pmix barrier_all_oob us/op per round: {oob:.2?}");
+            let (native, oob) = (median(&mut native), median(&mut oob));
+            println!(
+                "np{n} MEDIAN native {native:.2} us/op | pmix interim {oob:.2} us/op | \
+                 speedup {:.1}x",
+                oob / native
+            );
+        }
+        barrier_all().unwrap();
+        crate::init::finalize().expect("PMIx finalize");
+    }
+}

@@ -159,7 +159,6 @@ shmem_alltoall32
 shmem_alltoall64
 shmem_alltoalls32
 shmem_alltoalls64
-shmem_barrier
 shmem_broadcast32
 shmem_broadcast64
 shmem_collect32

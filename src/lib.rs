@@ -46,7 +46,9 @@
 //!   backend's progress on every poll (a poll never starves the
 //!   transport), and
 //! - the UCC collective wait/test paths drive `ucc_context_progress`
-//!   between polls.
+//!   between polls, and
+//! - the native barrier engine ([`barrier`]) drives one backend progress
+//!   round per poll of its wait loop.
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
@@ -145,6 +147,7 @@ compile_error!(
      progress thread with the default `ucx` transport"
 );
 
+pub mod barrier;
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;

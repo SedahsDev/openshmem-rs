@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Native active-set barrier engine (#75).** New `barrier` module:
+  `barrier::barrier(PE_start, logPE_stride, PE_size)` and
+  `barrier::barrier_all()` — quiet, then a dissemination barrier whose
+  signals are transport AMO adds into per-PE-pair sequence counters held
+  in one internal symmetric block reserved at `init` (offset 0, before
+  any user allocation). No PMIx, no UCC; every wait drives one transport
+  progress round per poll. The C API exports `shmem_barrier` (`pSync`
+  accepted, never touched) and switches `shmem_barrier_all` and the
+  `shmem_malloc`/`shmem_free` implicit barriers to the engine;
+  `init::barrier_all_oob` remains only as `finalize`'s opening barrier.
+  New example `examples/barrier_active_set.c`; `dvm_smoke.sh` now fails
+  `global_exit` if any survivor reports passing the barrier PE 0 never
+  entered.
+
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code

@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shmem::error::Error;
 
+mod coll;
+
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
 const VENDOR_STRING: &[u8] = b"openshmem-rs\0";
 /// `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION`.
@@ -225,7 +227,8 @@ pub extern "C" fn shmem_global_exit(status: c_int) -> ! {
 // ───────────────────────────── Memory management ─────────────────────────────
 
 /// Allocate `size` symmetric bytes, then the `shmem_barrier_all` every
-/// allocation routine performs before returning. Allocation failure (or a
+/// allocation routine performs before returning (the native engine,
+/// `shmem::barrier::barrier_all`). Allocation failure (or a
 /// zero size) yields NULL — the specification's only error report for
 /// these routines — after the barrier, so every PE still participates.
 fn malloc_impl(routine: &str, size: usize) -> *mut c_void {
@@ -238,7 +241,7 @@ fn malloc_impl(routine: &str, size: usize) -> *mut c_void {
             Err(_) => std::ptr::null_mut(),
         }
     };
-    check(routine, shmem::init::barrier_all_oob());
+    check(routine, shmem::barrier::barrier_all());
     ptr
 }
 
@@ -249,7 +252,7 @@ fn free_impl(routine: &str, ptr: *mut c_void) {
             shmem::symheap::free(shmem::symheap::SymPtr::from_addr(ptr as usize)),
         );
     }
-    check(routine, shmem::init::barrier_all_oob());
+    check(routine, shmem::barrier::barrier_all());
 }
 
 /// `void *shmem_malloc(size_t size)`.
@@ -369,9 +372,11 @@ pub extern "C" fn shmem_quiet() {
 
 /// `void shmem_barrier_all(void)`.
 ///
-/// Quiet + all-PE synchronization. Phase 0 runs the core's out-of-band
-/// barrier (non-blocking PMIx fence plus a transport-progress loop); the native collectives engine replaces it (#56).
+/// §shmem_barrier_all: quiet, then synchronization of every PE, on the
+/// core's native AMO-signalled barrier engine (#75; the active set
+/// `(0, 0, n_pes)` of `shmem_barrier`). PMIx remains only in
+/// init/finalize.
 #[unsafe(no_mangle)]
 pub extern "C" fn shmem_barrier_all() {
-    check("shmem_barrier_all", shmem::init::barrier_all_oob());
+    check("shmem_barrier_all", shmem::barrier::barrier_all());
 }
