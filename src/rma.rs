@@ -20,6 +20,34 @@
 //! operations are deliberately not represented rather than emulated
 //! with non-atomic RMA.
 //!
+//! ### One atomic domain: every AMO goes through the transport (#72)
+//!
+//! Every AMO in this module — the strict, posted and fetching families
+//! alike, **self-targeted ones included** — is issued through the
+//! selected backend (UCX `ucp_atomic_*`; libfabric `fi_atomic`/
+//! `fi_fetch_atomic`/`fi_compare_atomic`) on the endpoint the bootstrap
+//! created for the target PE, which for the calling PE is the endpoint to
+//! its own address. This crate never issues a CPU read-modify-write on
+//! the local symmetric copy itself, whatever the PE, transport or
+//! negotiated atomic mode. The transport may still implement the
+//! operation as a CPU atomic (UCX's `self` and shared-memory lanes do,
+//! see below); that stays one atomic domain only because every AMO on
+//! the object takes the transport path. A CPU read-modify-write issued
+//! by this crate beside the transport is not atomic with a NIC atomic
+//! on the same word (UCX `UCX_ATOMIC_MODE=device` on rc/dc, libfabric
+//! CXI), so a local fast path would split one object across two atomic
+//! domains (§Execution Model, Atomicity Guarantees). An
+//! RMA-to-self short-circuit (#64) may bypass the transport for put/get;
+//! the AMO self path may not, and neither may AMO-built operations
+//! (locks, collectives). The crate's `amo_guard` test (plain
+//! `cargo test --lib`) is a lexical lint over the library sources: it
+//! fails on the CPU-atomic read-modify-write shapes it lists (the std
+//! `Atomic*` RMW methods, atomic builtins, path-qualified intrinsics,
+//! inline assembly) outside its internal-counter allowlist, and its
+//! module docs list the shapes it cannot see. Atomic loads of local
+//! symmetric memory (wait/wait_until polling) are not AMOs and stay
+//! allowed.
+//!
 //! ## Completion semantics: `atomic_*` vs `atomic_*_post`
 //!
 //! The `atomic_*` family is the strict surface: every call completes
@@ -51,9 +79,13 @@
 //! rather than keeping operand/reply-slot tracking machinery alive for
 //! two rare operations outside the GUPS hot path.
 //!
-//! Loopback/self UCX transport cannot run UCX atomics (its atomic path
-//! uses the active-message interface without an atomic-message
-//! handler); the libfabric loopback can. Atomic operations on
+//! Self-targeted AMOs run on the bootstrap's self endpoint like any
+//! other (see "One atomic domain" above): with UCX 1.20 on a single
+//! host, `UCX_PROTO_INFO=y` shows them on the `self` transport's 4- and
+//! 8-byte atomic lane (`self/memory`; Ubuntu 24.04's UCX 1.16 picks the
+//! same lane), and intra-node peers' AMOs as software emulation over
+//! `sysv/memory` — CPU atomics inside UCX in both cases; the libfabric
+//! loopback runs them through the provider. Atomic operations on
 //! `ib`/`rc`-class transports require an AMO-capable transport.
 //! Cross-PE atomic tests are DVM-gated.
 //!
@@ -375,6 +407,154 @@ mod tests {
         assert_eq!(observed, vec![AMOS as u64]);
         // No PE may finalize while a peer still holds ops for it.
         dvm_all_pes_settled(counter_offset);
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// Decision #72 contention test (§Execution Model, Atomicity
+    /// Guarantees). Run under a PMIx DVM with at least 2 AMO-capable PEs
+    /// (gated at np2, np3 and np4).
+    ///
+    /// Every PE — PE 0, the counters' OWNER, included, so PE 0's AMOs are
+    /// self-targeted — interleaves `ROUNDS` strict fetch-adds
+    /// (`atomic_fadd`) and `ROUNDS` posted adds (`atomic_add_post`) of 1
+    /// on ONE 64-bit counter on PE 0, and the same on ONE 32-bit counter
+    /// on PE 0, then quiets and meets the others in a barrier.
+    ///
+    /// What it ASSERTS, per width:
+    /// * the exact total `2 * n_pes * ROUNDS`, read by every PE through
+    ///   the library (PE 0's read is a self-`get`) and by PE 0 from its
+    ///   local copy;
+    /// * every fetch-add returned a distinct pre-value below the total
+    ///   (all `n_pes * ROUNDS` fetched values are gathered on PE 0) and
+    ///   each PE's own fetches strictly increase — a lost or doubled
+    ///   update from a non-atomic path shows up as a short total or a
+    ///   duplicate fetch;
+    /// * the 32-bit adds never carry into the neighbouring 32 bits.
+    ///
+    /// What it does NOT prove: that the owner's AMOs were routed through
+    /// the transport. On Beast's default UCX 1.20 every one of these AMOs
+    /// already executes as a CPU atomic on PE 0's memory
+    /// (`UCX_PROTO_INFO=y`: the self endpoint's atomics take the `self`
+    /// transport's `self/memory` lane, the intra-node peers' are software
+    /// emulation over `sysv/memory`, whose target-side handler applies
+    /// `ucs_atomic_*` — ucx `src/ucp/rma/amo_sw.c`), so a CPU-atomic owner
+    /// fast path would sit in the SAME atomic domain and still pass here;
+    /// that bypass is what the `amo_guard` source lint forbids. A domain
+    /// split is only observable with NIC atomics (`UCX_ATOMIC_MODE=device`
+    /// on rc/dc hardware), and a non-atomic bypass is caught
+    /// probabilistically (it needs a racing interleaving), not
+    /// deterministically.
+    #[test]
+    #[ignore = "requires a PMIx DVM with at least 2 AMO-capable PEs"]
+    fn dvm_amo_contention_every_pe_including_owner() {
+        const ROUNDS: usize = 2_048;
+        crate::init::init().expect("PMIx init");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        // At np1 every AMO is self-targeted and nothing contends: that
+        // would be a pass that proves nothing about contention.
+        assert!(n >= 2, "contention test needs at least 2 PEs, got {n}");
+        let base = || crate::symheap::heap_base().unwrap();
+        let offset_of = |ptr| crate::symheap::SymPtr::offset_from(ptr, base()).expect("offset");
+        // Same allocation sequence on every PE, so the offsets match.
+        // counters: [u64 counter][u32 counter][u32 guard word]
+        let counters = crate::symheap::malloc(16).expect("symmetric counters");
+        let c64 = offset_of(counters);
+        let c32 = c64 + 8;
+        let guard32 = c64 + 12;
+        // PE 0 gathers every PE's fetched values: PE p writes its ROUNDS
+        // values at index p * ROUNDS (u64 for both widths).
+        let gather_bytes = n * ROUNDS * 8;
+        let fetched64 = crate::symheap::malloc(gather_bytes).expect("symmetric gather (64)");
+        let fetched32 = crate::symheap::malloc(gather_bytes).expect("symmetric gather (32)");
+        // Three barriers (see `dvm_all_pes_settled`): start, end, exit.
+        let barriers: Vec<usize> = (0..3)
+            .map(|_| offset_of(crate::symheap::malloc(16).expect("symmetric barrier counter")))
+            .collect();
+
+        // Zero the owner's counters before anyone adds (the start barrier
+        // orders this before every PE's first AMO).
+        let local = crate::symheap::malloc_local_ptr(counters).expect("local counters");
+        unsafe { std::ptr::write_bytes(local, 0, 16) };
+        dvm_all_pes_settled(barriers[0]);
+
+        let mut mine64 = Vec::with_capacity(ROUNDS);
+        let mut mine32 = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            mine64.push(atomic_fadd::<u64>(0, c64, 1).expect("fetch-add 64"));
+            atomic_add_post::<u64>(0, c64, 1).expect("posted add 64");
+            mine32.push(u64::from(
+                atomic_fadd::<u32>(0, c32, 1).expect("fetch-add 32"),
+            ));
+            atomic_add_post::<u32>(0, c32, 1).expect("posted add 32");
+        }
+        // Each fetch-add completes in-call before the next is issued and
+        // the counter only grows, so a PE's own fetches strictly increase.
+        for (width, mine) in [(64, &mine64), (32, &mine32)] {
+            if let Some(i) = mine.windows(2).position(|w| w[0] >= w[1]) {
+                panic!(
+                    "PE {pe}: {width}-bit fetch {} = {} is not above fetch {} = {}",
+                    i + 1,
+                    mine[i + 1],
+                    i,
+                    mine[i]
+                );
+            }
+        }
+        put::<u64>(0, &mine64, offset_of(fetched64) + pe * ROUNDS * 8).expect("gather 64");
+        put::<u64>(0, &mine32, offset_of(fetched32) + pe * ROUNDS * 8).expect("gather 32");
+        // Completes this PE's posted adds and gathers remotely before the
+        // barrier; after it every PE's traffic to PE 0 is complete.
+        quiet().expect("quiet completes the contention batch");
+        dvm_all_pes_settled(barriers[1]);
+
+        let total = (2 * n * ROUNDS) as u64;
+        assert_eq!(
+            get::<u64>(0, c64, 1).expect("read 64")[0],
+            total,
+            "PE {pe}: 64-bit total"
+        );
+        assert_eq!(
+            get::<u32>(0, c32, 1).expect("read 32")[0] as u64,
+            total,
+            "PE {pe}: 32-bit total"
+        );
+        assert_eq!(
+            get::<u32>(0, guard32, 1).expect("read guard")[0],
+            0,
+            "32-bit add carried"
+        );
+        if pe == 0 {
+            // The owner's local copy agrees with what the transport reads.
+            let local64 = unsafe { std::ptr::read_volatile(local as *const u64) };
+            let local32 = unsafe { std::ptr::read_volatile(local.add(8) as *const u32) };
+            assert_eq!(local64, total, "owner's local 64-bit copy");
+            assert_eq!(u64::from(local32), total, "owner's local 32-bit copy");
+            for (width, gathered) in [(64, fetched64), (32, fetched32)] {
+                let ptr = crate::symheap::malloc_local_ptr(gathered).expect("local gather");
+                let mut values =
+                    unsafe { std::slice::from_raw_parts(ptr as *const u64, n * ROUNDS) }.to_vec();
+                values.sort_unstable();
+                if let Some(i) = values.windows(2).position(|w| w[0] == w[1]) {
+                    panic!(
+                        "{width}-bit: two fetch-adds returned the same value {}",
+                        values[i]
+                    );
+                }
+                let max = values.last().copied().unwrap_or(0);
+                assert!(
+                    max < total,
+                    "{width}-bit: fetched {max}, total is only {total}"
+                );
+            }
+            eprintln!(
+                "dvm_amo_contention_every_pe_including_owner: n_pes={n} rounds={ROUNDS} \
+                 total={total} (64- and 32-bit), {} distinct fetches per width",
+                n * ROUNDS
+            );
+        }
+        // No PE may finalize while a peer still holds ops for it.
+        dvm_all_pes_settled(barriers[2]);
         crate::init::finalize().expect("PMIx finalize");
     }
 

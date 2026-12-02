@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **One atomic domain: every AMO, self-targeted included, goes through
+  the transport (#72).** The decision is now enforced and tested: a
+  lexical source lint (`amo_guard`, run by `cargo test --lib`) fails on
+  the CPU-atomic read-modify-write shapes it lists (std `Atomic*` RMW
+  methods incl. `swap`, atomic builtins, path-qualified intrinsics,
+  inline assembly) in the library sources outside an internal-counter
+  allowlist, and documents the shapes it cannot see; the DVM test
+  `rma::tests::dvm_amo_contention_every_pe_including_owner` has every PE,
+  the owner included, fetch-add and post-add one 64-bit and one 32-bit
+  counter and asserts the exact totals and distinct fetched values. The
+  test surfaced that the UCX context never requested `UCP_FEATURE_AMO32`,
+  so every 32-bit AMO failed with `UCS_ERR_INVALID_PARAM`; the context
+  now requests it. The invariant is documented in the `rma` module docs.
+  The UCX loopback AMO test is no longer `#[ignore]`d: the `self`
+  transport does execute atomics (UCX 1.20.1 and Ubuntu 24.04's 1.16.0).
 - **Static and global C variables are symmetric data objects (#69,
   §Memory Model).** `init` registers the main executable's `.data` +
   `.bss`, located with `dl_iterate_phdr` (writable `PT_LOAD` minus RELRO,
