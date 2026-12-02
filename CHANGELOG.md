@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Native broadcast, collect and fcollect on a reusable collective
+  framework (#80, §shmem_broadcast, §shmem_collect).** New core module
+  `collective`: a `Team` (validated active set + member index) with three
+  primitives — blocking `put`, `signal` (fence, then a posted transport AMO
+  add into a per-pair cumulative counter) and a progress-driving `wait` —
+  plus a binomial-tree schedule and a Bruck-style `allgather` over the
+  barrier's dissemination schedule. `broadcast` leaves the root's `dest`
+  untouched; `collect` exchanges per-PE counts through a per-global-PE
+  scratch slot and places blocks at their exclusive prefix sums. The
+  framework's counters and scratch live in the internal block
+  `SyncState` already reserves past the user heap (separate from the
+  barrier's counters), so `pSync` is never read and back-to-back calls
+  need no barrier. The C API exports `shmem_broadcast32/64`,
+  `shmem_collect32/64` and `shmem_fcollect32/64`; the spec's broadcast and
+  collect examples now pass. The module docs include a "how to add a
+  collective" section for alltoall (#81) and the reductions (#82).
 - **One atomic domain: every AMO, self-targeted included, goes through
   the transport (#72).** The decision is now enforced and tested: a
   lexical source lint (`amo_guard`, run by `cargo test --lib`) fails on

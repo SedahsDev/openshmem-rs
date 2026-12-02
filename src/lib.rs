@@ -50,8 +50,9 @@
 //! - the point-to-point waits ([`sync::wait_until`], [`sync::wait`]) run
 //!   one transport progress round per poll through the shared
 //!   [`sync::progress_until`] loop, and
-//! - the native barrier engine ([`barrier`]) drives one backend progress
-//!   round per poll of its wait loop.
+//! - the native barrier engine ([`barrier`]) and the native collectives
+//!   ([`collective`]) drive one backend progress round per poll of their
+//!   wait loops.
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
@@ -160,6 +161,7 @@ pub mod barrier;
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
+pub mod collective;
 pub mod dataseg;
 #[cfg(feature = "device")]
 pub mod device;

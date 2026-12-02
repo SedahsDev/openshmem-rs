@@ -206,6 +206,16 @@ The audit fails on any of these:
   alternation between consecutive or overlapping-set barriers. No barrier
   uses PMIx any more; PMIx remains for init, finalize and the
   `shmem_global_exit` event below.
+- **`shmem_broadcast32/64`, `shmem_collect32/64`, `shmem_fcollect32/64`**
+  run on the core's native collective framework (#80, `shmem::collective`):
+  a binomial tree for broadcast (the root's `dest` is not written) and a
+  Bruck-style allgather for the collects (`collect` first exchanges the
+  per-PE counts for the prefix-sum offsets), built from transport puts,
+  `fence` and AMO signals whose waits drive transport progress. `pSync` is
+  accepted but never read or written, so back-to-back calls need no
+  barrier or alternation (`dest` must still be ready on every PE, as the
+  specification requires). `source` is read only locally; `dest` must be
+  symmetric (checked).
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a

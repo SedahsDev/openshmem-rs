@@ -145,10 +145,6 @@ shmem_alltoall32
 shmem_alltoall64
 shmem_alltoalls32
 shmem_alltoalls64
-shmem_broadcast32
-shmem_broadcast64
-shmem_collect32
-shmem_collect64
 shmem_complexd_prod_to_all
 shmem_complexd_sum_to_all
 shmem_complexf_prod_to_all
@@ -157,8 +153,6 @@ shmem_double_max_to_all
 shmem_double_min_to_all
 shmem_double_prod_to_all
 shmem_double_sum_to_all
-shmem_fcollect32
-shmem_fcollect64
 shmem_float_max_to_all
 shmem_float_min_to_all
 shmem_float_prod_to_all
