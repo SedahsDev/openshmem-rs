@@ -197,7 +197,11 @@ DVM). It runs the 26 C programs in the specification's `example_code/`
   match the example's documented result. That result is the `.output`
   listing or the values stated in the comments; otherwise it is the lines
   the routine semantics fix (`tools/spec_examples_check.py`, which
-  self-tests before every run).
+  self-tests before every run). These are black-box output checks: each
+  checker states what it does not prove. For example, the lock check shows
+  that no PE deadlocked, not mutual exclusion. The cswap check shows that
+  exactly one swap won, not that every PE swapped. The `shmem_ptr` check
+  accepts the conforming NULL result.
 - **`spec/expected-fail-examples.txt`** lists every example that does not
   pass yet, with the stage that fails (compile, link or run) and why. An
   unlisted failure fails the run. So does a listed example that passes
@@ -208,6 +212,12 @@ DVM). It runs the 26 C programs in the specification's `example_code/`
   `shmem_add_example`, which assigns `shmem_add`'s void result). They are
   sha256-verified but never built or run, are reported as `IGNORE`, and do
   not count toward the pass/expected-fail totals.
+- **Environment.** `oshcc`/`oshrun` are the `openshmem-c/bin` wrappers
+  (see *Compile and run a C program*). `OUT` sets the work directory
+  (default `${TMPDIR:-/tmp}/oshmem-c-spec-examples`; sources, logs and one run
+  directory per launch, kept after the run). `EXPECTED_FAIL` and `IGNORED`
+  point at alternative lists, for example to try a list edit before
+  committing it.
 
 For the libfabric leg, point `OSHMEM_LIBDIR` at the libfabric build and
 put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then

@@ -112,6 +112,8 @@ def shmem_cswap_example(np, out, src):
     # doc (the example's prose, §shmem_cswap): the first PE to execute the
     # conditional swap writes its number to race_winner on PE 0 -> exactly
     # one "pe K was first" line. Which PE wins is not checked (a race).
+    # Does NOT prove that every PE executed the cswap: the losers print
+    # nothing, so this shows only that exactly one swap saw -1.
     def verdict():
         winners = [l for l in out if re.fullmatch(r"pe (\d+) was first", l)]
         other = [l for l in out if l not in winners]
@@ -155,8 +157,14 @@ def shmem_barrier_example(np, out, src):
     # Racy by construction: an even PE's local store x = 1000+me is not
     # ordered against the peer's put into the same x, so either value is
     # a correct result. Odd PEs never synchronize and are never targeted at
-    # an even np (the table restricts this example to even np).
+    # an even np. At an odd np the last (even) PE puts into PE 1, which is
+    # not in the barrier, so PE 1's x is unordered too: the example is only
+    # judged at an even np (table rule `even`; any other np is rejected).
+    # Does NOT prove the barrier synchronized anything: x is printed by
+    # each PE right after its own barrier and either value is accepted.
     def verdict():
+        if np % 2:
+            return "shmem_barrier_example is only checked at an even np (got %d)" % np
         problems = []
         seen = Counter(out)
         for i in range(np):
@@ -212,6 +220,8 @@ def shmem_ptr_example(np, out, src):
     # §shmem_ptr may return NULL when PE 1's memory is not directly
     # accessible; both outcomes are correct. Non-NULL: PE 1 sees 1..100.
     # NULL: PE 0 says so and PE 1 sees its untouched (zero) array.
+    # Does NOT prove shmem_ptr returns non-NULL where direct access is
+    # possible (a NULL there is conforming, so it passes).
     tail = [""]
     direct = ["bigd on PE 1 is:"] + [" %d" % (i + 1) for i in range(100)] + tail
     null = (["can't use pointer to directly access PE 1's array", "bigd on PE 1 is:"]
@@ -263,9 +273,12 @@ CHECKERS = {
 }
 # shmem_add_example has no checker: it assigns shmem_add's void result
 # (`old = shmem_add(...)`), which no conforming shmem.h compiles, so it
-# never runs (see spec/expected-fail-examples.txt).
+# is never built or run (see spec/ignored-examples.txt).
 
 WS_COLLAPSED = {"writing_shmem_example"}
+# Checkers whose expected output is defined only at an even np (the table's
+# `even` rule); at an odd np they reject every output.
+EVEN_NP_ONLY = {"shmem_barrier_example"}
 
 
 def check(name, np, out, src):
@@ -317,13 +330,21 @@ def self_test(src):
     No reference OpenSHMEM implementation is available to produce real
     passing runs of every example, so this proves the checkers accept the
     outputs they claim to and reject a dropped, an added and (for the
-    verdict checkers) a wrong-valued line. It also proves that at np 4 the
+    verdict checkers) a wrong-valued line, and that an even-np-only checker
+    rejects every output at an odd np. It also proves that at np 4 the
     generalized hello/writing_shmem expectations equal the spec's .output
     listings.
     """
     problems = []
     for name, fn in sorted(CHECKERS.items()):
         for np in (2, 3, 4):
+            if name in EVEN_NP_ONLY and np % 2:
+                # Undefined at odd np: any output, even an even-np-correct
+                # one, must be rejected rather than judged.
+                for out in VERDICT_SAMPLES[name](np):
+                    if check(name, np, out, src) is None:
+                        problems.append("%s np%d accepted an output at an odd np" % (name, np))
+                continue
             if name in VERDICT_SAMPLES:
                 good, bad = VERDICT_SAMPLES[name](np), VERDICT_WRONG[name](np)
             else:
