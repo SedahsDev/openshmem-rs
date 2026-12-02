@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Spec example conformance harness (#66).** `openshmem-c/tools/spec_examples.sh`
+  builds the 26 C programs in the 1.3 specification's `example_code/`
+  (pinned to 74902a8, sha256-verified) with `oshcc`, runs each through
+  `oshrun` at the PE counts, timeout and job status in
+  `tools/spec_examples.tsv`, checks the printed output
+  (`tools/spec_examples_check.py`), and compares the result with
+  `spec/expected-fail-examples.txt`; a listed example that passes fails
+  the run. `spec/ignored-examples.txt` permanently skips examples that are
+  wrong in the spec itself (`shmem_add_example` assigns a void result). On
+  UCX and libfabric: hello, mype, npes and global_exit pass; 21 are listed
+  as expected-fail and 1 is ignored.
 - **`shmem.h` header hygiene + C/C++ compile-matrix gate (#67).** Per
   Language Bindings and Conformance, the generated `shmem.h` now leaves
   only spec names (plus its include guard) in a translation unit: the

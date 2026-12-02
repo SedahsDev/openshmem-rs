@@ -207,3 +207,58 @@ The smoke script builds and runs every example at np 2, 3 and 4 and checks:
   each PE — and no teardown noise,
 - the runs produce zero teardown-noise lines (including the endpoint
   close-drain timeout).
+
+## Spec example conformance run
+
+```sh
+export LD_LIBRARY_PATH=$HOME/projects/prrte/scratch/install/lib:$HOME/.local/ucx/lib
+export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
+openshmem-c/tools/spec_examples.sh 2 3 4       # SPEC_DIR=<spec checkout> optional
+```
+
+`tools/spec_examples.sh` is a local gate like the DVM smoke (CI has no
+DVM). It runs the 26 C programs in the specification's `example_code/`
+(tag `v1.3`, commit 74902a8) unmodified:
+
+- **Sources.** The script reads the programs with `git show 74902a8:...`
+  from `SPEC_DIR` (default `~/projects/openshmem-spec`). Without a usable
+  checkout it fetches that commit into `SPEC_CACHE`. Each file's sha256
+  must match `tools/spec_examples.tsv`, so only the inspected bytes are
+  ever built.
+- **Per-example table.** `tools/spec_examples.tsv` gives each program's
+  PE-count rule (for example `3+` for the fence and quiet examples, `even`
+  for the barrier example), timeout, expected job status and output
+  check. Three examples `return 1` from `main`. The global_exit example
+  runs in an empty directory, so it calls
+  `shmem_global_exit(EXIT_FAILURE)`.
+- **A pass** means the program compiled and linked, and every launch
+  matched the expected status with no hang. The launch must also print no
+  teardown noise and no `openshmem:` diagnostics, and its stdout must
+  match the example's documented result. That result is the `.output`
+  listing or the values stated in the comments; otherwise it is the lines
+  the routine semantics fix (`tools/spec_examples_check.py`, which
+  self-tests before every run). These are black-box output checks: each
+  checker states what it does not prove. For example, the lock check shows
+  that no PE deadlocked, not mutual exclusion. The cswap check shows that
+  exactly one swap won, not that every PE swapped. The `shmem_ptr` check
+  accepts the conforming NULL result.
+- **`spec/expected-fail-examples.txt`** lists every example that does not
+  pass yet, with the stage that fails (compile, link or run) and why. An
+  unlisted failure fails the run. So does a listed example that passes
+  (a stale entry): delete its line in the change that makes it pass, as
+  with `expected-missing.txt`.
+- **`spec/ignored-examples.txt`** lists examples that are wrong in the spec
+  itself, so no conforming library can pass them (today only
+  `shmem_add_example`, which assigns `shmem_add`'s void result). They are
+  sha256-verified but never built or run, are reported as `IGNORE`, and do
+  not count toward the pass/expected-fail totals.
+- **Environment.** `oshcc`/`oshrun` are the `openshmem-c/bin` wrappers
+  (see *Compile and run a C program*). `OUT` sets the work directory
+  (default `${TMPDIR:-/tmp}/oshmem-c-spec-examples`; sources, logs and one run
+  directory per launch, kept after the run). `EXPECTED_FAIL` and `IGNORED`
+  point at alternative lists, for example to try a list edit before
+  committing it.
+
+For the libfabric leg, point `OSHMEM_LIBDIR` at the libfabric build and
+put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then
+`unset OSHMEM_LIBDIR` again.
