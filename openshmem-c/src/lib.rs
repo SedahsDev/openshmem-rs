@@ -37,6 +37,7 @@ use shmem::error::Error;
 
 mod coll;
 mod memory;
+mod rma;
 mod wait;
 
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
