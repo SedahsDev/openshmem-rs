@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **OpenSHMEM 1.3 `SMA_*` environment variables (#68).** The heap is
+  sized by `SMA_SYMMETRIC_SIZE` (1.3 §Environment Variables);
+  `SHMEM_SYMMETRIC_SIZE` stays an alias that is read only when
+  `SMA_SYMMETRIC_SIZE` is unset. A `K`/`M`/`G` suffix is an extension.
+  An invalid, overflowing, or non-UTF-8 value is now an `init` error that
+  names the variable (`shmem_init` aborts with it), detected before PMIx
+  is contacted. It no longer falls back silently to 64 MiB. New
+  `symheap::HeapConfig` / `parse_symmetric_size`. `SMA_VERSION` and
+  `SMA_INFO` print once on PE 0 at init, and `SMA_DEBUG` enables new
+  init/finalize trace lines on every PE (new `env` module). Evidence:
+  `openshmem-c/tools/sma_env_check.sh` + `tests-c/sma_symmetric_size.c`,
+  and two new DVM tests in `init`.
+
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code
