@@ -23,6 +23,96 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   now requests it. The invariant is documented in the `rma` module docs.
   The UCX loopback AMO test is no longer `#[ignore]`d: the `self`
   transport does execute atomics (UCX 1.20.1 and Ubuntu 24.04's 1.16.0).
+- **Static and global C variables are symmetric data objects (#69,
+  §Memory Model).** `init` registers the main executable's `.data` +
+  `.bss`, located with `dl_iterate_phdr` (writable `PT_LOAD` minus RELRO,
+  page-aligned; DSOs are excluded). It is registered in place with UCX
+  (`ucp_mem_map` without `ALLOCATE`) or libfabric (`fi_mr_regattr`, its own
+  job-wide key), and its base, size and rkey are exchanged next to the
+  heap's. A data-segment size mismatch between PEs is a fatal `init` error.
+  The new core resolver `addr::resolve` (heap first, one range check; then
+  the data segment) replaces the C shim's heap-only `heap_offset`. It
+  translates a local address to an `addr::SymAddr` (region + offset).
+  BREAKING (core): RMA/AMO routines and the transport data plane now take
+  `impl Into<SymAddr>` / `SymAddr`; a `usize` still means a heap offset.
+  New C example `static_data.c`, plus `tests-c/data_segment_checks.c` +
+  `tools/data_segment_checks.sh` and the `tests-c/putmem_rate.c`
+  microbenchmark.
+- **Native active-set barrier engine (#75).** New `barrier` module:
+  `barrier::barrier(PE_start, logPE_stride, PE_size)` and
+  `barrier::barrier_all()` — quiet, then a dissemination barrier whose
+  signals are transport AMO adds into per-PE-pair sequence counters held
+  in one internal symmetric block reserved at `init` (registered right
+  past the user-visible heap capacity, so `SMA_SYMMETRIC_SIZE` bytes stay
+  allocatable; one `u64` per sender PE on every PE, i.e. `n_pes * 8`
+  bytes per PE). No PMIx, no UCC; every wait drives one
+  transport progress round per poll. The C API exports `shmem_barrier` (`pSync`
+  accepted, never touched) and switches `shmem_barrier_all` and the
+  implicit barriers of `shmem_malloc`/`shmem_free` and (#70)
+  `shmem_realloc`/`shmem_align` to the engine;
+  `init::barrier_all_oob` remains only as `finalize`'s opening barrier.
+  New example `examples/barrier_active_set.c`; `dvm_smoke.sh` now fails
+  `global_exit` if any survivor reports passing the barrier PE 0 never
+  entered.
+- **`shmem_realloc` / `shmem_align` (+ deprecated `shrealloc` /
+  `shmemalign`) and the symmetric-allocator determinism contract (#70).**
+  The core heap gains `SymHeap::realloc` (shrink in place, grow in place
+  when the following free range covers the growth, else move + copy;
+  unchanged on failure) and `SymHeap::align` (power-of-two alignment,
+  honored at one common offset on every PE up to the job-wide heap-base
+  congruence agreed at init), plus `symheap::realloc` / `symheap::align`.
+  Capacity exhaustion is now its own `Error::HeapExhausted` (BREAKING: was
+  `Error::Usage("symmetric heap exhausted")`; oversized requests too), and
+  the C allocation routines map ONLY that to NULL — every other core error
+  (e.g. a poisoned lock, a foreign pointer) is fatal instead of a
+  local-only NULL. The `symheap` module docs state the determinism
+  invariant; `realloc_align.c` (smoke) and
+  `symheap::tests::dvm_allocator_offsets_are_identical_on_every_pe` check
+  it across PEs.
+- **OpenSHMEM 1.3 `SMA_*` environment variables (#68).** The heap is
+  sized by `SMA_SYMMETRIC_SIZE` (1.3 §Environment Variables);
+  `SHMEM_SYMMETRIC_SIZE` stays an alias that is read only when
+  `SMA_SYMMETRIC_SIZE` is unset. A `K`/`M`/`G` suffix is an extension.
+  An invalid, overflowing, or non-UTF-8 value is now an `init` error that
+  names the variable (`shmem_init` aborts with it), detected before PMIx
+  is contacted. It no longer falls back silently to 64 MiB. New
+  `symheap::HeapConfig` / `parse_symmetric_size`. `SMA_VERSION` and
+  `SMA_INFO` print once on PE 0 at init, and `SMA_DEBUG` enables new
+  init/finalize trace lines on every PE (new `env` module). Evidence:
+  `openshmem-c/tools/sma_env_check.sh` + `tests-c/sma_symmetric_size.c`,
+  and two new DVM tests in `init`.
+- **Spec example conformance harness (#66).** `openshmem-c/tools/spec_examples.sh`
+  builds the 26 C programs in the 1.3 specification's `example_code/`
+  (pinned to 74902a8, sha256-verified) with `oshcc`, runs each through
+  `oshrun` at the PE counts, timeout and job status in
+  `tools/spec_examples.tsv`, checks the printed output
+  (`tools/spec_examples_check.py`), and compares the result with
+  `spec/expected-fail-examples.txt`; a listed example that passes fails
+  the run. `spec/ignored-examples.txt` permanently skips examples that are
+  wrong in the spec itself (`shmem_add_example` assigns a void result). On
+  UCX and libfabric: hello, mype, npes and global_exit pass; 21 are listed
+  as expected-fail and 1 is ignored.
+- **`shmem.h` header hygiene + C/C++ compile-matrix gate (#67).** Per
+  Language Bindings and Conformance, the generated `shmem.h` now leaves
+  only spec names (plus its include guard) in a translation unit: the
+  `_OSHRS_COMPLEXF`/`_OSHRS_COMPLEXD` helpers are `#undef`'d after the
+  prototypes, and `<complex.h>` is no longer included, so `complex` / `I`
+  stay out of user code. C declares the complex reductions with
+  `float _Complex` / `double _Complex`. **Breaking:** a C program that used
+  `complex` or `I` without including `<complex.h>` itself must now include
+  it. `shmem.h` now includes `<stdint.h>`, so the fixed-width integer types
+  are visible after `#include <shmem.h>` alone, which the spec's alltoall and
+  alltoalls examples rely on. `spec/shmem13-api.json` gains the 18 C constant names
+  (`extract_spec.py`), and `gen_header.py` fails if its constants drift
+  from them. There are two new gates, both run in CI under gcc and clang,
+  and each takes a `--self-test` that seeds leaks and asserts the check
+  fails. `tools/header_namespace.py` diffs the compiler's view of the
+  header's macros, prototypes and included headers against a libc
+  baseline and the spec inventory. `tools/header_matrix.py` compiles
+  header-only TUs with `-Wall -Wextra -Werror -pedantic` under `-std=c99`,
+  `c11`, `c17` and `c++11`; it calls every C11 generic with every
+  selectable type, and asserts that the generics are absent in C99 and
+  C++.
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code
@@ -179,6 +269,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - New CI job: the libfabric-feature path against libfabric 1.22.0 built
     from the sha256-pinned release tarball (mirroring libfabric-rs's own
     recipe); the existing jobs keep the UCX default.
+- **Point-to-point waits (#74).** New core module `sync`: `wait_until` /
+  `wait` poll a local `AtomicI16/I32/I64/U32/U64` with an `Acquire` load
+  through `progress_until`, the shared wait loop (per poll: one transport
+  progress round, then the predicate, both inside one `with_worker`
+  closure; one worker-lock acquisition per poll under `progress-thread`).
+  The C library exports `shmem_{short,int,long,longlong}_wait[_until]` and
+  `shmem_wait[_until]` (10 routines). The module docs record, per transport,
+  whether an ivar-sized put is single-copy atomic at the target (none of
+  the gated paths guarantee it architecturally; 0 tears observed on
+  Beast). New examples `wait_pingpong.c` (6 operators x 4 types + untyped)
+  and `wait_serves_peers.c`, and the `tests-c/wait_tear_probe.c` probe.
 
 ### Changed
 

@@ -90,6 +90,10 @@ pub(crate) struct ShmemState {
     #[allow(dead_code)]
     pub(crate) peers: BTreeMap<u32, Arc<PeerConnection<Backend>>>,
     pub(crate) heap: SymHeap,
+    /// The executable's registered data segment (global and static
+    /// variables, #69): a backend registration like the heap's, so it is
+    /// declared before the transport too.
+    pub(crate) data: crate::dataseg::DataSegment,
     pub(crate) transport: Arc<Backend>,
     #[cfg(feature = "collectives")]
     pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
@@ -149,6 +153,14 @@ pub(crate) struct HotContext {
     pub(crate) heap_base: u64,
     /// The registered heap capacity in bytes (immutable geometry).
     pub(crate) heap_capacity: usize,
+    /// The native barrier engine's state (#75): the offset of its
+    /// reserved symmetric counter block and this PE's consumed counts.
+    pub(crate) barrier: crate::barrier::SyncState,
+    /// This PE's data-segment base and size (immutable geometry; size 0 =
+    /// no data segment) — the resolver's second region
+    /// ([`crate::addr::resolve`]).
+    pub(crate) data_base: u64,
+    pub(crate) data_size: usize,
 }
 
 /// The published [`HotContext`] snapshot: null = not initialized / torn down.
@@ -281,6 +293,17 @@ fn leak_hot(hot: Option<Box<HotContext>>) {
 /// On success the immutable [`HotContext`] snapshot is published LAST, so
 /// the first hot call through [`with_hot`] observes a fully bootstrapped
 /// context.
+///
+/// ## Environment (1.3 §Environment Variables)
+///
+/// The symmetric-heap configuration ([`crate::symheap::HeapConfig`]:
+/// `SMA_SYMMETRIC_SIZE`, its alias `SHMEM_SYMMETRIC_SIZE`, and
+/// `SHMEM_SYMMETRIC_HEAP_ALLOCATE`) is parsed FIRST, before PMIx is
+/// contacted: a malformed value is an [`Error::Usage`] naming the
+/// variable, returned by every PE on its own with nothing to unwind and
+/// no peer to wait on. Once PMIx reports this PE's rank, PE 0 prints the
+/// `SMA_VERSION` / `SMA_INFO` output, and `SMA_DEBUG` enables the
+/// init/finalize trace lines (see [`crate::env`]).
 pub fn init() -> Result<()> {
     let mut state = lock_state()?;
     if state.is_some() {
@@ -290,9 +313,15 @@ pub fn init() -> Result<()> {
     // connected, so a malformed value fails init with nothing to unwind.
     #[cfg(feature = "progress-thread")]
     let progress_config = crate::progress::Config::from_env()?;
+    // Same for the heap configuration (1.3 §Environment Variables): a
+    // malformed SMA_SYMMETRIC_SIZE fails every PE here, before any PE can
+    // block in PMIx waiting for a peer that already failed.
+    let heap_config = crate::symheap::HeapConfig::from_env()?;
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
+    crate::env::set_debug_pe(rank);
+    crate::env::print_startup(rank);
     // Register the shmem_global_exit notification handler before anything
     // else can fail (post-merge review of #60, blocker 3): a PE that
     // aborts must leave its peers terminating cleanly — stdio flushed,
@@ -323,6 +352,7 @@ pub fn init() -> Result<()> {
             "PMIx job size unavailable and PMIX_SIZE is not set to a valid value",
         ));
     };
+    crate::env::debug(format_args!("init: PMIx connected, {size} PEs"));
     let estimated_num_eps = size.saturating_sub(1).max(1);
     let transport = match Backend::new(estimated_num_eps) {
         Ok(transport) => transport,
@@ -331,15 +361,67 @@ pub fn init() -> Result<()> {
             return Err(error);
         }
     };
-    let heap = match SymHeap::new(&transport) {
+    // The heap registers the native barrier engine's counter block (#75)
+    // past the user-visible capacity, so the user still gets exactly the
+    // requested `SMA_SYMMETRIC_SIZE` bytes (#68).
+    let barrier_bytes = match crate::barrier::SyncState::block_bytes(size) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+    let mut heap = match SymHeap::with_reserve(
+        &transport,
+        heap_config.size,
+        heap_config.mode,
+        barrier_bytes,
+    ) {
         Ok(heap) => heap,
         Err(error) => {
             let _ = client.disconnect(None);
             return Err(error);
         }
     };
+    if crate::env::debug_enabled() {
+        crate::env::debug(format_args!(
+            "init: symmetric heap capacity {} bytes (requested {} via {}), {:?} mode, base {:#x}",
+            heap.capacity(),
+            heap_config.size,
+            heap_config.size_source.name(),
+            heap.alloc_mode(),
+            heap.local_base(),
+        ));
+        if heap_config.size_source == crate::symheap::SizeSource::Sma
+            && std::env::var_os(crate::symheap::SYMMETRIC_SIZE_ALIAS_ENV).is_some()
+        {
+            crate::env::debug(format_args!(
+                "init: SHMEM_SYMMETRIC_SIZE is ignored: SMA_SYMMETRIC_SIZE takes precedence"
+            ));
+        }
+    }
+    // The native barrier engine's counter block (#75): the heap's reserved
+    // range right past its capacity — the same offset on every PE, never
+    // handed out by the allocator — zeroed here, before the handshake
+    // publishes the heap, so no peer can reach it first (see
+    // `barrier::SyncState::reserve`).
+    let barrier = match crate::barrier::SyncState::reserve(&heap, size) {
+        Ok(barrier) => barrier,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
 
-    let bootstrap = match handshake(&client, &transport, &heap, size) {
+    let data = match crate::dataseg::DataSegment::register(&transport) {
+        Ok(data) => data,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+
+    let bootstrap = match handshake(&client, &transport, &heap, &data, size) {
         Ok(bootstrap) => bootstrap,
         Err(error) => {
             let _ = client.disconnect(None);
@@ -348,6 +430,13 @@ pub fn init() -> Result<()> {
     };
 
     let crate::bootstrap::Bootstrap { peer_rkeys, peers } = bootstrap;
+    crate::env::debug(format_args!(
+        "init: bootstrap complete, {} peer endpoints",
+        peers.len()
+    ));
+    // Allocator determinism input (see `crate::symheap`): every PE derives
+    // the same heap-base congruence from the same published bases.
+    heap.agree_base_congruence(peers.values().map(|peer| peer.heap_base));
     // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
     // not for sharing across threads: the backend transport is deliberately
     // `!Send + !Sync` (master-thread-only handles inside, under both
@@ -363,7 +452,13 @@ pub fn init() -> Result<()> {
             transport.progress_handle(),
             progress_config.interval,
         ) {
-            Ok(thread) => Some(thread),
+            Ok(thread) => {
+                crate::env::debug(format_args!(
+                    "init: progress thread started, interval {:?}",
+                    progress_config.interval
+                ));
+                Some(thread)
+            }
             Err(error) => {
                 let _ = client.disconnect(None);
                 // Explicit ShmemState-order teardown (peers → heap →
@@ -377,6 +472,7 @@ pub fn init() -> Result<()> {
                 drop(peers);
                 drop(peer_rkeys);
                 drop(heap);
+                drop(data);
                 drop(transport);
                 return Err(error);
             }
@@ -389,6 +485,7 @@ pub fn init() -> Result<()> {
         progress,
         peers,
         heap,
+        data,
         transport,
         #[cfg(feature = "collectives")]
         collectives: None,
@@ -433,8 +530,12 @@ pub fn init() -> Result<()> {
         collectives: state.collectives.clone(),
         heap_base: state.heap.local_base(),
         heap_capacity: state.heap.capacity(),
+        barrier,
+        data_base: state.data.base(),
+        data_size: state.data.size(),
     };
     publish_hot(hot);
+    crate::env::debug(format_args!("init: complete"));
     Ok(())
 }
 
@@ -472,11 +573,13 @@ pub fn is_initialized() -> bool {
 /// complete, and a thread blocked inside PMIx would strand it — UCX tcp
 /// hung and libfabric left puts unapplied with the blocking fence (#59).
 ///
-/// It is the transport-independent INTERIM barrier the C API uses until
-/// the native active-set collectives engine lands (#56): correct on every
-/// backend, but a PMIx round-trip, so it is not a fast path. It does not
-/// give passive progress to a PE that is computing outside the library
-/// (still #59).
+/// Since #75 it is no longer the application barrier — `shmem_barrier_all`
+/// and the allocation routines run the native engine
+/// ([`crate::barrier::barrier_all`]). It remains [`finalize`]'s opening
+/// barrier: a PMIx round-trip (not a fast path) whose partial-success
+/// error, when a peer has aborted, latches the dying flag (see
+/// `fence_nb_wait`). It does not give passive progress to a PE that is
+/// computing outside the library (still #59).
 ///
 /// The PMIx client proc is read under the lifecycle mutex; the wait loop
 /// runs without it (single-thread contract — there is no contender).
@@ -851,7 +954,8 @@ pub fn global_exit(status: i32) -> ! {
 ///   the #44 order: held-request barrier → UCC
 ///   runtime dropped (state's clone) → graceful endpoint close + flush (an
 ///   implicit quiet for any outstanding posted AMO) →
-///   PMIx fence → heap unmap (safe: the leaked snapshot's transport Arc
+///   PMIx fence → heap unmap, then data-segment deregistration (the
+///   executable's memory itself stays; safe: the leaked snapshot's transport Arc
 ///   keeps the UCX context / libfabric domain alive past the unmap —
 ///   1.3's finalize notes make the symmetric heap inaccessible once
 ///   released) → PMIx disconnect.
@@ -903,6 +1007,7 @@ pub fn finalize() -> Result<()> {
     // drive transport progress, and on every refusal path below it has
     // torn nothing down.
     if is_initialized() {
+        crate::env::debug(format_args!("finalize: begin (completion barrier)"));
         barrier_all_oob()?;
     }
     // Detach the hot snapshot FIRST (a taken snapshot is restored on the
@@ -1031,6 +1136,7 @@ pub fn finalize() -> Result<()> {
         })
         .collect();
     shmem_state.transport.close_peers(endpoints);
+    crate::env::debug(format_args!("finalize: peer endpoints closed"));
 
     // Out-of-band barrier: every PE has closed its endpoints before any
     // PE destroys its worker.
@@ -1070,6 +1176,7 @@ pub fn finalize() -> Result<()> {
         return Err(error);
     }
 
+    crate::env::debug(format_args!("finalize: teardown fence complete"));
     // Teardown is committed from here: leak the snapshot (see `leak_hot`).
     // Its `Arc` clones keep the worker/context/UCC runtime/peer handle
     // structs allocated until process exit; the Drop-driven destructions
@@ -1090,6 +1197,7 @@ pub fn finalize() -> Result<()> {
     let crate::init::ShmemState {
         peers,
         heap,
+        data,
         transport,
         client,
         exit_handler,
@@ -1099,6 +1207,7 @@ pub fn finalize() -> Result<()> {
     drop(peer_rkeys);
     drop(peers);
     drop(heap);
+    drop(data);
     drop(transport);
     if let Some(handler) = exit_handler {
         // Deregister before disconnect: no late event delivery can run
@@ -1109,6 +1218,7 @@ pub fn finalize() -> Result<()> {
     client.disconnect(None).map_err(|status| {
         Error::Pmix(pmix::PmixError::from_raw(status).unwrap_or(pmix::PmixError::Error))
     })?;
+    crate::env::debug(format_args!("finalize: complete"));
     Ok(())
 }
 
@@ -1185,6 +1295,77 @@ mod tests {
         ));
         // A second finalize stays a no-op.
         finalize().expect("repeated finalize is a no-op");
+    }
+
+    /// Run under a PMIx DVM with `OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES` set
+    /// to the 16-byte-rounded heap size the job's `SMA_SYMMETRIC_SIZE` /
+    /// `SHMEM_SYMMETRIC_SIZE` configuration must produce (for example
+    /// `SMA_SYMMETRIC_SIZE=1M OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES=1048576
+    /// prterun -np 2 <lib-test-binary> --ignored --exact
+    /// init::tests::dvm_heap_capacity_follows_sma_symmetric_size`). The
+    /// expectation is a separate plain integer on purpose: it is not
+    /// derived from the parser under test.
+    ///
+    /// Asserts, on every PE: the registered capacity equals the
+    /// expectation, one allocation of exactly that many bytes succeeds and
+    /// leaves the heap exhausted, and one allocation larger than it fails.
+    /// Does NOT prove anything about peers' heaps beyond what init's
+    /// bootstrap symmetry check already enforces (every PE must publish
+    /// the same capacity, or init fails).
+    #[test]
+    #[ignore = "requires a PMIx DVM with OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES set"]
+    fn dvm_heap_capacity_follows_sma_symmetric_size() {
+        let expected: usize = std::env::var("OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES")
+            .expect("OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES must be exported to every PE")
+            .parse()
+            .expect("OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES must be a plain integer");
+        init().expect("PMIx init");
+        assert_eq!(
+            crate::symheap::heap_capacity().expect("heap capacity"),
+            expected
+        );
+        let whole = crate::symheap::malloc(expected).expect("whole-heap allocation");
+        assert_eq!(
+            crate::symheap::malloc(crate::symheap::HEAP_ALIGNMENT),
+            Err(Error::HeapExhausted)
+        );
+        crate::symheap::free(whole).expect("free");
+        assert_eq!(
+            crate::symheap::malloc(expected + crate::symheap::HEAP_ALIGNMENT),
+            Err(Error::HeapExhausted)
+        );
+        finalize().expect("PMIx finalize");
+    }
+
+    /// Run under a PMIx DVM with a malformed heap-size variable exported
+    /// to every PE and `OPENSHMEM_RS_TEST_EXPECT_BAD_VAR` naming the
+    /// variable that must be reported (for example
+    /// `SMA_SYMMETRIC_SIZE=garbage OPENSHMEM_RS_TEST_EXPECT_BAD_VAR=SMA_SYMMETRIC_SIZE
+    /// prterun -np 3 <lib-test-binary> --ignored --exact
+    /// init::tests::dvm_malformed_symmetric_size_fails_init_naming_the_variable`).
+    ///
+    /// Asserts, on every PE: `init` returns `Error::Usage` whose message
+    /// starts with that variable's name (no silent 64 MiB default), and
+    /// leaves the library uninitialized (a following `finalize` is a no-op
+    /// and identity queries report `NotInitialized`). A prterun rc of 0
+    /// therefore means every PE observed the error; the C API's fatal
+    /// path (job abort, rc != 0) is covered by
+    /// `openshmem-c/tools/sma_env_check.sh`.
+    #[test]
+    #[ignore = "requires a PMIx DVM with a malformed SMA_SYMMETRIC_SIZE"]
+    fn dvm_malformed_symmetric_size_fails_init_naming_the_variable() {
+        let variable = std::env::var("OPENSHMEM_RS_TEST_EXPECT_BAD_VAR")
+            .expect("OPENSHMEM_RS_TEST_EXPECT_BAD_VAR must be exported to every PE");
+        match init() {
+            Err(Error::Usage(message)) => assert!(
+                message.starts_with(&format!("{variable} ")),
+                "the error must name {variable}: {message}"
+            ),
+            other => panic!("init must refuse a malformed {variable}, got {other:?}"),
+        }
+        assert!(!is_initialized());
+        assert!(matches!(my_pe(), Err(Error::NotInitialized)));
+        finalize().expect("finalize after a refused init is a no-op");
     }
 
     /// Run under a PMIx DVM with `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx` exported

@@ -88,6 +88,19 @@
 //! loopback runs them through the provider. Atomic operations on
 //! `ib`/`rc`-class transports require an AMO-capable transport.
 //! Cross-PE atomic tests are DVM-gated.
+//!
+//! ## Addressing
+//!
+//! Every RMA and AMO routine names its remote object with a
+//! [`SymAddr`] (taken as `impl Into<SymAddr>`): a symmetric region — the
+//! heap or the executable's data segment — plus the byte offset from that
+//! region's base. A plain `usize` converts as a **symmetric-heap offset**
+//! (the addressing this module has always used, e.g.
+//! `SymPtr::offset_from(heap_base)`); a local address — of a
+//! `shmem_malloc` block or of a global/static variable — is translated by
+//! [`crate::addr::resolve`], which is what the C API does for every
+//! pointer-addressed routine (OpenSHMEM 1.3 §Memory Model).
+use crate::addr::SymAddr;
 use crate::error::{Error, Result};
 use crate::transport::{
     AmoOp, AmoPostOp, AmoWidth, Backend, FetchAmoOp, GetOpHandle, OutstandingRequests, PutOpHandle,
@@ -888,80 +901,83 @@ pod_types!(
     f64 => 8 => ucc::collective::DataType::Float64 => |op| matches!(op, ucc::collective::UccReductionOp::Sum | ucc::collective::UccReductionOp::Min | ucc::collective::UccReductionOp::Max),
 );
 
-/// Resolve a PE and symmetric-heap offset to a peer connection and the
-/// offset the transport's data-plane methods take, through the immutable
-/// hot snapshot.
+/// Resolve a PE and symmetric address to a peer connection and the
+/// [`SymAddr`] the transport's data-plane methods take, through the
+/// immutable hot snapshot.
 ///
 /// Peer lookup is ONE dense-array index (the snapshot's `peers` table is
 /// indexed by PE number), not a `BTreeMap` walk — this helper runs on every
-/// RMA/AMO call. The offset is passed to the backend UNtranslated (how a
-/// peer's heap is addressed from an offset is backend-owned; see the
-/// `crate::transport` module docs); the range checks here are the
-/// backend-independent geometry guarantees (offset and length fit the
+/// RMA/AMO call. The address is passed to the backend UNtranslated (how a
+/// peer's region is addressed from an offset is backend-owned; see the
+/// `crate::transport` module docs); the range check here is the
+/// backend-independent geometry guarantee (offset and length fit the
 /// offset address space).
-fn hot_peer_and_offset(
+#[inline]
+fn hot_peer_and_target(
     hot: &crate::init::HotContext,
     pe: usize,
-    offset: usize,
+    target: SymAddr,
     len: usize,
-) -> Result<(&crate::bootstrap::PeerConnection<Backend>, u64)> {
+) -> Result<(&crate::bootstrap::PeerConnection<Backend>, SymAddr)> {
     let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
     let peer = hot
         .peers
         .get(pe as usize)
         .and_then(|peer| peer.as_ref())
         .ok_or(Error::Usage("PE number is not in the job"))?;
-    let offset = u64::try_from(offset).map_err(|_| Error::Usage("RMA offset is out of range"))?;
-    offset
+    target
+        .offset()
         .checked_add(u64::try_from(len).map_err(|_| Error::Usage("RMA length is out of range"))?)
         .ok_or(Error::Usage("RMA range overflow"))?;
-    Ok((peer, offset))
+    Ok((peer, target))
 }
 
-/// Put raw bytes in the destination PE's symmetric heap.
+/// Put raw bytes at the symmetric address `dst` (heap or data segment;
+/// see the module's *Addressing*) on PE `dst_pe`.
 ///
 /// The backend completes the transfer before returning (its blocking
 /// window: the source borrow ends at return — the UCX owned-RMA API
 /// takes the source by value, so the borrowed slice is copied for the
 /// duration; libfabric posts `fi_write` and waits the per-op
 /// completion).
-pub fn putmem(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<()> {
+pub fn putmem(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<()> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, dst_pe, dst_offset, bytes.len())?;
-        hot.transport.put_blocking(&peer.ep, bytes, offset)
+        let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
+        hot.transport.put_blocking(&peer.ep, bytes, target)
     })
 }
 
-/// Get raw bytes from the source PE's symmetric heap.
+/// Get raw bytes from the symmetric address `src` on PE `src_pe`.
 ///
 /// The bytes are in the returned buffer when this returns (the
 /// backend's blocking window completes the transfer first).
-pub fn getmem(src_pe: usize, src_offset: usize, len: usize) -> Result<Vec<u8>> {
+pub fn getmem(src_pe: usize, src: impl Into<SymAddr>, len: usize) -> Result<Vec<u8>> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, src_pe, src_offset, len)?;
+        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
         let mut bytes = vec![0_u8; len];
         if bytes.is_empty() {
             return Ok(bytes);
         }
-        hot.transport.get_blocking(&peer.ep, &mut bytes, offset)?;
+        hot.transport.get_blocking(&peer.ep, &mut bytes, target)?;
         Ok(bytes)
     })
 }
 
-/// Get raw bytes from the source PE's symmetric heap into a caller buffer.
+/// Get raw bytes from the symmetric address `src` on PE `src_pe` into a
+/// caller buffer.
 ///
 /// The allocation-free form of [`getmem`] (the C `shmem_getmem` surface
 /// writes into caller memory, so a returned `Vec` would cost a copy and an
 /// allocation per call). `dst.len()` bytes are read starting at
-/// `src_offset`; the bytes are in `dst` when this returns (the backend's
+/// `src`; the bytes are in `dst` when this returns (the backend's
 /// blocking window completes the transfer first).
-pub fn getmem_into(src_pe: usize, src_offset: usize, dst: &mut [u8]) -> Result<()> {
+pub fn getmem_into(src_pe: usize, src: impl Into<SymAddr>, dst: &mut [u8]) -> Result<()> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, src_pe, src_offset, dst.len())?;
+        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), dst.len())?;
         if dst.is_empty() {
             return Ok(());
         }
-        hot.transport.get_blocking(&peer.ep, dst, offset)
+        hot.transport.get_blocking(&peer.ep, dst, target)
     })
 }
 
@@ -1175,7 +1191,7 @@ impl Drop for GetmemRequest {
     }
 }
 
-/// Put raw bytes in the destination PE's symmetric heap without blocking.
+/// Put raw bytes at the symmetric address `dst` on PE `dst_pe` without blocking.
 ///
 /// This is the [`putmem`] window entry point: like the blocking form it
 /// copies the borrowed slice into an owned buffer, but it posts the UCX
@@ -1186,24 +1202,24 @@ impl Drop for GetmemRequest {
 ///
 /// An empty `bytes` yields an already-complete request, mirroring `putmem`'s
 /// empty no-op.
-pub fn putmem_nb(dst_pe: usize, bytes: &[u8], dst_offset: usize) -> Result<PutmemRequest> {
+pub fn putmem_nb(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<PutmemRequest> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, dst_pe, dst_offset, bytes.len())?;
-        let op = hot.transport.put_nb(&peer.ep, bytes.to_vec(), offset)?;
+        let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
+        let op = hot.transport.put_nb(&peer.ep, bytes.to_vec(), target)?;
         Ok(PutmemRequest::new(op, hot.transport.outstanding_requests()))
     })
 }
 
-/// Get raw bytes from the source PE's symmetric heap without blocking.
+/// Get raw bytes from the symmetric address `src` on PE `src_pe` without blocking.
 ///
 /// This is the [`getmem`] window entry point: the request owns the
 /// destination buffer and [`GetmemRequest::wait`] hands the bytes back once
 /// the transfer completes. A zero `len` yields an already-complete request
 /// holding an empty buffer, mirroring `getmem`.
-pub fn getmem_nb(src_pe: usize, src_offset: usize, len: usize) -> Result<GetmemRequest> {
+pub fn getmem_nb(src_pe: usize, src: impl Into<SymAddr>, len: usize) -> Result<GetmemRequest> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, src_pe, src_offset, len)?;
-        let op = hot.transport.get_nb(&peer.ep, len, offset)?;
+        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
+        let op = hot.transport.get_nb(&peer.ep, len, target)?;
         Ok(GetmemRequest::new(op, hot.transport.outstanding_requests()))
     })
 }
@@ -1235,16 +1251,16 @@ fn pod_as_bytes<T: Pod>(src: &[T]) -> Result<&[u8]> {
 /// The source slice is passed through to UCX without an intermediate
 /// encode buffer. Completion still waits inside `putmem` so the borrow
 /// remains valid for the transfer.
-pub fn put<T: Pod>(dst_pe: usize, src: &[T], dst_offset: usize) -> Result<()> {
-    putmem(dst_pe, pod_as_bytes(src)?, dst_offset)
+pub fn put<T: Pod>(dst_pe: usize, src: &[T], dst: impl Into<SymAddr>) -> Result<()> {
+    putmem(dst_pe, pod_as_bytes(src)?, dst)
 }
 
 /// Get typed POD values after the underlying UCX request has completed.
-pub fn get<T: Pod>(src_pe: usize, src_offset: usize, len_elems: usize) -> Result<Vec<T>> {
+pub fn get<T: Pod>(src_pe: usize, src: impl Into<SymAddr>, len_elems: usize) -> Result<Vec<T>> {
     let len = len_elems
         .checked_mul(T::SIZE)
         .ok_or(Error::Usage("typed RMA length overflow"))?;
-    getmem(src_pe, src_offset, len)?
+    getmem(src_pe, src, len)?
         .chunks_exact(T::SIZE)
         .map(T::decode)
         .collect()
@@ -1327,15 +1343,19 @@ macro_rules! atomic_op {
         /// Completes at the backend's strict completion point before
         /// returning (stricter than SHMEM's "complete at quiet" lower
         /// bound — the guarantee the strict family makes).
-        pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
+        pub fn $name<T: AtomicValue>(
+            pe: usize,
+            target: impl Into<SymAddr>,
+            value: T,
+        ) -> Result<()> {
             crate::init::with_hot(|hot| {
-                let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+                let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
                 hot.transport.amo(
                     &peer.ep,
                     AmoOp::$variant,
                     width_of::<T>(),
                     value.bits(),
-                    offset,
+                    target,
                 )
             })
         }
@@ -1344,49 +1364,49 @@ macro_rules! atomic_op {
 atomic_op!(
     atomic_add,
     Add,
-    "Atomically add `value` into the 32/64-bit target at `pe`:`offset`."
+    "Atomically add `value` into the 32/64-bit target at `pe`:`target`."
 );
 atomic_op!(
     atomic_xor,
     Xor,
-    "Atomically xor `value` into the 32/64-bit target at `pe`:`offset`."
+    "Atomically xor `value` into the 32/64-bit target at `pe`:`target`."
 );
 atomic_op!(
     atomic_swap,
     Swap,
-    "Atomically replace the 32/64-bit target at `pe`:`offset` with `value` (the old value is discarded)."
+    "Atomically replace the 32/64-bit target at `pe`:`target` with `value` (the old value is discarded)."
 );
 atomic_op!(
     atomic_and,
     And,
-    "Atomically and `value` into the 32/64-bit target at `pe`:`offset`."
+    "Atomically and `value` into the 32/64-bit target at `pe`:`target`."
 );
 atomic_op!(
     atomic_or,
     Or,
-    "Atomically or `value` into the 32/64-bit target at `pe`:`offset`."
+    "Atomically or `value` into the 32/64-bit target at `pe`:`target`."
 );
 
-/// Atomically replace the 32/64-bit target at `pe`:`offset` with
+/// Atomically replace the 32/64-bit target at `pe`:`target` with
 /// `replacement` only when it equals `expected`; the pre-operation
 /// value is discarded (the fetching form is [`atomic_fcswap`]).
 ///
 /// Completes at the backend's strict completion point before returning.
 pub fn atomic_cswap<T: AtomicValue>(
     pe: usize,
-    offset: usize,
+    target: impl Into<SymAddr>,
     expected: T,
     replacement: T,
 ) -> Result<()> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+        let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
         hot.transport
             .amo_cswap(
                 &peer.ep,
                 width_of::<T>(),
                 expected.bits(),
                 replacement.bits(),
-                offset,
+                target,
             )
             .map(|_| ())
     })
@@ -1428,15 +1448,19 @@ macro_rules! atomic_op_post {
         /// Under the Single-mode worker there is no binding lock to
         /// deadlock on — the rule is UCX's own re-entrancy contract, not
         /// a mutex side effect.
-        pub fn $name<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
+        pub fn $name<T: AtomicValue>(
+            pe: usize,
+            target: impl Into<SymAddr>,
+            value: T,
+        ) -> Result<()> {
             crate::init::with_hot(|hot| {
-                let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+                let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
                 hot.transport.amo_post(
                     &peer.ep,
                     AmoPostOp::$variant,
                     width_of::<T>(),
                     value.bits(),
-                    offset,
+                    target,
                 )
             })
         }
@@ -1445,22 +1469,22 @@ macro_rules! atomic_op_post {
 atomic_op_post!(
     atomic_add_post,
     Add,
-    "Post an atomic add of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+    "Post an atomic add of `value` into the 32/64-bit target at `pe`:`target` with SHMEM post semantics."
 );
 atomic_op_post!(
     atomic_xor_post,
     Xor,
-    "Post an atomic xor of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+    "Post an atomic xor of `value` into the 32/64-bit target at `pe`:`target` with SHMEM post semantics."
 );
 atomic_op_post!(
     atomic_and_post,
     And,
-    "Post an atomic and of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+    "Post an atomic and of `value` into the 32/64-bit target at `pe`:`target` with SHMEM post semantics."
 );
 atomic_op_post!(
     atomic_or_post,
     Or,
-    "Post an atomic or of `value` into the 32/64-bit target at `pe`:`offset` with SHMEM post semantics."
+    "Post an atomic or of `value` into the 32/64-bit target at `pe`:`target` with SHMEM post semantics."
 );
 
 /// Post a swap with SHMEM post semantics; see [`atomic_add_post`].
@@ -1473,8 +1497,12 @@ atomic_op_post!(
 /// least-machinery choice: it deletes the operand/reply-slot tracking
 /// the #45 ledger existed to provide for the fetch family. The old
 /// value is discarded, same as the strict `atomic_swap`.
-pub fn atomic_swap_post<T: AtomicValue>(pe: usize, offset: usize, value: T) -> Result<()> {
-    atomic_swap(pe, offset, value)
+pub fn atomic_swap_post<T: AtomicValue>(
+    pe: usize,
+    target: impl Into<SymAddr>,
+    value: T,
+) -> Result<()> {
+    atomic_swap(pe, target, value)
 }
 
 /// Post a compare-and-swap with SHMEM post semantics; see
@@ -1484,11 +1512,11 @@ pub fn atomic_swap_post<T: AtomicValue>(pe: usize, offset: usize, value: T) -> R
 /// `atomic_cswap`).
 pub fn atomic_cswap_post<T: AtomicValue>(
     pe: usize,
-    offset: usize,
+    target: impl Into<SymAddr>,
     expected: T,
     replacement: T,
 ) -> Result<()> {
-    atomic_cswap(pe, offset, expected, replacement)
+    atomic_cswap(pe, target, expected, replacement)
 }
 
 macro_rules! atomic_fetch {
@@ -1497,15 +1525,19 @@ macro_rules! atomic_fetch {
         ///
         /// The pre-operation value is returned (trustworthy at the
         /// backend's strict completion point the call waits out).
-        pub fn $name<T: AtomicValue>(pe: usize, offset: usize, operand: T) -> Result<T> {
+        pub fn $name<T: AtomicValue>(
+            pe: usize,
+            target: impl Into<SymAddr>,
+            operand: T,
+        ) -> Result<T> {
             crate::init::with_hot(|hot| {
-                let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+                let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
                 let old = hot.transport.amo_fetch(
                     &peer.ep,
                     FetchAmoOp::$variant,
                     width_of::<T>(),
                     operand.bits(),
-                    offset,
+                    target,
                 )?;
                 Ok(T::from_bits(old))
             })
@@ -1515,37 +1547,37 @@ macro_rules! atomic_fetch {
 atomic_fetch!(
     atomic_fadd,
     Add,
-    "Atomically add `operand` into the 32/64-bit target at `pe`:`offset`, returning the pre-operation value."
+    "Atomically add `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value."
 );
 atomic_fetch!(
     atomic_fxor,
     Xor,
-    "Atomically xor `operand` into the 32/64-bit target at `pe`:`offset`, returning the pre-operation value."
+    "Atomically xor `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value."
 );
 atomic_fetch!(
     atomic_fswap,
     Swap,
-    "Atomically replace the 32/64-bit target at `pe`:`offset` with `operand`, returning the pre-operation value."
+    "Atomically replace the 32/64-bit target at `pe`:`target` with `operand`, returning the pre-operation value."
 );
 
-/// Atomically replace the 32/64-bit target at `pe`:`offset` with
+/// Atomically replace the 32/64-bit target at `pe`:`target` with
 /// `replacement` only when it equals `expected`, returning the
 /// pre-operation value (trustworthy at the backend's strict completion
 /// point the call waits out).
 pub fn atomic_fcswap<T: AtomicValue>(
     pe: usize,
-    offset: usize,
+    target: impl Into<SymAddr>,
     expected: T,
     replacement: T,
 ) -> Result<T> {
     crate::init::with_hot(|hot| {
-        let (peer, offset) = hot_peer_and_offset(hot, pe, offset, T::SIZE)?;
+        let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
         let old = hot.transport.amo_cswap(
             &peer.ep,
             width_of::<T>(),
             expected.bits(),
             replacement.bits(),
-            offset,
+            target,
         )?;
         Ok(T::from_bits(old))
     })

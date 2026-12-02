@@ -24,6 +24,15 @@ pub enum Error {
     Ucc(ucc::UccStatus),
     /// A programming error local to this crate.
     Usage(&'static str),
+    /// The symmetric heap has no free range that satisfies an allocation
+    /// request (its size, and for an aligned request its alignment).
+    ///
+    /// This is the ONLY allocation failure that is a deterministic
+    /// function of the job-wide call sequence (see the determinism
+    /// contract in [`crate::symheap`]), so it is the only one the C API's
+    /// allocation routines report as a NULL return (1.3 §shmem_malloc,
+    /// Return Values); every other allocator error is fatal.
+    HeapExhausted,
     /// The library is not initialized.
     NotInitialized,
     /// The library has already been initialized.
@@ -84,6 +93,10 @@ impl fmt::Display for Error {
             #[cfg(feature = "collectives")]
             Self::Ucc(error) => write!(f, "ucc error: {error} (code {})", error.to_raw()),
             Self::Usage(message) => write!(f, "usage error: {message}"),
+            Self::HeapExhausted => write!(
+                f,
+                "symmetric heap exhausted: no free range satisfies the request"
+            ),
             Self::NotInitialized => write!(f, "openshmem not initialized"),
             Self::AlreadyInitialized => write!(f, "openshmem already initialized"),
             Self::Internal(message) => write!(f, "internal error: {message}"),

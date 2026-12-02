@@ -8,7 +8,8 @@
 #   * rc == 0 and zero teardown noise for every example except global_exit.c,
 #   * global_exit.c terminates the whole job (no hang) with exactly the
 #     status PE 0 passed to shmem_global_exit (3), with every PE's buffered
-#     stdout flushed (the exit-event handler ran on each PE) and zero
+#     stdout flushed (the exit-event handler ran on each PE), no PE
+#     reporting that it passed the barrier PE 0 never entered, and zero
 #     teardown noise,
 #   * zero teardown noise lines (endpoint close failed / Connection reset /
 #     exited improperly / endpoint close drain timed out) — the
@@ -48,7 +49,12 @@ for np in "${nps[@]}"; do
             # out (the exit-event handler ran), and teardown noise is a
             # failure here too (post-merge review of #60).
             waiting=$(grep -c "is waiting in the barrier" "$log")
-            if [ "$rc" -ne 3 ] || [ "$noise" -ne 0 ] || [ "$waiting" -ne $((np - 1)) ]; then
+            # A survivor returning from a barrier PE 0 never entered is a
+            # barrier-semantics violation (#75), even when the job status
+            # still happens to be 3.
+            passed=$(grep -c "passed a barrier PE 0 never entered" "$log")
+            if [ "$rc" -ne 3 ] || [ "$noise" -ne 0 ] || [ "$waiting" -ne $((np - 1)) ] \
+                || [ "$passed" -ne 0 ]; then
                 verdict=FAIL
             fi
         else
