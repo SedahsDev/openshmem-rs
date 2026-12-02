@@ -42,7 +42,25 @@ use crate::{
     transport::{Backend, HeapSegment, Transport},
 };
 
-const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
+/// The symmetric heap size when neither [`SYMMETRIC_SIZE_ENV`] nor
+/// [`SYMMETRIC_SIZE_ALIAS_ENV`] is set: 64 MiB.
+pub const DEFAULT_HEAP_SIZE: usize = 64 * 1024 * 1024;
+
+/// The 1.3 heap-size variable (§Environment Variables): a non-negative
+/// integer number of bytes for the symmetric heap.
+pub const SYMMETRIC_SIZE_ENV: &str = "SMA_SYMMETRIC_SIZE";
+
+/// The 1.4+ spelling of [`SYMMETRIC_SIZE_ENV`], accepted as an alias.
+/// It is consulted only when [`SYMMETRIC_SIZE_ENV`] is unset: when both
+/// are set, the 1.3 name wins and the alias is ignored (not parsed).
+pub const SYMMETRIC_SIZE_ALIAS_ENV: &str = "SHMEM_SYMMETRIC_SIZE";
+
+/// The largest accepted heap-size value: the largest multiple of
+/// [`HEAP_ALIGNMENT`] that is at most `isize::MAX`, the largest
+/// allocation Rust can describe (a private heap is one `Vec`). A larger
+/// value is reported as an overflow of the variable, not truncated.
+pub const MAX_SYMMETRIC_SIZE: usize = (isize::MAX as usize) & !(HEAP_ALIGNMENT - 1);
+
 /// The heap's 16-byte allocation alignment: `shmem_malloc` must return
 /// memory "suitably aligned for any use" (1.3 `shmem_malloc`), i.e.
 /// `alignof(max_align_t)` — 16 on x86_64 (`long double`) and aarch64
@@ -124,6 +142,157 @@ impl AllocMode {
                 "SHMEM_SYMMETRIC_HEAP_ALLOCATE is not valid UTF-8",
             )),
         }
+    }
+}
+
+/// Where a [`HeapConfig`]'s size came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeSource {
+    /// [`SYMMETRIC_SIZE_ENV`] (`SMA_SYMMETRIC_SIZE`, the 1.3 name).
+    Sma,
+    /// [`SYMMETRIC_SIZE_ALIAS_ENV`] (`SHMEM_SYMMETRIC_SIZE`), because
+    /// `SMA_SYMMETRIC_SIZE` was unset.
+    Alias,
+    /// Neither variable was set: [`DEFAULT_HEAP_SIZE`].
+    Default,
+}
+
+impl SizeSource {
+    /// The variable name (or `"default"`), for diagnostics.
+    pub fn name(self) -> &'static str {
+        match self {
+            SizeSource::Sma => SYMMETRIC_SIZE_ENV,
+            SizeSource::Alias => SYMMETRIC_SIZE_ALIAS_ENV,
+            SizeSource::Default => "default",
+        }
+    }
+}
+
+/// Why a heap-size value was refused (see [`parse_symmetric_size`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeError {
+    /// Not a non-negative decimal integer with an optional `K`/`M`/`G`
+    /// suffix.
+    Invalid,
+    /// A well-formed value above [`MAX_SYMMETRIC_SIZE`] (including one
+    /// whose suffix multiplication overflows `usize`).
+    Overflow,
+}
+
+/// Parse one heap-size value: the 1.3 §Environment Variables form, a
+/// non-negative decimal integer number of bytes, plus one
+/// **implementation extension**: an optional single-letter binary suffix
+/// `K`/`M`/`G` (case-insensitive; ×2¹⁰ / ×2²⁰ / ×2³⁰). Surrounding ASCII
+/// whitespace is ignored; anything else — an empty value, a sign, a
+/// fraction, any other suffix — is [`SizeError::Invalid`], and a value
+/// above [`MAX_SYMMETRIC_SIZE`] is [`SizeError::Overflow`]. Neither ever
+/// falls back to a default.
+pub fn parse_symmetric_size(value: &str) -> std::result::Result<usize, SizeError> {
+    let value = value.trim();
+    let (digits, multiplier) = match value.as_bytes().last() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1usize << 10),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1usize << 20),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1usize << 30),
+        _ => (value, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SizeError::Invalid);
+    }
+    // All-digit input can only fail to parse by exceeding `usize`.
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|count| count.checked_mul(multiplier))
+        .filter(|&bytes| bytes <= MAX_SYMMETRIC_SIZE)
+        .ok_or(SizeError::Overflow)
+}
+
+/// The symmetric-heap configuration [`crate::init::init`] reads from the
+/// environment before it connects anything.
+///
+/// Both fields are job-wide properties; every PE must agree, and the
+/// bootstrap exchange enforces it (see [`crate::bootstrap::handshake`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapConfig {
+    /// The requested heap size in bytes (before the 16-byte rounding
+    /// [`SymHeap::capacity`] reports). A value below [`HEAP_ALIGNMENT`]
+    /// (including the non-negative `0`) is raised to that minimum: the
+    /// heap is never smaller than one allocation unit.
+    pub size: usize,
+    /// Which variable supplied [`Self::size`].
+    pub size_source: SizeSource,
+    /// The allocation mode (`SHMEM_SYMMETRIC_HEAP_ALLOCATE`).
+    pub mode: AllocMode,
+}
+
+impl HeapConfig {
+    /// Read the configuration from the process environment.
+    ///
+    /// The size comes from [`SYMMETRIC_SIZE_ENV`] (`SMA_SYMMETRIC_SIZE`,
+    /// 1.3 §Environment Variables); [`SYMMETRIC_SIZE_ALIAS_ENV`]
+    /// (`SHMEM_SYMMETRIC_SIZE`) is consulted only when it is unset, and
+    /// [`DEFAULT_HEAP_SIZE`] only when both are. An invalid, overflowing,
+    /// or non-UTF-8 value of the variable in effect is an
+    /// [`Error::Usage`] naming that variable — never a silent default.
+    pub fn from_env() -> Result<Self> {
+        Self::from_values(
+            std::env::var_os(SYMMETRIC_SIZE_ENV).as_deref(),
+            std::env::var_os(SYMMETRIC_SIZE_ALIAS_ENV).as_deref(),
+            AllocMode::from_env()?,
+        )
+    }
+
+    /// [`Self::from_env`] over explicit values (`None` = unset), so the
+    /// precedence and error rules are testable without mutating the
+    /// process environment.
+    pub fn from_values(
+        sma: Option<&std::ffi::OsStr>,
+        alias: Option<&std::ffi::OsStr>,
+        mode: AllocMode,
+    ) -> Result<Self> {
+        let (size, size_source) = match (sma, alias) {
+            (Some(value), _) => (
+                Self::size_value(
+                    value,
+                    "SMA_SYMMETRIC_SIZE is not valid UTF-8",
+                    "SMA_SYMMETRIC_SIZE is not a non-negative integer byte count \
+                     (optional K/M/G suffix)",
+                    "SMA_SYMMETRIC_SIZE overflows the largest symmetric heap size",
+                )?,
+                SizeSource::Sma,
+            ),
+            (None, Some(value)) => (
+                Self::size_value(
+                    value,
+                    "SHMEM_SYMMETRIC_SIZE is not valid UTF-8",
+                    "SHMEM_SYMMETRIC_SIZE is not a non-negative integer byte count \
+                     (optional K/M/G suffix)",
+                    "SHMEM_SYMMETRIC_SIZE overflows the largest symmetric heap size",
+                )?,
+                SizeSource::Alias,
+            ),
+            (None, None) => (DEFAULT_HEAP_SIZE, SizeSource::Default),
+        };
+        Ok(Self {
+            size: size.max(HEAP_ALIGNMENT),
+            size_source,
+            mode,
+        })
+    }
+
+    /// Parse one variable's value, mapping each failure to the message
+    /// that names it (the error type carries `&'static str`).
+    fn size_value(
+        value: &std::ffi::OsStr,
+        not_utf8: &'static str,
+        invalid: &'static str,
+        overflow: &'static str,
+    ) -> Result<usize> {
+        let value = value.to_str().ok_or(Error::Usage(not_utf8))?;
+        parse_symmetric_size(value).map_err(|error| match error {
+            SizeError::Invalid => Error::Usage(invalid),
+            SizeError::Overflow => Error::Usage(overflow),
+        })
     }
 }
 
@@ -251,21 +420,20 @@ unsafe impl Send for SymHeap {}
 impl SymHeap {
     /// Create, register, and pack a heap using the transport backend.
     ///
-    /// The size comes from `SHMEM_SYMMETRIC_SIZE` (or the 64 MiB default) and
-    /// the allocation mode from `SHMEM_SYMMETRIC_HEAP_ALLOCATE` (see
-    /// [`AllocMode`]). Both are job-wide properties; every PE must agree, and
-    /// the bootstrap exchange enforces it.
+    /// The size and allocation mode come from the environment
+    /// ([`HeapConfig::from_env`]: `SMA_SYMMETRIC_SIZE`, its alias
+    /// `SHMEM_SYMMETRIC_SIZE`, or the 64 MiB default; and
+    /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE`, see [`AllocMode`]). A malformed
+    /// value is an error naming the variable. Both are job-wide
+    /// properties; every PE must agree, and the bootstrap exchange
+    /// enforces it.
     // Sealed crate-internal bound on a `pub` constructor: the backend
     // trait is `pub(crate)`, so externally this was never callable
     // with a caller-chosen type — the reachable surface is unchanged.
     #[allow(private_bounds)]
     pub fn new(transport: &Backend) -> Result<Self> {
-        let size = std::env::var("SHMEM_SYMMETRIC_SIZE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_HEAP_SIZE);
-        let mode = AllocMode::from_env()?;
-        Self::with_mode(transport, size, mode)
+        let config = HeapConfig::from_env()?;
+        Self::with_mode(transport, config.size, config.mode)
     }
 
     /// Create a heap of exactly `size` bytes in [`AllocMode::Private`].
@@ -755,6 +923,149 @@ mod tests {
     fn alloc_mode_discriminants_are_stable_for_the_bootstrap_exchange() {
         assert_eq!(AllocMode::Private.as_u64(), 0);
         assert_eq!(AllocMode::Allocate.as_u64(), 1);
+    }
+
+    #[test]
+    fn symmetric_size_parses_integers_and_the_documented_suffixes() {
+        assert_eq!(parse_symmetric_size("0"), Ok(0));
+        assert_eq!(parse_symmetric_size("1048576"), Ok(1 << 20));
+        assert_eq!(parse_symmetric_size(" 4096 "), Ok(4096));
+        assert_eq!(parse_symmetric_size("007"), Ok(7));
+        assert_eq!(parse_symmetric_size("2k"), Ok(2 << 10));
+        assert_eq!(parse_symmetric_size("2K"), Ok(2 << 10));
+        assert_eq!(parse_symmetric_size("3m"), Ok(3 << 20));
+        assert_eq!(parse_symmetric_size("3M"), Ok(3 << 20));
+        assert_eq!(parse_symmetric_size("1g"), Ok(1 << 30));
+        assert_eq!(parse_symmetric_size("1G"), Ok(1 << 30));
+        assert_eq!(
+            parse_symmetric_size(&MAX_SYMMETRIC_SIZE.to_string()),
+            Ok(MAX_SYMMETRIC_SIZE)
+        );
+    }
+
+    #[test]
+    fn symmetric_size_rejects_malformed_values() {
+        for value in [
+            "", " ", "garbage", "-1", "+1", "1.5", "1e6", "0x10", "K", "1KB", "1KiB", "1T", "1 M",
+            "12 34", "1kk", "１２", // full-width digits are not ASCII digits
+        ] {
+            assert_eq!(
+                parse_symmetric_size(value),
+                Err(SizeError::Invalid),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn symmetric_size_reports_overflow_instead_of_wrapping() {
+        // One past the bound, usize::MAX, more digits than usize holds, and
+        // a suffix multiplication that overflows usize.
+        for value in [
+            (MAX_SYMMETRIC_SIZE + 1).to_string(),
+            usize::MAX.to_string(),
+            "99999999999999999999999".to_string(),
+            format!("{}G", usize::MAX >> 29),
+            "17179869184G".to_string(), // 2^34 GiB = 2^64 bytes
+        ] {
+            assert_eq!(
+                parse_symmetric_size(&value),
+                Err(SizeError::Overflow),
+                "{value:?}"
+            );
+        }
+        assert_eq!(MAX_SYMMETRIC_SIZE % HEAP_ALIGNMENT, 0);
+    }
+
+    #[test]
+    fn heap_config_precedence_sma_then_alias_then_default() {
+        use std::ffi::OsStr;
+        let mode = AllocMode::Private;
+        // SMA_SYMMETRIC_SIZE alone.
+        let config = HeapConfig::from_values(Some(OsStr::new("1M")), None, mode).unwrap();
+        assert_eq!(
+            (config.size, config.size_source),
+            (1 << 20, SizeSource::Sma)
+        );
+        // The alias alone.
+        let config = HeapConfig::from_values(None, Some(OsStr::new("2097152")), mode).unwrap();
+        assert_eq!(
+            (config.size, config.size_source),
+            (2 << 20, SizeSource::Alias)
+        );
+        // Both: the 1.3 name wins, and the alias is not even parsed (a
+        // malformed alias next to a valid SMA value is not an error).
+        let config =
+            HeapConfig::from_values(Some(OsStr::new("4096")), Some(OsStr::new("2097152")), mode)
+                .unwrap();
+        assert_eq!((config.size, config.size_source), (4096, SizeSource::Sma));
+        let config =
+            HeapConfig::from_values(Some(OsStr::new("4096")), Some(OsStr::new("junk")), mode)
+                .unwrap();
+        assert_eq!(config.size, 4096);
+        // Neither: the 64 MiB default.
+        let config = HeapConfig::from_values(None, None, mode).unwrap();
+        assert_eq!(
+            (config.size, config.size_source),
+            (DEFAULT_HEAP_SIZE, SizeSource::Default)
+        );
+        assert_eq!(config.mode, mode);
+        // A non-negative value below one allocation unit (including 0) is
+        // raised to the 16-byte minimum heap.
+        let config = HeapConfig::from_values(Some(OsStr::new("0")), None, mode).unwrap();
+        assert_eq!(config.size, HEAP_ALIGNMENT);
+    }
+
+    #[test]
+    fn heap_config_errors_name_the_variable_in_effect() {
+        use std::ffi::OsStr;
+        let mode = AllocMode::Private;
+        let usage = |result: Result<HeapConfig>| match result {
+            Err(Error::Usage(message)) => message,
+            other => panic!("expected a usage error, got {other:?}"),
+        };
+        // An invalid SMA value is fatal even when a valid alias is set:
+        // SMA wins, and there is no fallback.
+        let message = usage(HeapConfig::from_values(
+            Some(OsStr::new("garbage")),
+            Some(OsStr::new("4096")),
+            mode,
+        ));
+        assert!(message.starts_with("SMA_SYMMETRIC_SIZE "), "{message}");
+        assert!(message.contains("non-negative integer"), "{message}");
+        let message = usage(HeapConfig::from_values(
+            Some(OsStr::new("99999999999999999999999")),
+            None,
+            mode,
+        ));
+        assert!(message.starts_with("SMA_SYMMETRIC_SIZE "), "{message}");
+        assert!(message.contains("overflows"), "{message}");
+        let message = usage(HeapConfig::from_values(None, Some(OsStr::new("-5")), mode));
+        assert!(message.starts_with("SHMEM_SYMMETRIC_SIZE "), "{message}");
+        let message = usage(HeapConfig::from_values(
+            None,
+            Some(OsStr::new("17179869184G")),
+            mode,
+        ));
+        assert!(message.starts_with("SHMEM_SYMMETRIC_SIZE "), "{message}");
+        assert!(message.contains("overflows"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heap_config_rejects_non_utf8_values_naming_the_variable() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"64\xff");
+        let mode = AllocMode::Private;
+        assert_eq!(
+            HeapConfig::from_values(Some(bad), None, mode),
+            Err(Error::Usage("SMA_SYMMETRIC_SIZE is not valid UTF-8"))
+        );
+        assert_eq!(
+            HeapConfig::from_values(None, Some(bad), mode),
+            Err(Error::Usage("SHMEM_SYMMETRIC_SIZE is not valid UTF-8"))
+        );
     }
 
     #[test]
