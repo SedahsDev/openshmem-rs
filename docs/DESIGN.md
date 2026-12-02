@@ -24,7 +24,8 @@ The mapping mirrors how `osss-ucx/src/shmemc/ucx/*` wires the same three C libra
 | `shmem_putmem` / `shmem_getmem` | `rma::putmem` / `rma::getmem` | UCX byte RMA |
 | `shmem_atomic_*` / fetch ops | `rma::atomic_*` | UCX `amo_*64` (+ `reply_buffer`) |
 | `shmem_fence` / `shmem_quiet` | `rma::fence()` / `rma::quiet()` | `ucp_ep_fence_nbx` / `ucp_ep_flush_nbx` |
-| `shmem_barrier*` / collectives | `coll::barrier` / `coll::*` and `coll::*_nb` | UCC team + collective builders |
+| `shmem_barrier` / `shmem_barrier_all` | `barrier::barrier` / `barrier::barrier_all` | native dissemination engine over transport AMOs (#75) |
+| other collectives | `coll::*` and `coll::*_nb` (feature `collectives`) | UCC team + collective builders |
 
 ## Conventions
 

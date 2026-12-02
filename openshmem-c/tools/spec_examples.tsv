@@ -1,0 +1,61 @@
+# spec_examples.tsv — per-example run table for tools/spec_examples.sh (#66).
+#
+# One row per C program in the OpenSHMEM 1.3 specification's example_code/
+# (openshmem-org/specification tag v1.3, commit 74902a8), plus the two
+# documented-output files the C programs reference. Columns (tab or space
+# separated; '#' starts a comment):
+#
+#   file     file name under example_code/ (the example's name is its stem)
+#   nps      PE counts the example is meaningful at: "N+" (N or more) or
+#            "even" (even counts only). spec_examples.sh runs the example at
+#            every requested np the rule admits and SKIPs the others.
+#   timeout  seconds before timeout(1) kills the launch (a hang = FAIL)
+#   rc       the job exit status a correct run produces
+#   output   how the printed stdout is checked (tools/spec_examples_check.py):
+#              doc      the example's documented result: its .output listing
+#                       (exact multiset at np 4, the same lines generalized
+#                       to other np) or the expected values in its comments
+#              derived  the lines the routine semantics fix (cited per
+#                       example in spec_examples_check.py)
+#              none     no output check (see the row's comment)
+#   sha256   sha256 of the file at 74902a8. spec_examples.sh refuses to
+#            build a file whose bytes differ: these are the exact sources
+#            that were read before the harness first ran them.
+#
+# rc notes: shmem_cswap/fence/ptr examples `return 1;` from main, so the job
+# status is 1; the global_exit example runs in an empty directory (no
+# input.txt), so PE 0 calls shmem_global_exit(EXIT_FAILURE) and the status
+# is EXIT_FAILURE (1) — not dvm_smoke.sh's 3, which is our own example's
+# argument. A library error also exits 1, so every run additionally FAILs
+# on any "openshmem:" diagnostic line.
+#
+# file                          nps   timeout rc output  sha256
+hello-openshmem.c               1+    60      0  doc     38aa9ead14ed18a2dd8c3149346c2c77b17632edc9a03eb2fe2e94d670033217
+hello-openshmem-c.output        -     -       -  -       4813d5b3b10c3a9f6078bfb89053f0017f2a594675c36ef33bed3976c15654b2
+shmem_add_example.c             2+    60      0  none    524e3325926672fe0dedd1c844b6a6eacdbdd121b09e9184c144f0adb6c28199
+shmem_alltoall_example.c        1+    60      0  derived feae544204ad61c17e04cfc2b28eecef5bc70a0efccd761ae01cd297a219fe30
+shmem_alltoalls_example.c       1+    60      0  derived 99fce8e3ab51aca2343a218638e83724a3059e68db5485d5b6b1567d8526f95e
+shmem_barrier_example.c         even  60      0  derived 39cce60c85796d0c73f71557364b580a18f1f04ce49904058a53563a217788fe
+shmem_barrierall_example.c      1+    60      0  derived 85f2fd9a11f89869ba55014a93e4c535b4a63f17f51ba043260616cb8f548413
+shmem_broadcast_example.c       1+    60      0  derived a4ed62bfefb22e44e2f5a1c1b9234ea0a2a3a4b7ae85a9147bf186e5d9623446
+shmem_collect_example.c         1+    60      0  derived a7128346aa907d4278c0f722ae44038ea47f778e4ba75b247b0bcc243c200a06
+shmem_cswap_example.c           1+    60      1  doc     5b2a2cf09aedbfc9310e6737fe44ba3515e5d4fbb8d6d6fcd3b5ce3da5d992b6
+shmem_fadd_example.c            2+    60      0  derived b6a0ea3fabf6097b7259667ce10a9991eec4f42eb251ede4ab2b4b2385fd2b0c
+shmem_fence_example.c           3+    60      1  derived 1e33fa6dea69f06847120dabc608c9e449e57707cdb1804a72fb5364fc7d09eb
+shmem_finalize_example.c        1+    60      0  derived 5d35e914216f996b1920a959d61c5a330f0033713c647e5ce56e8bcf38330abc
+shmem_finc_example.c            2+    60      0  derived 9cef2da8923861ce76a2ed71bb4e175a7a2cb9906484c351bbed09f2f41dab8c
+shmem_g_example.c               1+    60      0  derived 1ecbee42f1b161d5cd485bea0db2fab93f824193c3c21688f6917ee9d2d877b5
+shmem_global_exit_example.c     1+    60      1  derived cb53d8fa333f50905936f37634ccbc7c2619910cd5fa741e777df76c3f5fbc7a
+shmem_inc_example.c             2+    60      0  derived a6c1f726fcc4c86fe42278c79bfb08ab7fc45b1989042d203b86464d80b0efd6
+shmem_iput_example.c            2+    60      0  derived 855d81b9743db6533c7eff7c408e0063a9ce25e534844d703ee88ad995eca121
+# lock: PE 1 sleeps 3 s, then every PE holds the lock for 1 s (≈ 3 + np s).
+shmem_lock_example.c            2+    90      0  derived c5fcf0fbcc811bd5cb40d0735e3269038a13cbf304e20e49520bcb1d41445720
+shmem_mype_example.c            1+    60      0  derived e0b85c8d7c8970e8e6b4fa3a19a632792d51581bf3fee3b5d1f4c94b018ed929
+shmem_npes_example.c            1+    60      0  derived 8b855526dcdb33b57d1ba0e4a84ee604f99e980cc3c4540c0c40a62f428f5001
+shmem_p_example.c               2+    60      0  derived 42e9f369bc51ffaba128ef9edc5a5eed16cf34238e63f720472fd6fe9eb00d11
+shmem_ptr_example.c             2+    60      1  derived 17eea4e3020748e5a49bd13d4728a3609a0f301be0aef843a73dfb5c22617390
+shmem_put_example.c             2+    60      0  derived dfca0567b6a6a95ee6b73dbdaca31ccb54fbd830068c93c77a19efd7dd8bf015
+shmem_quiet_example.c           3+    60      0  doc     0d0a81bab579ebf755d4f1c07839d059ca70fd64b9e0c0fdb8c53ac419865c87
+shmem_swap_example.c            2+    60      0  derived dfa9451eba3baf04d939127a63a0602e6e4a45a06fdfdfb272d56e2f47209cbe
+writing_shmem_example.c         2+    60      0  doc     6b7da1e1c0a52b4a7bfe828e365e4c9d6478748c7e431e987c3c2c03653ec7bf
+writing_shmem_example.output    -     -       -  -       78a982412e684e17990c784515a630ccce816c03eddf66e0fd9c4debb23f4ec4

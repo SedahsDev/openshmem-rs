@@ -44,9 +44,14 @@
 //!   drain),
 //! - the non-blocking request handles' `test`/`wait` methods drive the
 //!   backend's progress on every poll (a poll never starves the
-//!   transport), and
+//!   transport),
 //! - the UCC collective wait/test paths drive `ucc_context_progress`
-//!   between polls.
+//!   between polls,
+//! - the point-to-point waits ([`sync::wait_until`], [`sync::wait`]) run
+//!   one transport progress round per poll through the shared
+//!   [`sync::progress_until`] loop, and
+//! - the native barrier engine ([`barrier`]) drives one backend progress
+//!   round per poll of its wait loop.
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
@@ -146,16 +151,19 @@ compile_error!(
 );
 
 pub mod addr;
+pub mod barrier;
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
 pub mod dataseg;
 #[cfg(feature = "device")]
 pub mod device;
+pub mod env;
 pub mod error;
 pub mod init;
 #[cfg(feature = "progress-thread")]
 mod progress;
 pub mod rma;
 pub mod symheap;
+pub mod sync;
 pub mod transport;

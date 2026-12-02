@@ -18,7 +18,11 @@ What is extracted:
   * every C11 type-generic name in a ``C11synopsis`` block, with the
     TYPE -> concrete-function mapping the ``_Generic`` selection needs;
   * the deprecated C routines from the "Deprecated API" table that have no
-    synopsis block of their own (``_my_pe``, ``shmalloc``, ...).
+    synopsis block of their own (``_my_pe``, ``shmalloc``, ...);
+  * the C constant names: every uncommented ``\\const{SHMEM_*}`` row of the
+    library_constants.tex table, and the ``SHMEM_CMP_*`` rows of the
+    shmem_wait.tex cmp table. Only the names: their values are
+    implementation-defined and live in tools/gen_header.py.
 """
 
 import json
@@ -65,6 +69,13 @@ DEPRECATED_NAMES = {"start_pes",
                     "_my_pe", "_num_pes", "shmalloc", "shfree", "shrealloc", "shmemalign",
                     "shmem_clear_cache_inv", "shmem_set_cache_inv", "shmem_clear_cache_line_inv",
                     "shmem_set_cache_line_inv", "shmem_udcflush", "shmem_udcflush_line"}
+
+# library_constants.tex: one `\hbox{\hspace*{12mm} \const{SHMEM\_...}}` per
+# row (commented-out rows start with `%` and are skipped by the `^`).
+CONST_RE = re.compile(r"^\\hbox\{\\hspace\*\{12mm\} \\const\{(SHMEM(?:\\_[A-Z0-9]+)+)\}", re.M)
+# shmem_wait.tex: `\apitablerow{SHMEM\_CMP\_EQ }{...}` (C and Fortran tables
+# list the same names).
+CMP_RE = re.compile(r"\\apitablerow\{(SHMEM\\_CMP\\_[A-Z]+)\s*\}")
 
 ENV_RE = re.compile(r"\\begin\{(Csynopsis|CsynopsisCol|C11synopsis)\}(.*?)\\end\{\1\}", re.S)
 NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -150,12 +161,22 @@ def main():
             if t["function"] not in functions:
                 sys.exit("generic %s maps %s to missing %s" % (g["name"], t["type"], t["function"]))
 
+    constants = {}
+    for fname, rx in (("library_constants.tex", CONST_RE), ("shmem_wait.tex", CMP_RE)):
+        text = open(os.path.join(content, fname), encoding="utf-8").read()
+        for m in rx.findall(text):
+            name = m.replace("\\_", "_")
+            constants[name] = {"name": name, "source": fname}
+    if not constants:
+        sys.exit("no constants extracted: the library_constants.tex layout changed")
+
     out = {
         "spec": "OpenSHMEM",
         "version": tag or "unknown",
         "spec_commit": commit,
         "functions": [functions[k] for k in sorted(functions)],
         "generics": [generics[k] for k in sorted(generics)],
+        "constants": [constants[k] for k in sorted(constants)],
     }
     json.dump(out, sys.stdout, indent=1)
     sys.stdout.write("\n")

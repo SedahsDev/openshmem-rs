@@ -83,8 +83,8 @@ openshmem-c/bin/oshrun -np 4 ./ring
 
 ## The header is generated from the specification
 
-`spec/shmem13-api.json` is the v1.3 inventory: 226 linkable C routines and
-16 C11 type-generic interfaces. It was extracted by
+`spec/shmem13-api.json` is the v1.3 inventory: 226 linkable C routines,
+16 C11 type-generic interfaces and 18 C constant names. It was extracted by
 `tools/extract_spec.py` from the specification's own LaTeX synopses
 (openshmem-org/specification tag `v1.3`, commit 74902a8). The extractor
 expands `<TYPENAME>` and `<SIZE>` from the spec's type tables.
@@ -97,11 +97,51 @@ generated header contains:
   `_SHMEM_*` spellings,
 - `extern "C"` guards and C++ `std::complex` mapping for the complex
   reductions,
-- the C11 `_Generic` interfaces.
+- the C11 `_Generic` interfaces (C11 and later only; absent in C99 and
+  C++).
 
 CI runs `gen_header.py --check`, so a hand edit of the header fails the
 build. The header declares the **whole** 1.3 surface. A routine that is not
 implemented yet causes a link error, never a silent stub.
+
+### Header namespace
+
+Per Language Bindings and Conformance, `shmem.h` contains only spec
+names. The only other identifier it leaves defined is its include guard
+`OPENSHMEM_RS_SHMEM_H`. The complex-type helpers `_OSHRS_COMPLEXF` /
+`_OSHRS_COMPLEXD` are `#undef`'d after the prototypes.
+
+`shmem.h` does **not** include `<complex.h>`, because that header defines
+`complex` and `I` in your program. C99 and later declare the complex
+reductions with `float _Complex` / `double _Complex`, which need no header.
+If you want the `float complex` spelling, include `<complex.h>` yourself,
+before or after `shmem.h`; the types are identical. In C++ the reductions
+take `std::complex<float>` / `std::complex<double>`, so `shmem.h` includes
+`<complex>`, whose names live in namespace `std`.
+
+`shmem.h` **does** include `<stdint.h>`, so `int64_t` and the other
+fixed-width types are available after `#include <shmem.h>` alone. The 1.3
+spec does not require this, but its own alltoall/alltoalls examples rely on
+it. Those are C standard library names, so the namespace check treats
+`<stdint.h>` as part of the baseline.
+
+Two tools check this, and CI runs both with gcc and clang:
+
+```sh
+python3 openshmem-c/tools/header_namespace.py   # identifiers vs the spec inventory
+python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11, -Wall -Wextra -Werror -pedantic
+```
+
+`header_namespace.py` uses the compiler (`-dM -E`, `-E`, `-M`) to list
+what a translation unit sees after `#include <shmem.h>`, minus a
+`<stddef.h>` + `<stdint.h>` baseline, and compares it with
+`spec/shmem13-api.json`. It fails on any non-spec macro or declaration,
+an extra system header, or a missing spec name. `shmemx.h` may add only
+`shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
+translation units: it calls every C11 generic with every type in its
+selection table, and checks a program that declares its own `complex` /
+`I`. Both tools take `--self-test`, which seeds leaks into a copy of the
+headers and asserts that the check fails.
 
 ## Symbol audit
 
@@ -157,10 +197,15 @@ The audit fails on any of these:
   `tools/data_segment_checks.sh` (with `tests-c/data_segment_checks.c`)
   demonstrates both failure contracts: an MPMD job whose executables differ
   in segment size, and a put to a stack address.
-- **`shmem_barrier_all`** currently runs quiet, then a non-blocking PMIx
-  fence over the whole job while the waiting thread keeps driving
-  transport progress, so peers' RMA into this PE still completes. This is the transport-independent interim barrier.
-  The native collectives engine (#56) will replace it.
+- **`shmem_barrier` / `shmem_barrier_all`** (and the implicit barrier of
+  `shmem_malloc`/`shmem_free`/`shmem_realloc`/`shmem_align`) run the core's native active-set barrier
+  (#75): quiet, then a dissemination barrier built from transport AMOs
+  only, whose waits drive one transport progress round per poll. Its
+  sequence state is internal (one symmetric block reserved at init), so
+  `pSync` is accepted but never read or written, and needs no
+  alternation between consecutive or overlapping-set barriers. No barrier
+  uses PMIx any more; PMIx remains for init, finalize and the
+  `shmem_global_exit` event below.
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a
@@ -170,8 +215,62 @@ The audit fails on any of these:
   handler on each PE exits cleanly with the caller's status — stdio
   flushed, `atexit` handlers run), then falls back to the runtime's
   abort path for any PE the event did not reach.
+- **`shmem_*_wait` / `shmem_*_wait_until`** poll `ivar` with an atomic
+  acquire load and drive one transport progress round per poll (one
+  worker-lock acquisition per poll under `progress-thread`), so a waiting
+  PE keeps serving its peers. `ivar` is polled in place (heap or static).
+  Whether a peer's ivar-sized put can be observed half-applied depends on
+  the writer's transport: see the core `sync` module docs (§shmem_wait
+  implementation notes).
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
+
+## Environment variables
+
+The four 1.3 variables (§Environment Variables) are implemented in the
+core crate, so the Rust and C surfaces read them identically:
+
+| Variable | Value | Effect |
+|---|---|---|
+| `SMA_SYMMETRIC_SIZE` | non-negative integer | symmetric heap size in bytes (default 64 MiB = 67108864) |
+| `SMA_VERSION` | any | PE 0 prints the library version line to stdout at `shmem_init` |
+| `SMA_INFO` | any | PE 0 prints help text about these variables to stdout at `shmem_init` |
+| `SMA_DEBUG` | any | every PE prints init/finalize trace lines (`openshmem[debug] pe <n>: ...`) to stderr |
+
+- "Any" means *set*: an empty value enables `SMA_VERSION`, `SMA_INFO` and
+  `SMA_DEBUG`; only unsetting disables them. They print once per process.
+- `SMA_SYMMETRIC_SIZE` is a decimal byte count. **Extension:** a single
+  `K`, `M` or `G` suffix (case-insensitive) multiplies it by 2^10, 2^20 or
+  2^30. The capacity is the value rounded up to the heap's 16-byte
+  allocation unit, and a value below 16 (including `0`) gives the
+  16-byte minimum heap.
+- **`SHMEM_SYMMETRIC_SIZE`** (the 1.4 name) is accepted as an alias with
+  the same syntax. It is read only when `SMA_SYMMETRIC_SIZE` is unset.
+  When both are set, `SMA_SYMMETRIC_SIZE` wins and the alias is not
+  parsed at all.
+- A malformed value (empty, signed, fractional, any other suffix), an
+  overflowing one (above the largest heap size, `isize::MAX` rounded
+  down to 16 bytes, or a suffix product that overflows),
+  or a non-UTF-8 value of the variable in effect is a fatal `shmem_init`
+  error that names the variable, for example
+  `openshmem: shmem_init: usage error: SMA_SYMMETRIC_SIZE is not a
+  non-negative integer byte count (optional K/M/G suffix)`. There is no
+  fallback to the default. The value is checked before PMIx is contacted,
+  so every PE fails on its own and none waits for a peer. Under its
+  default policy prterun terminates the job when the first PE exits
+  non-zero, so a slower PE may be killed before it prints the message.
+- A value that parses but is larger than the host can provide fails at
+  heap registration. For the UCX-allocated heap that is a UCX error. For
+  the private heap, a failed allocation aborts the process (or the
+  kernel's OOM killer ends it while the heap is zeroed).
+- Every PE must use the same size. The bootstrap exchange checks this and
+  fails `shmem_init` on a mismatch.
+
+`tools/sma_env_check.sh [np ...]` (default `2 3`) runs
+`tests-c/sma_symmetric_size.c` under each configuration: sizes, the
+suffix, rounding, precedence, the alias, the default, the abort cases
+(it checks every rank's exit status and stderr), and the three
+informational variables.
 
 ## Local DVM smoke
 
@@ -192,3 +291,58 @@ The smoke script builds and runs every example at np 2, 3 and 4 and checks:
   each PE — and no teardown noise,
 - the runs produce zero teardown-noise lines (including the endpoint
   close-drain timeout).
+
+## Spec example conformance run
+
+```sh
+export LD_LIBRARY_PATH=$HOME/projects/prrte/scratch/install/lib:$HOME/.local/ucx/lib
+export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
+openshmem-c/tools/spec_examples.sh 2 3 4       # SPEC_DIR=<spec checkout> optional
+```
+
+`tools/spec_examples.sh` is a local gate like the DVM smoke (CI has no
+DVM). It runs the 26 C programs in the specification's `example_code/`
+(tag `v1.3`, commit 74902a8) unmodified:
+
+- **Sources.** The script reads the programs with `git show 74902a8:...`
+  from `SPEC_DIR` (default `~/projects/openshmem-spec`). Without a usable
+  checkout it fetches that commit into `SPEC_CACHE`. Each file's sha256
+  must match `tools/spec_examples.tsv`, so only the inspected bytes are
+  ever built.
+- **Per-example table.** `tools/spec_examples.tsv` gives each program's
+  PE-count rule (for example `3+` for the fence and quiet examples, `even`
+  for the barrier example), timeout, expected job status and output
+  check. Three examples `return 1` from `main`. The global_exit example
+  runs in an empty directory, so it calls
+  `shmem_global_exit(EXIT_FAILURE)`.
+- **A pass** means the program compiled and linked, and every launch
+  matched the expected status with no hang. The launch must also print no
+  teardown noise and no `openshmem:` diagnostics, and its stdout must
+  match the example's documented result. That result is the `.output`
+  listing or the values stated in the comments; otherwise it is the lines
+  the routine semantics fix (`tools/spec_examples_check.py`, which
+  self-tests before every run). These are black-box output checks: each
+  checker states what it does not prove. For example, the lock check shows
+  that no PE deadlocked, not mutual exclusion. The cswap check shows that
+  exactly one swap won, not that every PE swapped. The `shmem_ptr` check
+  accepts the conforming NULL result.
+- **`spec/expected-fail-examples.txt`** lists every example that does not
+  pass yet, with the stage that fails (compile, link or run) and why. An
+  unlisted failure fails the run. So does a listed example that passes
+  (a stale entry): delete its line in the change that makes it pass, as
+  with `expected-missing.txt`.
+- **`spec/ignored-examples.txt`** lists examples that are wrong in the spec
+  itself, so no conforming library can pass them (today only
+  `shmem_add_example`, which assigns `shmem_add`'s void result). They are
+  sha256-verified but never built or run, are reported as `IGNORE`, and do
+  not count toward the pass/expected-fail totals.
+- **Environment.** `oshcc`/`oshrun` are the `openshmem-c/bin` wrappers
+  (see *Compile and run a C program*). `OUT` sets the work directory
+  (default `${TMPDIR:-/tmp}/oshmem-c-spec-examples`; sources, logs and one run
+  directory per launch, kept after the run). `EXPECTED_FAIL` and `IGNORED`
+  point at alternative lists, for example to try a list edit before
+  committing it.
+
+For the libfabric leg, point `OSHMEM_LIBDIR` at the libfabric build and
+put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then
+`unset OSHMEM_LIBDIR` again.

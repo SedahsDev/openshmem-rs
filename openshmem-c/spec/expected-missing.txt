@@ -4,12 +4,8 @@
 
 # --- #53 symmetric addressing / memory management
 shmem_addr_accessible
-shmem_align
 shmem_pe_accessible
 shmem_ptr
-shmem_realloc
-shmemalign
-shrealloc
 
 # --- #54 RMA matrix
 shmem_char_g
@@ -125,8 +121,6 @@ shmem_int_finc
 shmem_int_inc
 shmem_int_set
 shmem_int_swap
-shmem_int_wait
-shmem_int_wait_until
 shmem_long_add
 shmem_long_cswap
 shmem_long_fadd
@@ -135,8 +129,6 @@ shmem_long_finc
 shmem_long_inc
 shmem_long_set
 shmem_long_swap
-shmem_long_wait
-shmem_long_wait_until
 shmem_longlong_add
 shmem_longlong_cswap
 shmem_longlong_fadd
@@ -145,21 +137,14 @@ shmem_longlong_finc
 shmem_longlong_inc
 shmem_longlong_set
 shmem_longlong_swap
-shmem_longlong_wait
-shmem_longlong_wait_until
 shmem_set_lock
-shmem_short_wait
-shmem_short_wait_until
 shmem_test_lock
-shmem_wait
-shmem_wait_until
 
 # --- #56 collectives
 shmem_alltoall32
 shmem_alltoall64
 shmem_alltoalls32
 shmem_alltoalls64
-shmem_barrier
 shmem_broadcast32
 shmem_broadcast64
 shmem_collect32
