@@ -139,11 +139,14 @@ impl Word for c_double {
 /// Validate `pe` and resolve `dest` to the symmetric address of a
 /// naturally aligned `T`, or terminate the job.
 ///
-/// The PE is validated first (as in `shmem_putmem`), then alignment —
-/// the transports' AMOs operate on naturally aligned words, and a
+/// Checked here, in order: a negative `pe` (`pe_index`), then alignment
+/// — the transports' AMOs operate on naturally aligned words, and a
 /// misaligned word is not a C object of the type — then symmetry
 /// (`symmetric_address`, the shim's one translation path; NULL is not
-/// symmetric and is rejected there).
+/// symmetric and is rejected there). A non-negative `pe` outside the job
+/// is rejected later, by the core when it issues the AMO, so a misaligned
+/// `dest` with such a `pe` reports the alignment error; either way the
+/// job terminates.
 fn amo_target<T>(routine: &str, dest: *const T, pe: c_int) -> (usize, SymAddr) {
     let pe = pe_index(routine, pe);
     if !dest.is_aligned() {

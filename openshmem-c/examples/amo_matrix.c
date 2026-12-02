@@ -34,9 +34,12 @@
  *              final value are exactly the initial token and every swapped-in
  *              token, each once (no lost or duplicated exchange) — for int,
  *              long, long long, float and double;
- *   fetch/set  every PE sets self-checking tokens ((k << half) | k) while
- *              fetching; every fetched value and the final value is a whole
- *              token (no torn word) — for every extended type.
+ *   fetch/set  from token 0, every PE sets self-checking tokens
+ *              ((k << half) | k), each completed by shmem_quiet, and fetches
+ *              after each: every fetched value is a whole token (no torn
+ *              word) other than 0, and if it is the fetching PE's own token
+ *              it is the one just set; the final value is some PE's last
+ *              token — for every extended type.
  *
  * What this does NOT prove: that add/inc/set return BEFORE remote completion
  * (on one host UCX completes them inside the call, so "still in flight" is
@@ -354,12 +357,10 @@ static void note(int v, int o) {
         }                                                                                    \
         shmem_barrier_all();                                                                 \
         /* cswap: fetch + cswap retry loop, ITERS successful increments each */              \
-        long retries = 0;                                                                    \
         for (int i = 0; i < ITERS; i++) {                                                    \
             for (;;) {                                                                       \
                 T cur = FETCH(&C, o);                                                        \
                 if (CSWAP(&C, cur, cur + 1, o) == cur) break;                                \
-                retries++;                                                                   \
             }                                                                                \
         }                                                                                    \
         shmem_barrier_all();                                                                 \
@@ -378,7 +379,6 @@ static void note(int v, int o) {
               #CSWAP " race: old %lld, winner %lld", (long long) old, (long long) winner);   \
         if (me == o) CHECK(winners == 1, #CSWAP " race: %ld winners", winners);              \
         shmem_barrier_all();                                                                 \
-        (void) retries;                                                                      \
     }
 
 #define STEP_INT(p) ((int) (0x10001 * ((p) + 1)))
@@ -430,19 +430,27 @@ CONTEND_STD(long long, contend_ll, c_ll, shmem_longlong_cswap, shmem_longlong_fa
             if (fin >= 0 && fin < NTOK) seen[fin]++; /* no AMO in flight */                \
             check_ledger(#SWAP, total + 1);                                                \
             reset_ledger();                                                                \
+            C = NAME##_put(NAME##_tok(0)); /* set phase restarts from token 0 */           \
         }                                                                                  \
         shmem_barrier_all();                                                               \
-        /* set + fetch: every observed word is a whole token */                            \
+        /* set + fetch: each set is completed by quiet (§AMO intro), so the fetch          \
+         * after it sees a whole token >= 1 (never token 0), and when that token           \
+         * is one of mine it is the one just set, never an older one */                    \
         for (int i = 0; i < ITERS; i++) {                                                  \
             int k = me * ITERS + i + 1;                                                    \
             SET(&C, NAME##_put(NAME##_tok(k)), o);                                         \
+            shmem_quiet();                                                                 \
             int got = NAME##_key(NAME##_get(FETCH(&C, o)));                                \
-            CHECK(got >= 0 && got <= total, #FETCH " observed a torn word");               \
+            CHECK(got >= 1 && got <= total, #FETCH " after " #SET " observed %d", got);    \
+            if (got >= 1 && (got - 1) / ITERS == me)                                       \
+                CHECK(got == k, #SET " %d, then " #FETCH " saw my older %d", k, got);      \
         }                                                                                  \
         shmem_barrier_all();                                                               \
+        /* the last set in the word's order is some PE's last set */                       \
         if (me == o) {                                                                     \
             int fin = NAME##_key(NAME##_get(C));                                           \
-            CHECK(fin >= 1 && fin <= total, #SET " final word %d", fin);                   \
+            CHECK(fin >= 1 && fin <= total && fin % ITERS == 0,                            \
+                  #SET " final word %d is no PE's last token", fin);                       \
         }                                                                                  \
         shmem_barrier_all();                                                               \
     }
