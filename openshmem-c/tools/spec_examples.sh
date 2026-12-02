@@ -38,11 +38,16 @@
 #   * a listed name that is not one of the 26 examples      -> FAIL
 #   * a listed example that fails at a different stage than its entry
 #     records is reported as a NOTE (update the reason), not a failure.
+# spec/ignored-examples.txt lists examples that are permanently out of scope
+# (a bug in the spec example itself, so no conforming library can pass it).
+# They are sha256-verified like the rest but never built or run, are reported
+# as IGNORE, and do not count as pass or expected-fail. A name may not be both
+# ignored and expected-fail, and must be one of the 26 examples.
 #
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), OSHMEM_LIBDIR (oshcc's library dir;
 # e.g. the libfabric target), SPEC_DIR, SPEC_CACHE, OUT (work dir, default
-# $TMPDIR/oshmem-c-spec-examples), EXPECTED_FAIL (alternative list).
+# $TMPDIR/oshmem-c-spec-examples), EXPECTED_FAIL / IGNORED (alternative lists).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,6 +57,7 @@ spec_dir=${SPEC_DIR:-$HOME/projects/openshmem-spec}
 table=$here/tools/spec_examples.tsv
 checker=$here/tools/spec_examples_check.py
 xfail_file=${EXPECTED_FAIL:-$here/spec/expected-fail-examples.txt}
+ignored_file=${IGNORED:-$here/spec/ignored-examples.txt}
 out=${OUT:-${TMPDIR:-/tmp}/oshmem-c-spec-examples}
 noise_re="endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out"
 nps=("$@")
@@ -142,6 +148,25 @@ for name in "${!xstage[@]}"; do
     fi
 done
 
+# ---------------------------------------------------------- ignored list
+declare -A ignored
+while read -r name reason; do
+    case $name in ''|'#'*) continue ;; esac
+    ignored[$name]=$reason
+done < "$ignored_file"
+for name in "${!ignored[@]}"; do
+    known=0
+    for n in "${names[@]}"; do [ "$n" = "$name" ] && known=1; done
+    if [ "$known" -eq 0 ]; then
+        echo "FAIL: ignored-examples.txt lists '$name', which is not a 1.3 C example"
+        fail=1
+    fi
+    if [ -n "${xstage[$name]:-}" ]; then
+        echo "FAIL: '$name' is in both ignored-examples.txt and expected-fail-examples.txt"
+        fail=1
+    fi
+done
+
 admits() { # <rule> <np>
     case $1 in
         even) [ $(($2 % 2)) -eq 0 ] ;;
@@ -155,6 +180,11 @@ declare -A outcome stage detail
 linked_reported=0
 for i in "${!names[@]}"; do
     name=${names[$i]} src=$out/src/${files[$i]} bin=$out/bin/${names[$i]}
+    if [ -n "${ignored[$name]:-}" ]; then
+        outcome[$name]=ignored
+        printf '%-6s %-27s %s\n' IGNORE "$name" "${ignored[$name]}"
+        continue
+    fi
     clog=$out/log/$name.compile.log llog=$out/log/$name.link.log
     if ! "$here/bin/oshcc" -O2 -c -o "$out/obj/$name.o" "$src" > "$clog" 2>&1; then
         outcome[$name]=fail stage[$name]=compile
@@ -216,7 +246,7 @@ done
 
 # ------------------------------------------------------------- verdicts
 echo
-npass=0 nxfail=0 nskip=0
+npass=0 nxfail=0 nskip=0 nign=0
 for name in "${names[@]}"; do
     listed=${xstage[$name]:-}
     case ${outcome[$name]}/${listed:+listed} in
@@ -236,12 +266,15 @@ for name in "${names[@]}"; do
                 printf '%-7s %s  now fails at %s (listed: %s): %s — update the entry\n' NOTE "$name" \
                     "${stage[$name]}" "$listed" "${detail[$name]}"
             fi ;;
+        ignored/*)
+            nign=$((nign + 1))
+            printf '%-7s %s  (%s)\n' ignored "$name" "${ignored[$name]}" ;;
         skip/*)
             nskip=$((nskip + 1))
             printf '%-7s %s  (no requested np admitted by its rule)\n' skip "$name" ;;
     esac
 done
 echo
-echo "$npass/${#names[@]} pass, $nxfail expected-fail, $nskip skipped (np ${nps[*]}; logs in $out)"
+echo "$npass/${#names[@]} pass, $nxfail expected-fail, $nign ignored, $nskip skipped (np ${nps[*]}; logs in $out)"
 [ "$fail" -eq 0 ] && echo "spec_examples: OK" || echo "spec_examples: FAIL"
 exit "$fail"

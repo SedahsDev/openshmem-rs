@@ -203,6 +203,11 @@ DVM). It runs the 26 C programs in the specification's `example_code/`
   unlisted failure fails the run. So does a listed example that passes
   (a stale entry): delete its line in the change that makes it pass, as
   with `expected-missing.txt`.
+- **`spec/ignored-examples.txt`** lists examples that are wrong in the spec
+  itself, so no conforming library can pass them (today only
+  `shmem_add_example`, which assigns `shmem_add`'s void result). They are
+  sha256-verified but never built or run, are reported as `IGNORE`, and do
+  not count toward the pass/expected-fail totals.
 
 For the libfabric leg, point `OSHMEM_LIBDIR` at the libfabric build and
 put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then

@@ -11,12 +11,10 @@
 #   "static data" = the example's symmetric object is a global/static C
 #   variable, which needs #69 even once the routine exists.
 
-# --- the spec example itself does not compile against any conforming shmem.h
-shmem_add_example          compile  spec example bug: `old = shmem_add(...)` uses the void result (§shmem_add returns void)
-
-# --- the example uses int64_t without <stdint.h>; shmem.h provides only <stddef.h> (#67 decides), then #81
-shmem_alltoall_example     compile  int64_t undeclared (no <stdint.h> via shmem.h, #67); shmem_alltoall64 (#81)
-shmem_alltoalls_example    compile  int64_t undeclared (no <stdint.h> via shmem.h, #67); shmem_alltoalls64 (#81)
+# --- the example uses int64_t without <stdint.h>: shmem.h includes <stdint.h> once #85 (#67) lands
+#     (decided 2026-12-02), after which these fail at link until #81
+shmem_alltoall_example     compile  int64_t undeclared until #85 adds <stdint.h> to shmem.h; shmem_alltoall64 (#81)
+shmem_alltoalls_example    compile  int64_t undeclared until #85 adds <stdint.h> to shmem.h; shmem_alltoalls64 (#81)
 
 # --- routines libopenshmem does not export yet
 shmem_barrier_example      link     shmem_barrier (#75), shmem_int_p (#71); static data (#69)

@@ -15,8 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `tools/spec_examples.tsv`, checks the printed output
   (`tools/spec_examples_check.py`), and compares the result with
   `spec/expected-fail-examples.txt`; a listed example that passes fails
-  the run. On UCX and libfabric: hello, mype, npes and global_exit pass;
-  the other 22 are listed.
+  the run. `spec/ignored-examples.txt` permanently skips examples that are
+  wrong in the spec itself (`shmem_add_example` assigns a void result). On
+  UCX and libfabric: hello, mype, npes and global_exit pass; 21 are listed
+  as expected-fail and 1 is ignored.
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code
