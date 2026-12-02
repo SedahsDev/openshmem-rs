@@ -14,7 +14,7 @@
 # --- routines libopenshmem does not export yet
 shmem_alltoall_example     link     shmem_alltoall64 (#81)
 shmem_alltoalls_example    link     shmem_alltoalls64 (#81)
-shmem_barrier_example      link     shmem_barrier (#75), shmem_int_p (#71); static data (#69)
+shmem_barrier_example      link     shmem_int_p (#71); static data (#69)
 shmem_barrierall_example   link     shmem_int_p (#71); static data (#69)
 shmem_broadcast_example    link     shmem_broadcast64 (#80); static data (#69)
 shmem_collect_example      link     shmem_collect32 (#80); static data (#69)
