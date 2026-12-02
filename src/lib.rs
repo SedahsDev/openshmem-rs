@@ -153,6 +153,7 @@ pub mod bootstrap;
 pub mod coll;
 #[cfg(feature = "device")]
 pub mod device;
+pub mod env;
 pub mod error;
 pub mod init;
 #[cfg(feature = "progress-thread")]

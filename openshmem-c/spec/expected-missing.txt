@@ -4,12 +4,8 @@
 
 # --- #53 symmetric addressing / memory management
 shmem_addr_accessible
-shmem_align
 shmem_pe_accessible
 shmem_ptr
-shmem_realloc
-shmemalign
-shrealloc
 
 # --- #54 RMA matrix
 shmem_char_g
