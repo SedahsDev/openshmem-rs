@@ -229,7 +229,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   progress round, then the predicate, both inside one `with_worker`
   closure; one worker-lock acquisition per poll under `progress-thread`).
   The C library exports `shmem_{short,int,long,longlong}_wait[_until]` and
-  `shmem_wait[_until]` (29/226). The module docs record, per transport,
+  `shmem_wait[_until]` (10 routines). The module docs record, per transport,
   whether an ivar-sized put is single-copy atomic at the target (none of
   the gated paths guarantee it architecturally; 0 tears observed on
   Beast). New examples `wait_pingpong.c` (6 operators x 4 types + untyped)
