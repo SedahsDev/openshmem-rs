@@ -1849,5 +1849,79 @@
     }
    ]
   }
+ ],
+ "constants": [
+  {
+   "name": "SHMEM_ALLTOALLS_SYNC_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_ALLTOALL_SYNC_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_BARRIER_SYNC_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_BCAST_SYNC_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_CMP_EQ",
+   "source": "shmem_wait.tex"
+  },
+  {
+   "name": "SHMEM_CMP_GE",
+   "source": "shmem_wait.tex"
+  },
+  {
+   "name": "SHMEM_CMP_GT",
+   "source": "shmem_wait.tex"
+  },
+  {
+   "name": "SHMEM_CMP_LE",
+   "source": "shmem_wait.tex"
+  },
+  {
+   "name": "SHMEM_CMP_LT",
+   "source": "shmem_wait.tex"
+  },
+  {
+   "name": "SHMEM_CMP_NE",
+   "source": "shmem_wait.tex"
+  },
+  {
+   "name": "SHMEM_COLLECT_SYNC_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_MAJOR_VERSION",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_MAX_NAME_LEN",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_MINOR_VERSION",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_REDUCE_MIN_WRKDATA_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_REDUCE_SYNC_SIZE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_SYNC_VALUE",
+   "source": "library_constants.tex"
+  },
+  {
+   "name": "SHMEM_VENDOR_STRING",
+   "source": "library_constants.tex"
+  }
  ]
 }
