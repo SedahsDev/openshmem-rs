@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Spec example conformance harness (#66).** `openshmem-c/tools/spec_examples.sh`
+  builds the 26 C programs in the 1.3 specification's `example_code/`
+  (pinned to 74902a8, sha256-verified) with `oshcc`, runs each through
+  `oshrun` at the PE counts, timeout and job status in
+  `tools/spec_examples.tsv`, checks the printed output
+  (`tools/spec_examples_check.py`), and compares the result with
+  `spec/expected-fail-examples.txt`; a listed example that passes fails
+  the run. On UCX and libfabric: hello, mype, npes and global_exit pass;
+  the other 22 are listed.
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code

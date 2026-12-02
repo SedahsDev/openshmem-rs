@@ -1,0 +1,40 @@
+# OpenSHMEM 1.3 spec examples (example_code/ at 74902a8) that do not pass yet.
+# tools/spec_examples.sh FAILS if a listed example passes (delete its line in
+# the change that makes it pass) or if an unlisted example fails, the same
+# discipline as expected-missing.txt + symbol_audit.py.
+#
+# Format: <example>  <stage>  <reason>
+#   stage = compile | link | run: where the example fails today. A listed
+#   example that starts failing at a different stage is reported as a NOTE
+#   (update the stage and reason), not a failure.
+#   Reasons name the missing routines and the slice that adds them;
+#   "static data" = the example's symmetric object is a global/static C
+#   variable, which needs #69 even once the routine exists.
+
+# --- the spec example itself does not compile against any conforming shmem.h
+shmem_add_example          compile  spec example bug: `old = shmem_add(...)` uses the void result (§shmem_add returns void)
+
+# --- the example uses int64_t without <stdint.h>; shmem.h provides only <stddef.h> (#67 decides), then #81
+shmem_alltoall_example     compile  int64_t undeclared (no <stdint.h> via shmem.h, #67); shmem_alltoall64 (#81)
+shmem_alltoalls_example    compile  int64_t undeclared (no <stdint.h> via shmem.h, #67); shmem_alltoalls64 (#81)
+
+# --- routines libopenshmem does not export yet
+shmem_barrier_example      link     shmem_barrier (#75), shmem_int_p (#71); static data (#69)
+shmem_barrierall_example   link     shmem_int_p (#71); static data (#69)
+shmem_broadcast_example    link     shmem_broadcast64 (#80); static data (#69)
+shmem_collect_example      link     shmem_collect32 (#80); static data (#69)
+shmem_cswap_example        link     shmem_int_cswap (#73); static data (#69)
+shmem_fadd_example         link     shmem_int_fadd (#73); static data (#69)
+shmem_fence_example        link     shmem_long_put, shmem_int_put (#71); static data (#69)
+shmem_finalize_example     link     shmem_long_g (#71); static data (#69)
+shmem_finc_example         link     shmem_int_finc (#73); static data (#69)
+shmem_g_example            link     shmem_long_g (#71); static data (#69)
+shmem_inc_example          link     shmem_int_inc (#73); static data (#69)
+shmem_iput_example         link     shmem_short_iput (#78); static data (#69)
+shmem_lock_example         link     shmem_set_lock, shmem_clear_lock (#79); static data (#69)
+shmem_p_example            link     shmem_double_p (#71)
+shmem_ptr_example          link     shmem_ptr (#76); static data (#69)
+shmem_put_example          link     shmem_long_put (#71); static data (#69)
+shmem_quiet_example        link     shmem_long_put/get, shmem_int_put/get (#71); static data (#69)
+shmem_swap_example         link     shmem_long_swap (#73)
+writing_shmem_example      link     shmem_short_put (#71); static data (#69)
