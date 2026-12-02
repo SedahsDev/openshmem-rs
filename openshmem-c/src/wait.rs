@@ -100,9 +100,11 @@ macro_rules! wait_routines {
 /// # Safety
 ///
 /// A non-NULL, aligned `ivar` must be valid for reads of `T` for the
-/// returned lifetime, and every concurrent write to it must be atomic
-/// (remote RMA/AMO into this PE's memory; this process is single-threaded
-/// toward the library).
+/// returned lifetime. While it is borrowed, the only concurrent writers
+/// may be remote PEs' puts/AMOs that the transport lands in this PE's
+/// memory (whether such a put is single-copy atomic is the writer path's
+/// property, see the core `sync` module docs); no thread of this process
+/// may store to it non-atomically.
 unsafe fn cell<'a, T, A>(routine: &str, ivar: *mut T) -> &'a A {
     const { assert!(size_of::<T>() == size_of::<A>()) };
     let ptr = ivar.cast::<A>();

@@ -166,10 +166,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     recipe); the existing jobs keep the UCX default.
 - **Point-to-point waits (#74).** New core module `sync`: `wait_until` /
   `wait` poll a local `AtomicI16/I32/I64/U32/U64` with an `Acquire` load
-  through `progress_until`, the shared wait loop (one transport progress
-  round per poll, the predicate in the same `with_worker` closure; one
-  worker-lock acquisition per poll under `progress-thread`). The C library
-  exports `shmem_{short,int,long,longlong}_wait[_until]` and
+  through `progress_until`, the shared wait loop (per poll: one transport
+  progress round, then the predicate, both inside one `with_worker`
+  closure; one worker-lock acquisition per poll under `progress-thread`).
+  The C library exports `shmem_{short,int,long,longlong}_wait[_until]` and
   `shmem_wait[_until]` (29/226). The module docs record, per transport,
   whether an ivar-sized put is single-copy atomic at the target (none of
   the gated paths guarantee it architecturally; 0 tears observed on
