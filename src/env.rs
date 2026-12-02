@@ -54,10 +54,12 @@ const TRANSPORT: &str = "libfabric";
 /// variables first, then this implementation's own.
 pub fn info_text() -> String {
     let default_size = format!(
-        "non-negative integer: bytes for the symmetric heap (default {}); \
-         extension: a K/M/G suffix multiplies by 2^10/2^20/2^30; a malformed \
-         or overflowing value fails shmem_init",
-        crate::symheap::DEFAULT_HEAP_SIZE
+        "non-negative integer: bytes for the symmetric heap (default {}), \
+         rounded up to a multiple of {unit} (minimum {unit} bytes, so 0 gives \
+         {unit}); extension: a K/M/G suffix multiplies by 2^10/2^20/2^30; a \
+         malformed or overflowing value fails shmem_init",
+        crate::symheap::DEFAULT_HEAP_SIZE,
+        unit = crate::symheap::HEAP_ALIGNMENT,
     );
     let spec: [(&str, &str); 4] = [
         (
@@ -194,6 +196,14 @@ mod tests {
         }
         assert!(text.contains(&crate::symheap::DEFAULT_HEAP_SIZE.to_string()));
         assert!(text.contains("K/M/G"));
+        // The capacity rounding and the minimum for values below one
+        // allocation unit (including the spec-valid `0`) are documented.
+        let unit = crate::symheap::HEAP_ALIGNMENT;
+        assert!(
+            text.contains(&format!("rounded up to a multiple of {unit}")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("minimum {unit} bytes")), "{text}");
         assert!(text.ends_with('\n'));
     }
 }

@@ -38,6 +38,8 @@ int main(void) {
     void *whole = shmem_malloc((size_t)expected);
     void *more = shmem_malloc(16);
     int ok = whole != NULL && more == NULL;
+    /* `more` (and `over` below) is NULL on a PASS; freeing a null pointer
+     * is defined as no action (1.3 §shmem_free), so this is intentional. */
     shmem_free(more);
     shmem_free(whole);
     void *over = shmem_malloc((size_t)expected + 16);
