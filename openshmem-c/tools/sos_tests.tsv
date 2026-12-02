@@ -1,0 +1,122 @@
+# sos_tests.tsv — per-test table for tools/sos_tests.sh (#83).
+#
+# One row per file under test/unit/ of Sandia OpenSHMEM (SOS) tag v1.3.5,
+# commit 8dd35dc5f101652df88e1a15fbd6c326b032c31c (tarball sha256 pinned in
+# sos_tests.sh). sos_tests.sh refuses to build anything unless this table lists
+# exactly the files test/unit/ holds and every file's sha256 matches: only the
+# bytes that were read and inspected are ever compiled. test/performance/ and
+# test/apps/ are not unit tests and are not extracted.
+#
+# In-scope rows (C programs that use only the OpenSHMEM 1.3 API):
+#   file     file name under test/unit/ (the test's name is its stem)
+#   sha256   of the inspected file
+#   nps      PE counts the test is meaningful at: "N+" (N or more) or "N"
+#            (exactly N; the test returns 0 without testing anything otherwise)
+#   timeout  seconds before timeout(1) kills the launch (124 = hang)
+#   rc       the job exit status a correct run produces
+#   fail_re  grep -E pattern (no spaces; '.' stands for one) that marks a run
+#            as failed when it appears in stdout/stderr, for tests that print a
+#            failure but still return 0; "-" = rc only
+#
+# Out-of-scope rows: <file> <sha256> out <reason>. They are verified but never
+# built or run, and do not count as pass or expected-fail (§Language Bindings
+# and Conformance: extension-, 1.4+-, C++- and Fortran-only tests are out).
+#
+# The selection was made by reading every in-scope source in full (inspection
+# notes: PR #83 body / reports): besides SHMEM they call only libc (stdio,
+# stdlib, string, getopt, sscanf/strtol/atoi, rand/srand, gettimeofday, fabs,
+# assert) and getenv("MAKELEVEL") to silence progress prints. No file, network,
+# exec/fork/system, signal or inline-asm use.
+#
+# file                          sha256                                                            nps tmo  rc fail_re
+Makefile.am                   7eb780a8ea5d320e61c1acfbcef197f22963c7fbf81b059553f77f130052b544  out  SOS automake build script: inspected (check_PROGRAMS, NPROCS, LDADD), never run; tests are built directly with oshcc
+accessible_ping.c             95a1f5307c30928dc4d28557216cdf29f7bd3360b825c3719b3241edac0430b6  2+  60   0  -
+alltoall.c                    029cb44cdb02a6021dac99136c0418d86cb0673724998c6c8ed1a8afa8ae7824  2+  60   0  -
+alltoalls.c                   04449375735c5a892ac7696484d0b7451a762898bea8d32b7d66638f48eb6334  2+  60   0  -
+asym_alloc.c                  e4d8e9cb9b2d7dfc8c1498eebb27094ee1ddf57e0652962d954541bd6b42b6f2  out  asymmetric shmem_malloc sizes per PE (SOS behaviour; §shmem_malloc: differing size arguments are undefined)
+atomic_bitwise.c              35d27907974d13a425d8ddff8ba5aafe798a6f9d8d6e18bc089d5b26dc1135ab  out  shmemx_*_atomic_{and,or,xor} extensions (bitwise AMOs are OpenSHMEM 1.4)
+atomic_inc.c                  693da04520fd5094837b2fa98ca48fa335eccba51cb6dfef3c0b4016f488f8fc  2+  60   0  bad.lock_cnt
+barrier.c                     b7d76583e49c4016e11df68c9017a3d00fe3fc36baf8a85c8d52813fa0aa69fc  2+  60   0  -
+bcast.c                       09eeb47fd7fd1e2519aa46082cae41baa520e2ce1cdab92f93d568abb3c380fd  2+  60   0  -
+bcast_flood.c                 a53ee791d724bdbf359a42b457c84811e0c1bc8ed30c30ba19947c3c7b6414c6  out  shmemx_wtime extension
+big_reduction.c               f3d16a7b948ccf4f1aa49a8f057d8061737d2cce5b2e68d8db824ae7dd04226d  2+  60   0  -
+bigget.c                      7e0c398cb1f5a361c5f59435b615c7984ab1be6faa8e419e5b0b13120d552186  out  shmemx_wtime extension
+bigput.c                      be4ddb088c7c84b10050511e7136e89c3772b929798c68cf8e559b02e562c2c3  out  shmemx_wtime extension
+broadcast_active_set.c        f510ead2ece5fec01e27d55bd2639a070cfd75bbee1c089d2f79d7a6b4325d15  2+  60   0  -
+c11_test_shmem_add.c          b7ad639640dab7c02704674026b07d9643e76d95ff4853768d49979c65a706bb  2+  60   0  -
+c11_test_shmem_fetch.c        db93c7dd232d17389d213786b65ae452597af97c86cf86c60f88a50d01a97554  2+  60   0  -
+c11_test_shmem_g.c            6bb2c8707ee3a21027304694569383fba99aebe39ccb5cc2ee0b033aac15282f  2+  60   0  -
+c11_test_shmem_get.c          363bc15deb5b7ad9ccccb0d3924addf820b9dd1f7200876a78e250448a06ac51  2+  60   0  -
+c11_test_shmem_inc.c          6df334dacb5303d6a1a6721672d921d020c54afa634b010205945230650dde54  2+  60   0  -
+c11_test_shmem_p.c            5f65dfb052db6212699013fdccae11a6e4b470fdc2d0e7d654964715f5ed97cb  2+  60   0  -
+c11_test_shmem_put.c          3a2ec8a5f11baa5128985ac72d1451972f8307cd995cf3c3c68f897569306907  2+  60   0  -
+c11_test_shmem_set.c          7238fb28b506f68bfe0be2c419a34f4e1ef74f140e3b2bba970e4a1289616f40  2+  60   0  -
+circular_shift.c              208b46f851afbd64d82e00d6933584dccdd8fd42fc06a6ea71cbb502b07de6e5  2+  60   0  -
+collect.c                     d995d373a8fcb0bc07fb48d6b8d82347b81a4ed8b67b3bd43e78ced444f5e03a  2+  60   0  -
+collect_active_set.c          9e695f96d75f5a9207b818856d3011f1f2460318865089ff6ff189373a4dc745  2+  60   0  -
+complex_reductions_f.f90      baa3493165cfd677406f1ad361e66c7cc6ea4cc668b87c4457c8f9974fd7f23d  out  Fortran test (Fortran bindings are out of scope)
+cswap.c                       8a8700078c433f2283adb025ee803653b4cb04a4a634122229544cc812a31255  2+  60   0  total.*!=.expected
+cxx_test_shmem_add.cpp        e7d78d6c5f344e09aff415a86a2074227b7943d6c82e0a0a6b51fed76c6c8828  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_complex.cpp    21b4953811b540e8e2641930ce64f832ddac24949511d914d54ed20bab68dafa  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_fetch.cpp      72b4e5a70cf8fc10c8e79d743dbbbd065744158f46c22914f94b3b372d395bbc  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_g.cpp          035324bd6cdc973222350fb91e751afbc16a665b37c38257cdac2acf8e2499cf  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_get.cpp        0febc767634c5a44ae429615ab1d844c4b77871eb4d4564cdb424ab4298f91a3  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_inc.cpp        e2f2e94dea1b70d1c190609a1fb527b131d09b46e7c324705e3a40c6c1a567f2  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_p.cpp          affc88be61aeba4fe8a7932d91ff712acc91dd853723627ce53882139cdf86e0  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_put.cpp        9723f866a5133ef14a73d5860ad6f54cd3c22a97f2801914753892a4377d8447  out  C++ test (C++ bindings are out of scope)
+cxx_test_shmem_set.cpp        5c731e2ab3e69311714db5d6e0c9d3e2c09d5a4967b3c3ff4703a0d04e5b9796  out  C++ test (C++ bindings are out of scope)
+fcollect64.c                  6f583ea1e895cd2d0d3b8c638b5a1b921bb8f1f73ce30e4681490afb637f58d0  2+  60   0  -
+get1.c                        961548900af4a4090eea17a9136d1d3a2f474b9f4dacc9137155652b212a8004  2+  60   0  -
+get_g.c                       86549d1c247e5a2241bebefc7aa6aea5c2a4e6225fe4d48be1ff0f89678fe350  2+  60   0  -
+get_nbi.c                     e5fc1a7e0e6e494f69bd9568e7860a3626a7ad000bd7bac785e178dfa12898f4  2+  60   0  -
+global_exit.c                 5daca5261441e4eaec35d9669024abf2bbb7460d2881a8b6f4edb7d216bb4f71  2+  60   0  -
+hello.c                       6b5c2e3233ceb82746f9100e5086386519401cf93bc4cbb679ba0d9f3ff7608c  2+  60   0  -
+hello_f.f90                   ce3e0fb5188beae3b983834a4457bc225785351a4b9b48ce18038c4d5a23e167  out  Fortran test (Fortran bindings are out of scope)
+ipgm.c                        7c2c1306b8de2e2788aee2bc18f9cdc881305b95f7956ea442ffdc8091669439  2+  60   0  -
+iput-iget.c                   e475d354612f1a1ce2251937d61d9fe30197e237568da212d06567ec388c8df3  2+  60   0  -
+iput128.c                     b6833d0165b4af948201cbfee962ff63e8faa06125ab3866386c87127915be04  2+  60   0  -
+iput32.c                      c37c88667d910d41cb6cec190fa61cc369a6f6e683dd58b56694c209149f3266  2+  60   0  -
+iput64.c                      c7bf1a5a44e0aa9411633782a9a6c98cebef2b90524bf92a8b0fce9985923c3d  2+  60   0  -
+iput_double.c                 56f2646c6b0a3c81cda10f0c3742dc26fb701d9e35d76ae6de57245c9d83052b  2+  60   0  -
+iput_float.c                  23b043444d7bf000dde4b5e23c626a329f0df6bac1fe0b3cf9fd9049cd57ae4a  2+  60   0  -
+iput_long.c                   5dd31c1c6151353e2bcad5780b2fadb7655dfd013e31322e53911853438b430b  2+  60   0  -
+iput_longdouble.c             41cfe48a375cdba65e162a651d6ad38409ccbeeb2d5d06ba2474a6fe651d15ed  2+  60   0  -
+iput_longlong.c               9819591ef17dc4c13943e29cab3237d401e1cffb57a6870de7b0bbeaf50cacc4  2+  60   0  -
+iput_short.c                  7903679e6ca035c2faf725102c8343fad0553132759077967dd8331f3dae21f3  2+  60   0  -
+lfinc.c                       f9a8daa586d219605a2e62aee123a6b0adb38763209e547c0e8ad97284b38363  out  shmemx_wtime extension
+max_reduction.c               a4fe9811984683b87e2f3973001ca952b7f821e3ad7824518487cb37e66b4b20  2+  60   0  -
+micro_unit_shmem.c            748a29aa6e0b8918cb24dd529ae9edda077427ec27ba486f53f8217f20559b4e  2   60   0  -
+mt_a2a.c                      862eb0c365c2372e4af8c0036b31563bda29ab5e5ee0e5241799ea5fc6c3cc6f  out  shmemx_init_thread + pthreads (thread levels are OpenSHMEM 1.4)
+nop_collectives.c             0085a3502b7a75dcb81f63ee7ec352385934391f6508b7da49cb76a4c96bd446  2+  60   0  -
+ns.c                          fa9ad08c8ccf20ce2be676550887157c40742a686dea40b080c54b621aa6ef6a  2+  60   0  -
+pcontrol.c                    de4a81dbfd9403035d0c63e8d0863e920ae8d150631dd443b802776afccb5451  out  shmemx_pcontrol extension (shmem_pcontrol is OpenSHMEM 1.5)
+pi.c                          5aeb8ef020a9f776cb11622dd20f68898353ee711052227ddb2093656826ea52  2+  60   0  -
+ping.c                        5f264e4cc45db224e39266384789c8b378be2472397329ac76e4674ab8a01c86  2+  60   0  -
+pingpong-short.c              44e5c616f3a06ee7e940ea31f623ae591fd5266266013aa76e2ec35ed44f77dd  2+  60   0  not.accessible
+pingpong.c                    fe093b3855ca16b2060c66a9655ba6d1b6e3f6dfa7b1772386af8632c65a5bd8  2+  60   0  not.accessible
+pthread_barrier.h             cff5116f3874ce29ce3368a14aac6187fe575c2b0c3bc212443bfee8feb37911  out  helper header for mt_a2a.c only
+put1.c                        831d0b83111e30829c336e5ca17c7684b684d5fb281a65dfac4ef2989f2873e1  2+  60   0  -
+put_nbi.c                     f8466786853326f457cc7369d4ef2037abf1059cc5f84f267aaa0ab735422b25  2+  60   0  -
+reduce_active_set.c           6253a774ce98e09cb9757ec2d94c794c6caab2857643c3b4e2ecb468ee4cc9d7  2+  60   0  -
+repeated_barriers.c           0e61c5e12ce4702d53efa0dcaf5f824bedfa38025930aadab58e8aaf649774d6  2+  60   0  -
+rma_coverage.c                130d27906fa581b557cfc8b9d3c1a8952d86a6c8d9ec9e0f5782669d99aa0cd2  2+  60   0  -
+self_collectives.c            d9848b27c37ee401266c6c57a6e5e3b6fa533ce1fa86a258e34a0f714a5093a3  2+  60   0  -
+set_fetch.c                   8498a5b6e2245d27839fadcbcb1001f9346577b66f6a640edd2fda67508973ca  2+  60   0  -
+set_fetch_f.f90               2e208b76b60327f5e92d54dac4d8008048875b88139cde0ed38151e885747ff2  out  Fortran test (Fortran bindings are out of scope)
+set_lock.c                    fc1c2ce4280661b78db7332d66201dba46d6db2916e4ce2df7ce31cd5c336740  2+  60   0  bad.lock_cnt
+shmalloc.c                    5ad14f82984dc757f35bd1d97d440451ac715cf42385732c00a43e643f00781f  2+  60   0  not.consistent
+shmem_ct.c                    28d4ce292e1ee056977d9070adc512358cab7b2c8d70a3e211e07370f797dcc5  out  shmemx counting-put extension (SOS Portals4 builds only)
+shmem_info.c                  9998f770ee2095d118af6f0d7b155cbd11ffa60ce5564a1fe75a921d82e89308  2+  60   0  -
+shmem_info_f.f90              c7e9006c9278043e0527587989ccb3d4a28f79b468ff195a975f8afd04fc03a2  out  Fortran test (Fortran bindings are out of scope)
+shmemalign.c                  ce8bea3d590d62c604404e3275e0770a202c5c7abb8a8bc8e06d45772a7a1b3a  2+  60   0  -
+shrealloc.c                   74871ee6e7b17a0aea468953d6654b6baa9cf095c36a396ed4128fccfee3410e  2+  60   0  not.consistent
+spam.c                        06b7df41f86a794405366fcdca56388a25ff24f71c6ab6fb5767601b40c7b885  out  shmemx_wtime extension; not in SOS's own check_PROGRAMS
+sping.c                       c598cc5186098ac1ce099cc7e9887003fd335bdaa8fcc96ff2c60bdbbe840027  2+  120  0  -
+strided_put.c                 46ec6470e1e2d20807711e826780adcc46dfa738e08d3a1584b4cb887bca3682  2   60   0  -
+swap1.c                       0a972fa9360475e7199fee1ae7f5de787274fea439bd9a0ba661bbd98937975e  2+  60   0  -
+swapm.c                       0b2d78312ce6cb7df85d596b8239314728fdb742c4fcd5c1a0a2a6978ca93812  2+  60   0  -
+test_lock.c                   c9d978732fe0897b64bc3667a8078d41e0944a7cf6be7ce5c14904d2bd48380f  2+  60   0  -
+test_lock_cswap.c             f4594ed871627d1ea2fdba9b607ddae5e3b37f041a1a00927f327ef9b30881a0  2+  60   0  -
+to_all.c                      b2d75883c3eb1c6b189459872fff1f001a3c7507249febd1d1dbad0cb2dcaa42  2+  60   0  Failed
+waituntil.c                   ca0a51a77a51d2cbc09275b8674e6994ed222651c7315220e5bbef2380118541  2+  60   0  -
+zero_comm.c                   21392e0f6b080599e3526075be667ba07fe7bfd67dff0917d6ed2805e01418e0  2+  60   0  -

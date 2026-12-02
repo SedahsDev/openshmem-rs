@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Sandia OpenSHMEM 1.3-era unit tests as a local conformance gate
+  (#83).** `openshmem-c/tools/sos_tests.sh` downloads the SOS `v1.3.5`
+  tag archive (commit 8dd35dc) and checks its pinned sha256 and commit
+  on every run. It never runs SOS's build system. It builds the 66
+  `test/unit/` C tests that use only the 1.3 API with `oshcc`, verifying
+  each file against the sha256 of the inspected bytes in
+  `tools/sos_tests.tsv`. The table also gives the reason for each of the
+  25 excluded files. The results are compared with
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 7
+  tests pass at np 2/3/4 and 58 fail to link for routines that later
+  slices add. `shmemalign` is a flaky conformance failure:
+  `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
+  congruent modulo the alignment.
 - **One atomic domain: every AMO, self-targeted included, goes through
   the transport (#72).** The decision is now enforced and tested: a
   lexical source lint (`amo_guard`, run by `cargo test --lib`) fails on
