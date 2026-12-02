@@ -222,6 +222,14 @@ The audit fails on any of these:
   Whether a peer's ivar-sized put can be observed half-applied depends on
   the writer's transport: see the core `sync` module docs (§shmem_wait
   implementation notes).
+- **`shmem_set_lock` / `shmem_clear_lock` / `shmem_test_lock`** are an
+  FCFS MCS queue lock kept entirely inside the user's symmetric `long`
+  (bytes 0-3: the queue tail, used on PE 0 only; bytes 4-7: each PE's own
+  successor link and hand-over bit), updated only by transport AMOs —
+  see the core `lock` module docs for the encoding and the correctness
+  argument. The `long` must be zero on every PE before first use and be
+  touched only by the lock routines (§shmem_lock); every lock is homed on
+  PE 0. `shmem_clear_lock` quiets before it releases; waits drive progress.
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 

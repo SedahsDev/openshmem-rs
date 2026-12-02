@@ -106,7 +106,6 @@ shmem_short_put
 shmem_short_put_nbi
 
 # --- #55 AMOs, wait, locks
-shmem_clear_lock
 shmem_double_fetch
 shmem_double_set
 shmem_double_swap
@@ -137,8 +136,6 @@ shmem_longlong_finc
 shmem_longlong_inc
 shmem_longlong_set
 shmem_longlong_swap
-shmem_set_lock
-shmem_test_lock
 
 # --- #56 collectives
 shmem_alltoall32

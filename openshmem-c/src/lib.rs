@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shmem::error::Error;
 
 mod coll;
+mod lock;
 mod memory;
 mod wait;
 
