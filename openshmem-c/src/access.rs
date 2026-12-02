@@ -57,13 +57,17 @@ pub extern "C" fn shmem_addr_accessible(addr: *const c_void, pe: c_int) -> c_int
 /// symmetric regions into this process yet) and for non-symmetric `dest`
 /// or a PE not in the job. Nothing is mapped, so finalize has nothing to
 /// release. `dest` is never dereferenced.
+///
+/// The returned pointer is the core's answer (`local_pointer`'s address),
+/// not `dest` re-derived here, so a core that maps peer memory returns
+/// the mapped address unchanged.
 #[unsafe(no_mangle)]
 pub extern "C" fn shmem_ptr(dest: *const c_void, pe: c_int) -> *mut c_void {
     match check(
         "shmem_ptr",
         shmem::addr::local_pointer(dest as usize, query_pe(pe)),
     ) {
-        Some(_) => dest.cast_mut(),
+        Some(addr) => std::ptr::with_exposed_provenance_mut(addr),
         None => std::ptr::null_mut(),
     }
 }

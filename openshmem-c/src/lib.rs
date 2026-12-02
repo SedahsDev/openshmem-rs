@@ -89,8 +89,9 @@ fn check<T>(routine: &str, result: shmem::error::Result<T>) -> T {
     }
 }
 
-/// Translate a local address range `[addr, addr + len)` into the symmetric
-/// address of the corresponding object on every PE, or terminate the job
+/// Translate a local address range `[addr, addr + len)` into its symmetric
+/// address (a heap object on every PE; a static object on the PEs running
+/// this executable only, see `shmem::addr::SymAddr`), or terminate the job
 /// when the range is not a symmetric data object.
 ///
 /// Every pointer-addressed routine goes through this one function, which

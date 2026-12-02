@@ -61,6 +61,12 @@ pub struct ExecutableId(Vec<u8>);
 impl ExecutableId {
     /// Compute this process's identity: the build ID when the executable
     /// has one, else a hash of `/proc/self/exe`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Internal`] when the executable has no build ID AND
+    /// `/proc/self/exe` cannot be opened or read; `init` then fails with
+    /// that message (there is no third fallback).
     pub fn current() -> Result<Self> {
         match main_program_build_id() {
             Some(build_id) => Ok(Self::from_build_id(&build_id)),
@@ -96,6 +102,9 @@ impl ExecutableId {
         Self([BUILD_ID_TAG, build_id].concat())
     }
 
+    /// The content form: tag, then the length and the hash as
+    /// little-endian `u64`s (the hasher also reads the file as
+    /// little-endian words), so the bytes do not depend on the host.
     fn from_content(len: u64, hash: u64) -> Self {
         Self([CONTENT_TAG, &len.to_le_bytes(), &hash.to_le_bytes()].concat())
     }
@@ -153,22 +162,64 @@ unsafe extern "C" fn scan_main_program(
         // `dlpi_phnum` entries.
         unsafe { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) }
     };
-    for phdr in phdrs {
-        if phdr.p_type != libc::PT_NOTE || phdr.p_memsz == 0 {
+    let headers: Vec<ProgramHeader> = phdrs
+        .iter()
+        .map(|phdr| ProgramHeader {
+            kind: phdr.p_type,
+            flags: phdr.p_flags,
+            vaddr: phdr.p_vaddr as usize,
+            memsz: phdr.p_memsz as usize,
+            align: phdr.p_align as usize,
+        })
+        .collect();
+    for note in mapped_notes(&headers) {
+        let Some(start) = bias.checked_add(note.vaddr) else {
             continue;
-        }
-        let start = bias.wrapping_add(phdr.p_vaddr as usize);
-        // SAFETY: a PT_NOTE segment of a loaded object lies inside one of
-        // its PT_LOAD segments (the loader maps it readable) and stays
-        // mapped for the process lifetime.
-        let notes =
-            unsafe { std::slice::from_raw_parts(start as *const u8, phdr.p_memsz as usize) };
-        if let Some(id) = find_build_id(notes, phdr.p_align as usize) {
+        };
+        // SAFETY: `mapped_notes` only yields a PT_NOTE range that lies
+        // wholly inside one of this object's readable PT_LOAD segments,
+        // which the loader mapped readable for the process lifetime.
+        let notes = unsafe { std::slice::from_raw_parts(start as *const u8, note.memsz) };
+        if let Some(id) = find_build_id(notes, note.align) {
             out.build_id = Some(id.to_vec());
             break;
         }
     }
     1 // stop: only the main program identifies the executable
+}
+
+/// The fields of one program header the note scan uses (link-time
+/// addresses, no load bias).
+#[derive(Debug, Clone, Copy)]
+struct ProgramHeader {
+    kind: u32,
+    flags: u32,
+    vaddr: usize,
+    memsz: usize,
+    align: usize,
+}
+
+/// The non-empty `PT_NOTE` headers whose `[vaddr, vaddr + memsz)` lies
+/// wholly inside one readable (`PF_R`) `PT_LOAD` segment. Any other note
+/// (not allocated, or malformed headers) is skipped: its bytes are not
+/// known to be mapped, so reading them could fault.
+fn mapped_notes(headers: &[ProgramHeader]) -> impl Iterator<Item = ProgramHeader> + '_ {
+    let end = |h: &ProgramHeader| h.vaddr.checked_add(h.memsz);
+    headers
+        .iter()
+        .filter(|h| h.kind == libc::PT_NOTE && h.memsz != 0)
+        .filter(move |note| {
+            let Some(note_end) = end(note) else {
+                return false;
+            };
+            headers.iter().any(|load| {
+                load.kind == libc::PT_LOAD
+                    && load.flags & libc::PF_R != 0
+                    && load.vaddr <= note.vaddr
+                    && end(load).is_some_and(|load_end| note_end <= load_end)
+            })
+        })
+        .copied()
 }
 
 /// Find the GNU build-ID descriptor in a `PT_NOTE` segment's bytes.
@@ -310,6 +361,53 @@ mod tests {
         let mut bogus = note(b"GNU\0", NT_GNU_BUILD_ID, &[7; 4], 4);
         bogus[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert_eq!(find_build_id(&bogus, 4), None);
+    }
+
+    #[test]
+    fn only_notes_inside_a_readable_load_segment_are_scanned() {
+        let header = |kind, flags, vaddr, memsz| ProgramHeader {
+            kind,
+            flags,
+            vaddr,
+            memsz,
+            align: 4,
+        };
+        let load_r = header(libc::PT_LOAD, libc::PF_R, 0, 0x9e8);
+        let load_x = header(libc::PT_LOAD, libc::PF_X, 0x1000, 0x1000);
+        let load_rw = header(libc::PT_LOAD, libc::PF_R | libc::PF_W, 0x3000, 0x1000);
+        let vaddrs = |headers: &[ProgramHeader]| -> Vec<usize> {
+            mapped_notes(headers).map(|note| note.vaddr).collect()
+        };
+        // The gcc layout: both notes inside the first (R) load segment.
+        let inside = [
+            load_r,
+            header(libc::PT_NOTE, libc::PF_R, 0x350, 0x20),
+            header(libc::PT_NOTE, libc::PF_R, 0x370, 0x24),
+        ];
+        assert_eq!(vaddrs(&inside), [0x350, 0x370]);
+        // Ending exactly on the load segment's end is inside.
+        assert_eq!(
+            vaddrs(&[load_r, header(libc::PT_NOTE, 0, 0x9c8, 0x20)]),
+            [0x9c8]
+        );
+        for note in [
+            // Not covered by any load segment (a non-allocated note).
+            header(libc::PT_NOTE, 0, 0x5000, 0x24),
+            // Straddles the load segment's end.
+            header(libc::PT_NOTE, libc::PF_R, 0x9d0, 0x20),
+            // Straddles a readable load segment's start.
+            header(libc::PT_NOTE, libc::PF_R, 0x2ff0, 0x20),
+            // Inside a load segment that is not readable.
+            header(libc::PT_NOTE, libc::PF_R, 0x1100, 0x24),
+            // `vaddr + memsz` overflows.
+            header(libc::PT_NOTE, libc::PF_R, 0x400, usize::MAX),
+            // Empty.
+            header(libc::PT_NOTE, libc::PF_R, 0x400, 0),
+        ] {
+            assert_eq!(vaddrs(&[load_r, load_x, load_rw, note]), [], "{note:?}");
+        }
+        // No load segment at all: nothing is known to be mapped.
+        assert_eq!(vaddrs(&[header(libc::PT_NOTE, 0, 0x350, 0x20)]), []);
     }
 
     #[test]

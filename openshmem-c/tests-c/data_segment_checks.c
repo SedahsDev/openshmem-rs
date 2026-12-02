@@ -16,11 +16,15 @@
  *                                                          executable only)
  *         shmem_addr_accessible(heap block, p) == 1
  *         shmem_ptr(static / heap, p)          == the object for p == me, else NULL
- *       and prints "PE <n>: mpmd ok".
- *   argv[1] == "static-put": PE 0 shmem_putmem's into a static on PE 1,
- *       which must run a different executable; the RMA guard must
- *       terminate the job with the "runs a different executable"
- *       diagnostic.
+ *       and prints "PE <n>: mpmd ok". The peer shmem_ptr == NULL expects are
+ *       this library's contract today (no backend maps peer memory); a
+ *       backend that maps peers (UCX ucp_rkey_ptr) must relax them to "NULL
+ *       or a coherent pointer" for same-executable / heap targets.
+ *   argv[1] == "static-put" / "static-get": PE 0 shmem_putmem's into /
+ *       shmem_getmem's from a static on PE 1, which must run a different
+ *       executable; the RMA guard must terminate the job with the "runs a
+ *       different executable" diagnostic. (No C AMO routine exists yet; the
+ *       Rust AMOs share the same guard, rma::hot_peer_and_target.)
  *   argv[1] == "stack": shmem_putmem to a stack array, which is not a
  *       symmetric data object; the resolver must terminate the job with
  *       the "not a symmetric data object" diagnostic. */
@@ -86,11 +90,14 @@ int main(int argc, char **argv) {
         shmem_putmem(on_stack, src, sizeof src, (me + 1) % npes);
         printf("data_segment_checks: PE %d: UNEXPECTED: stack put returned\n", me);
         rc = 3;
-    } else if (strcmp(mode, "static-put") == 0) {
+    } else if (strcmp(mode, "static-put") == 0 || strcmp(mode, "static-get") == 0) {
         if (me == 0) {
-            long src[8] = {0};
-            shmem_putmem(static_target, src, sizeof src, 1);
-            printf("data_segment_checks: PE %d: UNEXPECTED: static put returned\n", me);
+            long buf[8] = {0};
+            if (strcmp(mode, "static-put") == 0)
+                shmem_putmem(static_target, buf, sizeof buf, 1);
+            else
+                shmem_getmem(buf, static_target, sizeof buf, 1);
+            printf("data_segment_checks: PE %d: UNEXPECTED: %s returned\n", me, mode);
             rc = 3;
         }
         shmem_barrier_all();

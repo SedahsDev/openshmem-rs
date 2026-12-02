@@ -64,12 +64,15 @@ pub enum Segment {
 /// A symmetric address: a region plus the byte offset from that region's
 /// base.
 ///
-/// The same `SymAddr` denotes the corresponding object on every PE.
+/// A heap `SymAddr` denotes the corresponding object on every PE of the
+/// job. A data-segment `SymAddr` denotes it only on PEs running this
+/// PE's executable (§shmem_addr_accessible; see the module docs): on any
+/// other PE the offset is meaningless, and [`crate::rma`] refuses it.
 /// Heap addresses can be built directly from an offset ([`Self::heap`], or
 /// the `From<usize>` conversion every heap-offset caller of [`crate::rma`]
 /// uses); data-segment addresses come only from [`resolve`], which checks
-/// them against this PE's registered segment (every PE registered the same
-/// size — the bootstrap enforces it).
+/// them against this PE's registered segment (PEs of one executable
+/// registered the same size — the bootstrap enforces it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymAddr {
     segment: Segment,
@@ -119,8 +122,10 @@ impl From<usize> for SymAddr {
     }
 }
 
-/// Resolve the local address range `[addr, addr + len)` to the symmetric
-/// address of the corresponding object on every PE.
+/// Resolve the local address range `[addr, addr + len)` to its symmetric
+/// address: for a heap range, the corresponding object on every PE; for a
+/// data-segment range, the corresponding object on the PEs running this
+/// executable only (see [`SymAddr`]).
 ///
 /// The symmetric heap is checked first with one range check against the
 /// snapshot's immutable heap geometry (the hot path for `shmem_malloc`
@@ -322,6 +327,8 @@ mod tests {
         assert_eq!(locate(0x10_0008, usize::MAX, HEAP, DATA), None);
         // An address far below the base wraps to a huge offset.
         assert_eq!(locate(0, 8, HEAP, DATA), None);
+        // The top of the address space: `addr + len` is never computed.
+        assert_eq!(locate(usize::MAX, 1, HEAP, DATA), None);
     }
 
     #[test]

@@ -16,6 +16,8 @@
 #   static-put PE 0 puts into a static on PE 1,     -> rc 1, the RMA guard's
 #              same:bigger                             "runs a different executable"
 #                                                      diagnostic
+#   static-get PE 0 gets from a static on PE 1,     -> as static-put
+#              same:bigger
 #   stack      shmem_putmem to a stack address      -> rc 1, the resolver's
 #              (np 2)                                  "not a symmetric data object"
 #                                                      diagnostic
@@ -63,5 +65,7 @@ run mixed zero 3 "" "FAIL" -- \
     -np 1 "$out/same" mpmd 0 : -np 1 "$out/same" mpmd 0 : -np 1 "$out/bigger" mpmd 1
 run static-put one 0 "runs a different executable" "UNEXPECTED" -- \
     -np 1 "$out/same" static-put : -np 1 "$out/bigger" static-put
+run static-get one 0 "shmem_getmem: usage error: the target PE runs a different executable" \
+    "UNEXPECTED" -- -np 1 "$out/same" static-get : -np 1 "$out/bigger" static-get
 run stack one 0 "not a symmetric data object" "UNEXPECTED" -- -np 2 "$out/same" stack
 exit "$fail"
