@@ -596,8 +596,10 @@ mod tests {
     /// What it does NOT prove: that the barrier's own `quiet` is what made
     /// the data visible — on UCX `putmem` already completes at the target
     /// inside the call and sm completes posted AMOs inline, so on this
-    /// host the values would be there anyway; the test pins the
-    /// lower-bound contract (visible by the time the barrier returns).
+    /// host the values would be there anyway (a mutant with the `quiet`
+    /// removed still passes at np3, with the default TLS and with
+    /// `UCX_TLS=tcp,self`); the test pins the lower-bound contract
+    /// (visible by the time the barrier returns).
     #[test]
     #[ignore = "requires a PMIx DVM"]
     fn dvm_barrier_all_makes_prior_puts_and_amos_visible() {

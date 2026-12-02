@@ -13,8 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `barrier::barrier_all()` — quiet, then a dissemination barrier whose
   signals are transport AMO adds into per-PE-pair sequence counters held
   in one internal symmetric block reserved at `init` (offset 0, before
-  any user allocation). No PMIx, no UCC; every wait drives one transport
-  progress round per poll. The C API exports `shmem_barrier` (`pSync`
+  any user allocation; one `u64` per sender PE on every PE, i.e.
+  `n_pes * 8` bytes per PE). No PMIx, no UCC; every wait drives one
+  transport progress round per poll. The C API exports `shmem_barrier` (`pSync`
   accepted, never touched) and switches `shmem_barrier_all` and the
   `shmem_malloc`/`shmem_free` implicit barriers to the engine;
   `init::barrier_all_oob` remains only as `finalize`'s opening barrier.

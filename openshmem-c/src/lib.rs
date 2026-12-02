@@ -374,8 +374,8 @@ pub extern "C" fn shmem_quiet() {
 ///
 /// §shmem_barrier_all: quiet, then synchronization of every PE, on the
 /// core's native AMO-signalled barrier engine (#75; the active set
-/// `(0, 0, n_pes)` of `shmem_barrier`). PMIx remains only in
-/// init/finalize.
+/// `(0, 0, n_pes)` of `shmem_barrier`). No barrier uses PMIx; it remains
+/// in init, finalize and the `shmem_global_exit` event.
 #[unsafe(no_mangle)]
 pub extern "C" fn shmem_barrier_all() {
     check("shmem_barrier_all", shmem::barrier::barrier_all());

@@ -138,8 +138,9 @@ The audit fails on any of these:
   only, whose waits drive one transport progress round per poll. Its
   sequence state is internal (one symmetric block reserved at init), so
   `pSync` is accepted but never read or written, and needs no
-  alternation between consecutive or overlapping-set barriers. PMIx is
-  used only by init and finalize.
+  alternation between consecutive or overlapping-set barriers. No barrier
+  uses PMIx any more; PMIx remains for init, finalize and the
+  `shmem_global_exit` event below.
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a
