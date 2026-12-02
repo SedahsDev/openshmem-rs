@@ -119,6 +119,12 @@ before or after `shmem.h`; the types are identical. In C++ the reductions
 take `std::complex<float>` / `std::complex<double>`, so `shmem.h` includes
 `<complex>`, whose names live in namespace `std`.
 
+`shmem.h` **does** include `<stdint.h>`, so `int64_t` and the other
+fixed-width types are available after `#include <shmem.h>` alone. The 1.3
+spec does not require this, but its own alltoall/alltoalls examples rely on
+it. Those are C standard library names, so the namespace check treats
+`<stdint.h>` as part of the baseline.
+
 Two tools check this, and CI runs both with gcc and clang:
 
 ```sh
@@ -128,7 +134,7 @@ python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11, -W
 
 `header_namespace.py` uses the compiler (`-dM -E`, `-E`, `-M`) to list
 what a translation unit sees after `#include <shmem.h>`, minus a
-`<stddef.h>`-only baseline, and compares it with
+`<stddef.h>` + `<stdint.h>` baseline, and compares it with
 `spec/shmem13-api.json`. It fails on any non-spec macro or declaration,
 an extra system header, or a missing spec name. `shmemx.h` may add only
 `shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only

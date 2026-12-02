@@ -60,10 +60,10 @@ SHMEMX_ALLOWLIST = {"OPENSHMEM_RS_SHMEMX_H"}
 
 # (mode, language, -std, baseline system headers, C11 generics expected)
 MODES = [
-    ("c99", "c", "c99", ["stddef.h"], False),
-    ("c11", "c", "c11", ["stddef.h"], True),
-    ("c17", "c", "c17", ["stddef.h"], True),
-    ("c++11", "c++", "c++11", ["stddef.h", "complex"], False),
+    ("c99", "c", "c99", ["stddef.h", "stdint.h"], False),
+    ("c11", "c", "c11", ["stddef.h", "stdint.h"], True),
+    ("c17", "c", "c17", ["stddef.h", "stdint.h"], True),
+    ("c++11", "c++", "c++11", ["stddef.h", "stdint.h", "complex"], False),
 ]
 
 DEFINE_RE = re.compile(r"^#define ([A-Za-z_][A-Za-z0-9_]*)(\(.*?\))?(?: (.*))?$")
@@ -255,7 +255,7 @@ MUTATIONS = [
      "int shmem_bogus(void);\n#ifdef __cplusplus\n} /* extern", "non-spec routines: shmem_bogus"),
     ("non-prototype declaration", "shmem.h", GUARD, "typedef int shmem_bogus_t;\n" + GUARD,
      "unclassified declaration"),
-    ("extra libc header", "shmem.h", "#include <stddef.h>\n", "#include <stddef.h>\n#include <stdint.h>\n",
+    ("extra libc header", "shmem.h", "#include <stddef.h>\n", "#include <stddef.h>\n#include <setjmp.h>\n",
      "includes headers beyond"),
     ("generics outside C11", "shmem.h", C11_GUARD, "#if 1", "C11 generics defined outside C11+"),
     ("spec constant dropped", "shmem.h", "#define SHMEM_CMP_GE 5\n", "", "does not define spec names: SHMEM_CMP_GE"),

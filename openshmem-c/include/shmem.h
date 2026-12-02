@@ -10,6 +10,7 @@
 #define OPENSHMEM_RS_SHMEM_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /*
  * Complex reduction types. <complex.h> is deliberately not included: it

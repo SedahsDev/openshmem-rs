@@ -153,6 +153,14 @@ int oshrs_probe_user_names(void) { return complex + I + SHMEM_MAJOR_VERSION; }
 """
 
 
+# shmem.h provides the <stdint.h> fixed-width types: the spec's own example
+# programs (alltoall, alltoalls) use int64_t with only <shmem.h> included.
+STDINT_TU = """#include <shmem.h>
+int8_t oshrs_i8; int16_t oshrs_i16; int32_t oshrs_i32; int64_t oshrs_i64;
+uint8_t oshrs_u8; uint16_t oshrs_u16; uint32_t oshrs_u32; uint64_t oshrs_u64;
+"""
+
+
 def complex_h_tu(first):
     inc = ["#include <complex.h>", "#include <shmem.h>"]
     if not first:
@@ -168,7 +176,7 @@ def run_matrix(inc, cc, cxx, quiet=False):
         for mode, lang, std, want_generics in MODES:
             compiler = cxx if lang == "c++" else cc
             ext = ".cpp" if lang == "c++" else ".c"
-            tus = [("header", header_tu(lang, want_generics, generics))]
+            tus = [("header", header_tu(lang, want_generics, generics)), ("stdint_types", STDINT_TU)]
             if lang == "c":
                 tus += [("user_names", USER_NAMES_TU),
                         ("complex_h_first", complex_h_tu(True)),
@@ -203,6 +211,7 @@ MUTATIONS = [
     ("helper not #undef'd", "#undef _OSHRS_COMPLEXD\n", "", {"c99", "c11", "c17", "c++11"}, "helper macros"),
     ("broken generic table", "    long long: shmem_longlong_put)(dest, source, nelems, pe)",
      "    long long: shmem_long_put)(dest, source, nelems, pe)", {"c11", "c17"}, "shmem_long_put"),
+    ("<stdint.h> not included", "#include <stdint.h>\n", "", {"c99", "c11", "c17", "c++11"}, "int8_t"),
 ]
 
 

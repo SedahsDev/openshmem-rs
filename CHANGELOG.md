@@ -16,7 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stay out of user code. C declares the complex reductions with
   `float _Complex` / `double _Complex`. **Breaking:** a C program that used
   `complex` or `I` without including `<complex.h>` itself must now include
-  it. `spec/shmem13-api.json` gains the 18 C constant names
+  it. `shmem.h` now includes `<stdint.h>`, so the fixed-width integer types
+  are visible after `#include <shmem.h>` alone, which the spec's alltoall and
+  alltoalls examples rely on. `spec/shmem13-api.json` gains the 18 C constant names
   (`extract_spec.py`), and `gen_header.py` fails if its constants drift
   from them. There are two new gates, both run in CI under gcc and clang,
   and each takes a `--self-test` that seeds leaks and asserts the check

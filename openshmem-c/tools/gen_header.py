@@ -27,6 +27,11 @@ _Complex` without it; a program that wants the `complex` spelling includes
 <complex.h> itself (the types are identical). C++ maps the types to
 `std::complex<float>` / `std::complex<double>` via <complex>, whose names
 live in namespace std.
+
+<stdint.h> IS included (project decision, 2026-12-02): the spec's own
+example programs (alltoall, alltoalls) use int64_t with only <shmem.h>
+included. The names it adds are C-standard library names, not OpenSHMEM
+names; tools/header_namespace.py treats <stdint.h> as part of the baseline.
 """
 
 import json
@@ -125,6 +130,7 @@ def render(api):
     w("#define OPENSHMEM_RS_SHMEM_H")
     w("")
     w("#include <stddef.h>")
+    w("#include <stdint.h>")
     w("")
     w("/*")
     w(" * Complex reduction types. <complex.h> is deliberately not included: it")
