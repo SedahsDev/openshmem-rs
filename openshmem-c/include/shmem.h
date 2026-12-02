@@ -11,12 +11,20 @@
 
 #include <stddef.h>
 
+/*
+ * Complex reduction types. <complex.h> is deliberately not included: it
+ * would define `complex` and `I` in the including program. C99+ spells
+ * the types `float _Complex` / `double _Complex` without it (include
+ * <complex.h> yourself for the `float complex` spelling; the types are
+ * the same). C++ uses std::complex, which is layout-compatible and only
+ * crosses the ABI by pointer. The helpers are #undef'd after the
+ * prototypes.
+ */
 #ifdef __cplusplus
 #include <complex>
 #define _OSHRS_COMPLEXF std::complex<float>
 #define _OSHRS_COMPLEXD std::complex<double>
 #else
-#include <complex.h>
 #define _OSHRS_COMPLEXF float _Complex
 #define _OSHRS_COMPLEXD double _Complex
 #endif
@@ -336,6 +344,9 @@ void start_pes(int npes);  /* deprecated */
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
+
+#undef _OSHRS_COMPLEXF
+#undef _OSHRS_COMPLEXD
 
 /* C11 type-generic interfaces (C11synopsis blocks). */
 #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem.h` header hygiene + C/C++ compile-matrix gate (#67).** Per
+  Language Bindings and Conformance, the generated `shmem.h` now leaves
+  only spec names (plus its include guard) in a translation unit: the
+  `_OSHRS_COMPLEXF`/`_OSHRS_COMPLEXD` helpers are `#undef`'d after the
+  prototypes, and `<complex.h>` is no longer included, so `complex` / `I`
+  stay out of user code. C declares the complex reductions with
+  `float _Complex` / `double _Complex`. **Breaking:** a C program that used
+  `complex` or `I` without including `<complex.h>` itself must now include
+  it. `spec/shmem13-api.json` gains the 18 C constant names
+  (`extract_spec.py`), and `gen_header.py` fails if its constants drift
+  from them. There are two new gates, both run in CI under gcc and clang,
+  and each takes a `--self-test` that seeds leaks and asserts the check
+  fails. `tools/header_namespace.py` diffs the compiler's view of the
+  header's macros, prototypes and included headers against a libc
+  baseline and the spec inventory. `tools/header_matrix.py` compiles
+  header-only TUs with `-Wall -Wextra -Werror -pedantic` under `-std=c99`,
+  `c11`, `c17` and `c++11`; it calls every C11 generic with every
+  selectable type, and asserts that the generics are absent in C99 and
+  C++.
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code
