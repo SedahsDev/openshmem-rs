@@ -352,7 +352,22 @@ pub fn init() -> Result<()> {
             return Err(error);
         }
     };
-    let mut heap = match SymHeap::with_mode(&transport, heap_config.size, heap_config.mode) {
+    // The heap registers the native barrier engine's counter block (#75)
+    // past the user-visible capacity, so the user still gets exactly the
+    // requested `SMA_SYMMETRIC_SIZE` bytes (#68).
+    let barrier_bytes = match crate::barrier::SyncState::block_bytes(size) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+    let mut heap = match SymHeap::with_reserve(
+        &transport,
+        heap_config.size,
+        heap_config.mode,
+        barrier_bytes,
+    ) {
         Ok(heap) => heap,
         Err(error) => {
             let _ = client.disconnect(None);
@@ -376,12 +391,12 @@ pub fn init() -> Result<()> {
             ));
         }
     }
-    // The native barrier engine's counter block (#75): the heap's FIRST
-    // allocation, made before the handshake publishes the heap and
-    // before user code can allocate, so it sits at the same offset on
-    // every PE and is zeroed before any peer can reach it (see
+    // The native barrier engine's counter block (#75): the heap's reserved
+    // range right past its capacity — the same offset on every PE, never
+    // handed out by the allocator — zeroed here, before the handshake
+    // publishes the heap, so no peer can reach it first (see
     // `barrier::SyncState::reserve`).
-    let barrier = match crate::barrier::SyncState::reserve(&mut heap, size) {
+    let barrier = match crate::barrier::SyncState::reserve(&heap, size) {
         Ok(barrier) => barrier,
         Err(error) => {
             let _ = client.disconnect(None);

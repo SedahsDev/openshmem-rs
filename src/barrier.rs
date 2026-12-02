@@ -141,33 +141,49 @@ pub(crate) struct SyncState {
 }
 
 impl SyncState {
-    /// Reserve the engine's counter block — `n_pes` zeroed `u64` slots —
-    /// from a freshly created heap.
-    ///
-    /// `init` calls this right after [`SymHeap::new`] and before the
-    /// bootstrap handshake, so it is the heap's FIRST allocation on every
-    /// PE: the allocator is deterministic and every PE's heap has the
-    /// same capacity (the handshake verifies it), so the block lands at
-    /// the same offset (0) on every PE without communication, and user
-    /// allocations can never alias it. Zeroing here is race-free: no peer
-    /// holds this heap's remote-access descriptor before the handshake
-    /// publishes it. The block costs the user-visible heap `n_pes * 8`
-    /// bytes (rounded up to the 16-byte allocation alignment).
-    pub(crate) fn reserve(heap: &mut SymHeap, n_pes: usize) -> Result<Self> {
+    /// Bytes of the engine's counter block for a job of `n_pes` PEs (one
+    /// `u64` slot per PE): what `init` asks [`SymHeap::with_reserve`] to
+    /// register past the user-visible heap.
+    pub(crate) fn block_bytes(n_pes: usize) -> Result<usize> {
         if n_pes == 0 {
             return Err(Error::Usage("job size must be nonzero"));
         }
-        let bytes = n_pes
+        n_pes
             .checked_mul(SLOT_BYTES)
-            .ok_or(Error::Usage("barrier sync block size overflow"))?;
-        let block = heap.malloc(bytes)?;
-        let offset = block.offset_from(heap.local_base())?;
-        // SAFETY: `block` is a live `bytes`-byte allocation inside this
-        // PE's registered heap (the allocator just returned it), and no
-        // peer can write it yet (its descriptor is published only by the
-        // handshake that follows), so this plain write has no concurrent
-        // accessor.
-        unsafe { std::ptr::write_bytes(block.as_addr() as *mut u8, 0, bytes) };
+            .ok_or(Error::Usage("barrier sync block size overflow"))
+    }
+
+    /// Claim the engine's counter block — `n_pes` zeroed `u64` slots — in
+    /// the heap's internal reserved range.
+    ///
+    /// `init` creates the heap with [`SymHeap::with_reserve`]`(..,
+    /// block_bytes(n_pes))`, so the block sits right past the allocatable
+    /// capacity, at [`SymHeap::reserved_offset`]: the same offset on every
+    /// PE without communication (every PE's capacity is equal; the
+    /// handshake verifies it). It is not an allocation: the allocator never
+    /// hands those bytes out and the user-visible capacity excludes them,
+    /// so user allocations can never alias the block and the heap keeps
+    /// exactly the `SMA_SYMMETRIC_SIZE` bytes the user asked for. Zeroing
+    /// here is race-free: no peer holds this heap's remote-access
+    /// descriptor before the handshake publishes it.
+    pub(crate) fn reserve(heap: &SymHeap, n_pes: usize) -> Result<Self> {
+        let bytes = Self::block_bytes(n_pes)?;
+        if heap.reserved_len() < bytes {
+            return Err(Error::Internal(
+                "symmetric heap was created without room for the barrier block",
+            ));
+        }
+        let offset = heap.reserved_offset();
+        let start = (heap.local_base() as usize)
+            .checked_add(offset)
+            .ok_or(Error::Internal("barrier block address overflow"))?;
+        // SAFETY: `[start, start + bytes)` lies inside the heap's reserved
+        // range, which the backend registration maps right after the
+        // allocatable capacity (`SymHeap::with_reserve`; `reserved_len`
+        // was just checked to cover `bytes`), and no peer can write it yet
+        // (the descriptor is published only by the handshake that
+        // follows), so this plain write has no concurrent accessor.
+        unsafe { std::ptr::write_bytes(start as *mut u8, 0, bytes) };
         let consumed = (0..n_pes).map(|_| AtomicU64::new(0)).collect();
         Ok(Self { offset, consumed })
     }
@@ -181,7 +197,7 @@ impl SyncState {
     fn slot<'a>(&self, hot: &'a HotContext, sender: usize) -> &'a AtomicU64 {
         let address = hot.heap_base as usize + self.slot_offset(sender);
         // SAFETY: `sender < n_pes` (callers pass a validated member PE),
-        // so the address is inside the block `reserve` carved out of this
+        // so the address is inside the block `reserve` claimed in this
         // PE's registered heap; the heap base is 16-aligned and every
         // slot offset is a multiple of 8, so the `u64` is naturally
         // aligned. The memory stays mapped while the snapshot is
