@@ -29,6 +29,11 @@
 //! virtual address) — the probed addressing the backend asserts and the
 //! first operation to a misbehaving provider would fail loudly on.
 //!
+//! The executable's data segment (global and static variables, #69) is a
+//! second region with its own job-wide key ([`DATA_MR_KEY`]), registered
+//! in place; a [`SymAddr`]'s region selects the key and its offset is the
+//! 0-based `remote_addr` into that region.
+//!
 //! ## Bootstrap blob
 //!
 //! [`FiTransport::packed_address`] is self-contained: the endpoint's
@@ -97,11 +102,12 @@ use libfabric_rs::{
     Fabric, FabricInfo, FetchAtomicOp, MrAccess, MrAttr,
 };
 
+use crate::addr::{Segment, SymAddr};
 use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
 use crate::transport::{
     AmoOp, AmoPostOp, AmoWidth, FetchAmoOp, GetOpHandle, HeapSegment, OutstandingRequests,
-    PutOpHandle, Transport, TransportCapabilities, WorkerProgress,
+    PeerSegment, PutOpHandle, Transport, TransportCapabilities, WorkerProgress,
 };
 
 // The `FI_*` capability bits this backend hints `fi_getinfo` with,
@@ -134,6 +140,12 @@ const DEFAULT_PROVIDER: &str = "tcp;ofi_rxm";
 /// bootstrap's heap descriptor is identical job-wide — the
 /// `(fi_addr, key, offset)` addressing model.
 const HEAP_MR_KEY: u64 = 0x5EED_0001;
+
+/// The memory-region key every PE registers its data segment (the
+/// executable's `.data` + `.bss`, see [`crate::dataseg`]) with — the same
+/// job-wide-key model as [`HEAP_MR_KEY`], a distinct key so
+/// `(fi_addr, key, offset)` selects the region.
+const DATA_MR_KEY: u64 = 0x5EED_0002;
 
 /// The per-op correlation token posted as the libfabric `context`:
 /// one fresh heap allocation per posted op, so completion entries are
@@ -282,6 +294,9 @@ pub struct FiPeerEndpoint {
     fi_addr: libfabric_rs::FiAddr,
     /// The job-wide heap memory-region key.
     key: u64,
+    /// The job-wide data-segment key; `None` when the job's data segment
+    /// is empty.
+    data_key: Option<u64>,
     /// The peer's symmetric-heap base (carried for record-keeping and
     /// the bootstrap cross-check; offsets, not bases, are addressed —
     /// the field is the honest record of what the blob advertised).
@@ -318,6 +333,28 @@ pub struct FiHeap {
     /// [`HeapSegment::packed_descriptor`]).
     #[allow(dead_code)]
     key: u64,
+}
+
+/// The libfabric registration of the executable's data segment (in
+/// place — the memory belongs to the executable; this owns only the MR,
+/// whose `Drop` closes it).
+pub struct FiData {
+    #[allow(dead_code)]
+    mr: libfabric_rs::Mr<'static>,
+    local_base: u64,
+}
+
+impl HeapSegment for FiData {
+    fn local_base(&self) -> u64 {
+        self.local_base
+    }
+
+    fn packed_descriptor(&self) -> &[u8] {
+        // The 8-byte little-endian job-wide data key (identical on every
+        // PE, as the heap's).
+        static DESCRIPTOR: [u8; 8] = DATA_MR_KEY.to_le_bytes();
+        &DESCRIPTOR
+    }
 }
 
 impl HeapSegment for FiHeap {
@@ -473,12 +510,20 @@ impl FiTransport {
         self.capabilities
     }
 
-    /// The remote address a peer's heap is addressed with: the offset
-    /// itself — `mr_mode 0` (no `FI_MR_VIRT_ADDR`) takes `remote_addr`
-    /// as a 0-based offset into the registered region (probed on
-    /// 1.22.0 `tcp;ofi_rxm`; see the module docs).
-    fn heap_offset(offset: u64) -> u64 {
-        offset
+    /// The `(mr_key, remote_addr)` pair `target` is addressed with: the
+    /// target region's job-wide key and the offset itself — `mr_mode 0`
+    /// (no `FI_MR_VIRT_ADDR`) takes `remote_addr` as a 0-based offset
+    /// into the registered region (probed on 1.22.0 `tcp;ofi_rxm`; see
+    /// the module docs). The heap arm is first.
+    #[inline]
+    fn remote(peer: &FiPeerEndpoint, target: SymAddr) -> Result<(u64, u64)> {
+        let key = match target.segment() {
+            Segment::Heap => peer.key,
+            Segment::Data => peer.data_key.ok_or(Error::Usage(
+                "peer PE has no registered symmetric data segment",
+            ))?,
+        };
+        Ok((key, target.offset()))
     }
 
     /// Allocate a fresh per-op correlation context (a unique heap
@@ -620,6 +665,7 @@ impl FiTransport {
 
 impl Transport for FiTransport {
     type Heap = FiHeap;
+    type Data = FiData;
     type Ep = FiPeerEndpoint;
     type PutOp = FiPutOp;
     type GetOp = FiGetOp;
@@ -779,6 +825,7 @@ impl Transport for FiTransport {
         address: &[u8],
         heap_descriptor: &[u8],
         heap_base: u64,
+        data: Option<PeerSegment<'_>>,
     ) -> Result<Self::Ep> {
         if address.len() < 4 + 16 {
             return Err(Error::Internal("truncated libfabric bootstrap blob"));
@@ -809,6 +856,22 @@ impl Transport for FiTransport {
                 "peer's libfabric heap record disagrees with its bootstrap blob",
             ));
         }
+        // The data segment's record: the job-wide data key (the
+        // descriptor is its 8 little-endian bytes, like the heap's).
+        let data_key = match data {
+            Some(segment) => {
+                let key = <[u8; 8]>::try_from(segment.descriptor)
+                    .map(u64::from_le_bytes)
+                    .map_err(|_| Error::Internal("peer published an invalid data-segment key"))?;
+                if key != DATA_MR_KEY || segment.base == 0 {
+                    return Err(Error::Internal(
+                        "peer published an invalid data-segment record",
+                    ));
+                }
+                Some(key)
+            }
+            None => None,
+        };
         let fi_addr = self.av.insert(name).map_err(Error::from)?;
         if fi_addr == libfabric_rs::FI_ADDR_UNSPEC {
             return Err(Error::Internal("fi_av_insert rejected the peer address"));
@@ -816,6 +879,7 @@ impl Transport for FiTransport {
         Ok(FiPeerEndpoint {
             fi_addr,
             key,
+            data_key,
             heap_base,
         })
     }
@@ -892,6 +956,36 @@ impl Transport for FiTransport {
         })
     }
 
+    /// Register the executable's data segment in place with the job-wide
+    /// [`DATA_MR_KEY`] and the heap's access set; the provider must honor
+    /// the requested key (the same `mr_mode 0` assertion as the heap).
+    unsafe fn register_data(&self, base: *mut u8, len: usize) -> Result<Self::Data> {
+        if len == 0 {
+            return Err(Error::Usage("an empty data segment is not registered"));
+        }
+        // SAFETY: the caller guarantees `[base, base + len)` is mapped
+        // memory that outlives the registration; the shared view exists
+        // only for the registration call (libfabric records the iov),
+        // and remote writes land through the provider afterwards.
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(base.cast_const(), len) };
+        let attr = MrAttr::new(
+            MrAccess::READ | MrAccess::WRITE | MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE,
+        )
+        .requested_key(DATA_MR_KEY);
+        let mr = self.domain.mr_regattr(bytes, &attr).map_err(Error::from)?;
+        if mr.key() != DATA_MR_KEY {
+            return Err(Error::Internal(
+                "the libfabric provider did not honor the requested data-segment \
+                 MR key (FI_MR_PROV_KEY?); the job-wide-key addressing model needs \
+                 an mr_mode-0 provider",
+            ));
+        }
+        Ok(FiData {
+            mr,
+            local_base: base as u64,
+        })
+    }
+
     fn outstanding_requests(&self) -> Arc<OutstandingRequests> {
         Arc::clone(&self.outstanding)
     }
@@ -913,23 +1007,23 @@ impl Transport for FiTransport {
     /// Blocking put: `fi_write` + per-op correlation wait. The source
     /// borrow ends when the op completes (the provider has read its
     /// last byte when the completion is claimed).
-    fn put_blocking(&self, peer: &Self::Ep, data: &[u8], offset: u64) -> Result<()> {
+    fn put_blocking(&self, peer: &Self::Ep, data: &[u8], target: SymAddr) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        let remote = Self::heap_offset(offset);
         // SAFETY: the PE's owning thread runs this post (the
         // single-thread contract); `data` is a live readable borrow
         // that stays valid and untouched until the completion below
-        // is claimed (the wait consumes it); `remote`/`peer.key`
+        // is claimed (the wait consumes it); `remote`/`key`
         // address exactly the peer's registered symmetric heap — the
         // hot path bounds-checked the offset against the heap
         // geometry, and the peer registered [0, capacity) with remote
         // write access.
         unsafe {
             self.post_counted(
-                |ctx| self.ep.write(data, peer.fi_addr, remote, peer.key, ctx),
+                |ctx| self.ep.write(data, peer.fi_addr, remote, key, ctx),
                 ctx,
             )?
         };
@@ -945,21 +1039,16 @@ impl Transport for FiTransport {
     /// through a volatile copy — the provider wrote it by DMA, an
     /// FFI-clobber invisible to Rust's abstract machine (the same
     /// read-volatile discipline libfabric-rs's tests apply).
-    fn get_blocking(&self, peer: &Self::Ep, buf: &mut [u8], offset: u64) -> Result<()> {
+    fn get_blocking(&self, peer: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        let remote = Self::heap_offset(offset);
         // SAFETY: as `put_blocking`, with `buf` the live writable
         // borrow the provider fills lazily until the claimed
         // completion.
-        unsafe {
-            self.post_counted(
-                |ctx| self.ep.read(buf, peer.fi_addr, remote, peer.key, ctx),
-                ctx,
-            )?
-        };
+        unsafe { self.post_counted(|ctx| self.ep.read(buf, peer.fi_addr, remote, key, ctx), ctx)? };
         let outcome = self.wait_ctx(ctx);
         // SAFETY: one reclaim, as above.
         unsafe { Self::drop_ctx(ctx) };
@@ -981,7 +1070,7 @@ impl Transport for FiTransport {
     /// The returned handle owns the source buffer until completion
     /// (claimed by pointer identity); an empty `data` is never posted
     /// and hands back an already-complete handle.
-    fn put_nb(&self, peer: &Self::Ep, data: Vec<u8>, offset: u64) -> Result<Self::PutOp> {
+    fn put_nb(&self, peer: &Self::Ep, data: Vec<u8>, target: SymAddr) -> Result<Self::PutOp> {
         if data.is_empty() {
             return Ok(FiPutOp {
                 shared: Arc::clone(&self.shared),
@@ -990,14 +1079,14 @@ impl Transport for FiTransport {
                 completed: true,
             });
         }
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        let remote = Self::heap_offset(offset);
         // SAFETY: as `put_blocking`, with the buffer owned by the
         // returned handle at a stable heap address for as long as the
         // op may be in flight.
         unsafe {
             self.post_counted(
-                |ctx| self.ep.write(&data, peer.fi_addr, remote, peer.key, ctx),
+                |ctx| self.ep.write(&data, peer.fi_addr, remote, key, ctx),
                 ctx,
             )?;
         }
@@ -1013,7 +1102,7 @@ impl Transport for FiTransport {
     /// The handle owns the destination buffer and hands it back
     /// filled on the completing poll; a zero `len` is never posted and
     /// hands back an empty buffer.
-    fn get_nb(&self, peer: &Self::Ep, len: usize, offset: u64) -> Result<Self::GetOp> {
+    fn get_nb(&self, peer: &Self::Ep, len: usize, target: SymAddr) -> Result<Self::GetOp> {
         if len == 0 {
             return Ok(FiGetOp {
                 shared: Arc::clone(&self.shared),
@@ -1022,17 +1111,14 @@ impl Transport for FiTransport {
                 completed: true,
             });
         }
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
         let mut buffer = vec![0_u8; len];
-        let remote = Self::heap_offset(offset);
         // SAFETY: as `get_blocking`, with the buffer owned by the
         // returned handle.
         unsafe {
             self.post_counted(
-                |ctx| {
-                    self.ep
-                        .read(&mut buffer, peer.fi_addr, remote, peer.key, ctx)
-                },
+                |ctx| self.ep.read(&mut buffer, peer.fi_addr, remote, key, ctx),
                 ctx,
             )?;
         }
@@ -1078,10 +1164,10 @@ impl Transport for FiTransport {
         op: AmoOp,
         width: AmoWidth,
         operand: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<()> {
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        let remote = Self::heap_offset(offset);
         let atomic_op = Self::amo_op(op);
         let outcome = match width {
             AmoWidth::W32 => {
@@ -1089,20 +1175,14 @@ impl Transport for FiTransport {
                 // SAFETY: the owning thread posts (single-thread
                 // contract); `operands` is a live local read only by
                 // the provider until the claimed completion below;
-                // `remote`/`peer.key` address the peer's registered
+                // `remote`/`key` address the peer's registered
                 // heap; the (datatype, op) pair is provider-probed
                 // (asserted at construction through the caps hint —
                 // a rejected pair returns an error, never UB).
                 self.post_counted(
                     |ctx| unsafe {
-                        self.ep.atomic::<u32>(
-                            &operands,
-                            atomic_op,
-                            peer.fi_addr,
-                            remote,
-                            peer.key,
-                            ctx,
-                        )
+                        self.ep
+                            .atomic::<u32>(&operands, atomic_op, peer.fi_addr, remote, key, ctx)
                     },
                     ctx,
                 )
@@ -1113,14 +1193,8 @@ impl Transport for FiTransport {
                 // SAFETY: as the 32-bit arm.
                 self.post_counted(
                     |ctx| unsafe {
-                        self.ep.atomic::<u64>(
-                            &operands,
-                            atomic_op,
-                            peer.fi_addr,
-                            remote,
-                            peer.key,
-                            ctx,
-                        )
+                        self.ep
+                            .atomic::<u64>(&operands, atomic_op, peer.fi_addr, remote, key, ctx)
                     },
                     ctx,
                 )
@@ -1144,9 +1218,9 @@ impl Transport for FiTransport {
         op: AmoPostOp,
         width: AmoWidth,
         operand: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<()> {
-        let remote = Self::heap_offset(offset);
+        let (key, remote) = Self::remote(peer, target)?;
         let atomic_op = Self::amo_post_op(op);
         match width {
             AmoWidth::W32 => {
@@ -1163,7 +1237,7 @@ impl Transport for FiTransport {
                             atomic_op,
                             peer.fi_addr,
                             remote,
-                            peer.key,
+                            key,
                             std::ptr::null_mut(),
                         )
                     },
@@ -1180,7 +1254,7 @@ impl Transport for FiTransport {
                             atomic_op,
                             peer.fi_addr,
                             remote,
-                            peer.key,
+                            key,
                             std::ptr::null_mut(),
                         )
                     },
@@ -1199,10 +1273,10 @@ impl Transport for FiTransport {
         op: FetchAmoOp,
         width: AmoWidth,
         operand: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<u64> {
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        let remote = Self::heap_offset(offset);
         let fetch_op = match op {
             FetchAmoOp::Add => FetchAtomicOp::Add,
             FetchAmoOp::Xor => FetchAtomicOp::Bxor,
@@ -1223,7 +1297,7 @@ impl Transport for FiTransport {
                             fetch_op,
                             peer.fi_addr,
                             remote,
-                            peer.key,
+                            key,
                             ctx,
                         )
                     },
@@ -1246,7 +1320,7 @@ impl Transport for FiTransport {
                             fetch_op,
                             peer.fi_addr,
                             remote,
-                            peer.key,
+                            key,
                             ctx,
                         )
                     },
@@ -1271,10 +1345,10 @@ impl Transport for FiTransport {
         width: AmoWidth,
         expected: u64,
         replacement: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<u64> {
+        let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        let remote = Self::heap_offset(offset);
         let observed = match width {
             AmoWidth::W32 => {
                 let values = [replacement as u32];
@@ -1292,7 +1366,7 @@ impl Transport for FiTransport {
                             libfabric_rs::CompareAtomicOp::Cswap,
                             peer.fi_addr,
                             remote,
-                            peer.key,
+                            key,
                             ctx,
                         )
                     },
@@ -1316,7 +1390,7 @@ impl Transport for FiTransport {
                             libfabric_rs::CompareAtomicOp::Cswap,
                             peer.fi_addr,
                             remote,
-                            peer.key,
+                            key,
                             ctx,
                         )
                     },
@@ -1522,7 +1596,7 @@ mod tests {
         let descriptor = heap.packed_descriptor().to_vec();
         let base = heap.local_base();
         let peer = transport
-            .create_endpoint(&blob, &descriptor, base)
+            .create_endpoint(&blob, &descriptor, base, None)
             .expect("self endpoint from the packed blob");
         Loopback {
             transport,
@@ -1558,7 +1632,7 @@ mod tests {
         let base = lb.heap.local_base();
         let again = lb
             .transport
-            .create_endpoint(&blob, &descriptor, base)
+            .create_endpoint(&blob, &descriptor, base, None)
             .expect("second mapping");
         assert_ne!(again.fi_addr, libfabric_rs::FI_ADDR_UNSPEC);
     }
@@ -1571,12 +1645,12 @@ mod tests {
         let base = lb.heap.local_base();
         assert!(
             lb.transport
-                .create_endpoint(b"", &descriptor, base)
+                .create_endpoint(b"", &descriptor, base, None)
                 .is_err()
         );
         assert!(
             lb.transport
-                .create_endpoint(&[0; 5], &descriptor, base)
+                .create_endpoint(&[0; 5], &descriptor, base, None)
                 .is_err()
         );
         let mut blob = lb.transport.packed_address().expect("blob").to_vec();
@@ -1584,7 +1658,7 @@ mod tests {
         blob[0] = 0xFF;
         assert!(
             lb.transport
-                .create_endpoint(&blob, &descriptor, base)
+                .create_endpoint(&blob, &descriptor, base, None)
                 .is_err()
         );
     }
@@ -1602,11 +1676,11 @@ mod tests {
         // Blocking put/get roundtrip.
         let source: Vec<u8> = (0..64u8).collect();
         lb.transport
-            .put_blocking(&lb.peer, &source, 0)
+            .put_blocking(&lb.peer, &source, SymAddr::heap(0))
             .expect("loopback put");
         let mut observed = vec![0_u8; 64];
         lb.transport
-            .get_blocking(&lb.peer, &mut observed, 0)
+            .get_blocking(&lb.peer, &mut observed, SymAddr::heap(0))
             .expect("loopback get");
         assert_eq!(observed, source);
 
@@ -1615,22 +1689,34 @@ mod tests {
         unsafe { ((window + 16) as *mut u64).write(0) };
         unsafe { ((window + 24) as *mut u32).write(0) };
         lb.transport
-            .amo(&lb.peer, AmoOp::Add, AmoWidth::W64, 5, 16)
+            .amo(&lb.peer, AmoOp::Add, AmoWidth::W64, 5, SymAddr::heap(16))
             .expect("strict add64");
         lb.transport
-            .amo(&lb.peer, AmoOp::Xor, AmoWidth::W64, 0b11, 16)
+            .amo(&lb.peer, AmoOp::Xor, AmoWidth::W64, 0b11, SymAddr::heap(16))
             .expect("strict xor64");
         lb.transport
-            .amo(&lb.peer, AmoOp::Or, AmoWidth::W64, 0b100, 16)
+            .amo(&lb.peer, AmoOp::Or, AmoWidth::W64, 0b100, SymAddr::heap(16))
             .expect("strict or64");
         lb.transport
-            .amo(&lb.peer, AmoOp::And, AmoWidth::W64, !0b10, 16)
+            .amo(
+                &lb.peer,
+                AmoOp::And,
+                AmoWidth::W64,
+                !0b10,
+                SymAddr::heap(16),
+            )
             .expect("strict and64");
         let strict_cell = unsafe { std::ptr::read_volatile((window + 16) as *const u64) };
         assert_eq!(strict_cell, (((5u64 ^ 0b11) | 0b100) & !0b10));
         // Swap at 32-bit width.
         lb.transport
-            .amo(&lb.peer, AmoOp::Swap, AmoWidth::W32, 0xABCD, 24)
+            .amo(
+                &lb.peer,
+                AmoOp::Swap,
+                AmoWidth::W32,
+                0xABCD,
+                SymAddr::heap(24),
+            )
             .expect("strict swap32");
         let swapped = unsafe { std::ptr::read_volatile((window + 24) as *const u32) };
         assert_eq!(swapped, 0xABCD);
@@ -1638,25 +1724,43 @@ mod tests {
         // Fetch AMOs: the pre-operation value comes back.
         let old = lb
             .transport
-            .amo_fetch(&lb.peer, FetchAmoOp::Add, AmoWidth::W64, 10, 16)
+            .amo_fetch(
+                &lb.peer,
+                FetchAmoOp::Add,
+                AmoWidth::W64,
+                10,
+                SymAddr::heap(16),
+            )
             .expect("fetch add64");
         assert_eq!(old, strict_cell);
         let old = lb
             .transport
-            .amo_fetch(&lb.peer, FetchAmoOp::Xor, AmoWidth::W32, 0, 24)
+            .amo_fetch(
+                &lb.peer,
+                FetchAmoOp::Xor,
+                AmoWidth::W32,
+                0,
+                SymAddr::heap(24),
+            )
             .expect("fetch xor32");
         assert_eq!(old, 0xABCD);
         // Compare-and-swap: matched then mismatched.
         let old = lb
             .transport
-            .amo_cswap(&lb.peer, AmoWidth::W64, strict_cell + 10, 999, 16)
+            .amo_cswap(
+                &lb.peer,
+                AmoWidth::W64,
+                strict_cell + 10,
+                999,
+                SymAddr::heap(16),
+            )
             .expect("cswap64");
         assert_eq!(old, strict_cell + 10);
         let after = unsafe { std::ptr::read_volatile((window + 16) as *const u64) };
         assert_eq!(after, 999);
         let old = lb
             .transport
-            .amo_cswap(&lb.peer, AmoWidth::W64, 0xDEAD, 1, 16)
+            .amo_cswap(&lb.peer, AmoWidth::W64, 0xDEAD, 1, SymAddr::heap(16))
             .expect("mismatched cswap64");
         assert_eq!(old, 999);
         let after = unsafe { std::ptr::read_volatile((window + 16) as *const u64) };
@@ -1665,10 +1769,22 @@ mod tests {
         // Posted AMOs: complete at quiet (the counter wait).
         for _ in 0..64 {
             lb.transport
-                .amo_post(&lb.peer, AmoPostOp::Add, AmoWidth::W64, 1, 16)
+                .amo_post(
+                    &lb.peer,
+                    AmoPostOp::Add,
+                    AmoWidth::W64,
+                    1,
+                    SymAddr::heap(16),
+                )
                 .expect("post add64");
             lb.transport
-                .amo_post(&lb.peer, AmoPostOp::Xor, AmoWidth::W32, 0x55, 24)
+                .amo_post(
+                    &lb.peer,
+                    AmoPostOp::Xor,
+                    AmoWidth::W32,
+                    0x55,
+                    SymAddr::heap(24),
+                )
                 .expect("post xor32");
         }
         lb.transport
@@ -1691,7 +1807,7 @@ mod tests {
         let source: Vec<u8> = (0..128u8).collect();
         let mut put = lb
             .transport
-            .put_nb(&lb.peer, source.clone(), 512)
+            .put_nb(&lb.peer, source.clone(), SymAddr::heap(512))
             .expect("post nb put");
         let mut polls = 0;
         while !put.poll().expect("poll nb put") {
@@ -1702,7 +1818,7 @@ mod tests {
 
         let mut get = lb
             .transport
-            .get_nb(&lb.peer, source.len(), 512)
+            .get_nb(&lb.peer, source.len(), SymAddr::heap(512))
             .expect("post nb get");
         let observed = loop {
             match get.poll().expect("poll nb get") {
@@ -1718,12 +1834,12 @@ mod tests {
         // already-complete handles.
         let mut empty_put = lb
             .transport
-            .put_nb(&lb.peer, Vec::new(), 0)
+            .put_nb(&lb.peer, Vec::new(), SymAddr::heap(0))
             .expect("empty nb put");
         assert!(empty_put.poll().expect("empty put complete"));
         let mut empty_get = lb
             .transport
-            .get_nb(&lb.peer, 0, 0)
+            .get_nb(&lb.peer, 0, SymAddr::heap(0))
             .expect("zero-length nb get");
         let bytes = loop {
             match empty_get.poll().expect("zero-length get poll") {
@@ -1734,6 +1850,68 @@ mod tests {
         assert_eq!(bytes, Vec::<u8>::new());
         // The teardown ledger is empty: no request is live.
         assert_eq!(lb.transport.outstanding_requests().count(), 0);
+    }
+
+    /// The data-segment arm in process: a static registered in place
+    /// with the job-wide data key is reachable through `SymAddr::data`
+    /// on the same peer that serves the heap, the key travels as the
+    /// 8-byte descriptor, a malformed descriptor is refused, and a data
+    /// address on a peer without a data record is refused. Cross-process
+    /// reachability is the DVM tests' and the C example's job.
+    #[test]
+    fn loopback_rma_reaches_a_data_segment_registered_in_place() {
+        static mut SEGMENT: [u64; 64] = [0; 64];
+        let lb = loopback(64 * 1024);
+        let base = (&raw mut SEGMENT).cast::<u8>();
+        // SAFETY: a static is mapped, writable memory for the whole
+        // process, outliving the registration.
+        let data = unsafe {
+            lb.transport
+                .register_data(base, std::mem::size_of::<[u64; 64]>())
+        }
+        .expect("data registration");
+        assert_eq!(data.packed_descriptor(), DATA_MR_KEY.to_le_bytes());
+        let blob = lb.transport.packed_address().expect("blob").to_vec();
+        let heap_descriptor = lb.heap.packed_descriptor().to_vec();
+        let segment = PeerSegment {
+            descriptor: data.packed_descriptor(),
+            base: data.local_base(),
+        };
+        let peer = lb
+            .transport
+            .create_endpoint(&blob, &heap_descriptor, lb.heap.local_base(), Some(segment))
+            .expect("peer with a data segment");
+        assert_eq!(peer.data_key, Some(DATA_MR_KEY));
+
+        let source: Vec<u8> = (1..=32).collect();
+        lb.transport
+            .put_blocking(&peer, &source, SymAddr::data(64))
+            .expect("put into the data segment");
+        // SAFETY: inside SEGMENT; volatile reads observe the provider's write.
+        let landed: Vec<u8> = (0..32)
+            .map(|i| unsafe { std::ptr::read_volatile(base.add(64 + i)) })
+            .collect();
+        assert_eq!(landed, source);
+        let mut back = vec![0_u8; 32];
+        lb.transport
+            .get_blocking(&peer, &mut back, SymAddr::data(64))
+            .expect("get from the data segment");
+        assert_eq!(back, source);
+
+        let bad = PeerSegment {
+            descriptor: &[1, 2, 3],
+            base: data.local_base(),
+        };
+        assert!(
+            lb.transport
+                .create_endpoint(&blob, &heap_descriptor, lb.heap.local_base(), Some(bad))
+                .is_err()
+        );
+        assert!(matches!(
+            lb.transport.put_blocking(&lb.peer, &[1], SymAddr::data(0)),
+            Err(Error::Usage(_))
+        ));
+        drop(data);
     }
 
     /// `register_heap` refuses the UCX-only allocation mode with a

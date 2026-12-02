@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Static and global C variables are symmetric data objects (#69,
+  §Memory Model).** `init` registers the main executable's `.data` +
+  `.bss`, located with `dl_iterate_phdr` (writable `PT_LOAD` minus RELRO,
+  page-aligned; DSOs are excluded). It is registered in place with UCX
+  (`ucp_mem_map` without `ALLOCATE`) or libfabric (`fi_mr_regattr`, its own
+  job-wide key), and its base, size and rkey are exchanged next to the
+  heap's. A data-segment size mismatch between PEs is a fatal `init` error.
+  The new core resolver `addr::resolve` (heap first, one range check; then
+  the data segment) replaces the C shim's heap-only `heap_offset`. It
+  translates a local address to an `addr::SymAddr` (region + offset).
+  BREAKING (core): RMA/AMO routines and the transport data plane now take
+  `impl Into<SymAddr>` / `SymAddr`; a `usize` still means a heap offset.
+  New C example `static_data.c`, plus `tests-c/data_segment_checks.c` +
+  `tools/data_segment_checks.sh` and the `tests-c/putmem_rate.c`
+  microbenchmark.
+
 - **Post-merge review follow-ups (#63; grok-4.7 reviews of #60/#62).**
   - **`shmem_global_exit` now terminates every PE cleanly.** `init`
     registers a PMIx notification handler for a private exit-event code

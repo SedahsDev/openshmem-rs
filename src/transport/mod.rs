@@ -38,14 +38,17 @@
 //!
 //! ## Addressing contract
 //!
-//! Every data-plane method takes the symmetric-heap byte **offset** (the
-//! distance from the peer's heap base), not a raw virtual address: how a
-//! peer's heap is addressed is backend-owned. UCX translates
-//! `offset` into the peer's virtual address (`heap_base + offset` — the
-//! rkey the exchange carried refers to that registration); libfabric
-//! addresses `(fi_addr, mr_key, offset)` with the offset taken directly
+//! Every data-plane method takes a [`SymAddr`] — a symmetric region (the
+//! heap or the executable's data segment, [`crate::addr::Segment`]) plus
+//! the byte **offset** from that region's base on the peer — not a raw
+//! virtual address: how a peer's region is addressed is backend-owned.
+//! UCX translates the offset into the peer's virtual address
+//! (`region_base + offset`, with the rkey the exchange carried for that
+//! region's registration); libfabric addresses
+//! `(fi_addr, region_mr_key, offset)` with the offset taken directly
 //! (probed `tcp;ofi_rxm` mr_mode 0: no `FI_MR_VIRT_ADDR`, the requested
-//! key is honored).
+//! key is honored — the heap and the data segment register different
+//! job-wide keys).
 //!
 //! ## Threading contract (the consumer's)
 //!
@@ -76,6 +79,7 @@ mod private {
 
 use std::sync::Arc;
 
+use crate::addr::SymAddr;
 use crate::error::Result;
 use crate::symheap::AllocMode;
 
@@ -153,22 +157,33 @@ pub(crate) trait WorkerProgress {
     fn progress(&self);
 }
 
-/// The registered symmetric-heap segment a backend keeps for this PE's
-/// process lifetime.
+/// A registered symmetric region a backend keeps for this PE's process
+/// lifetime: the symmetric heap ([`Transport::Heap`]) or the executable's
+/// data segment ([`Transport::Data`]).
 ///
-/// The allocator metadata ([`crate::symheap::SymHeap`]) lives above
-/// this; the segment is the registration itself — the local base and
-/// the opaque descriptor the bootstrap publishes to peers
-/// (`shmem.heap.rkey`). Teardown is the backend's `Drop`.
+/// The heap's allocator metadata ([`crate::symheap::SymHeap`]) lives
+/// above this; the segment is the registration itself — the local base
+/// and the opaque descriptor the bootstrap publishes to peers
+/// (`shmem.heap.rkey` / `shmem.data.rkey`). Teardown is the backend's
+/// `Drop`.
 pub(crate) trait HeapSegment {
-    /// This PE's local heap base (the write pointer symmetric offsets
-    /// are measured from).
+    /// This PE's local region base (the address symmetric offsets are
+    /// measured from).
     fn local_base(&self) -> u64;
-    /// The opaque remote-access descriptor peers address this heap
+    /// The opaque remote-access descriptor peers address this region
     /// through: UCX packs its framed rkey; libfabric publishes the
     /// 8-byte little-endian memory-region key (the same key every PE
-    /// registered, so the descriptor is identical job-wide).
+    /// registered for that region, so the descriptor is identical
+    /// job-wide).
     fn packed_descriptor(&self) -> &[u8];
+}
+
+/// A peer's exchanged record for one registered region: its descriptor
+/// (the peer's [`HeapSegment::packed_descriptor`]) and its base.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerSegment<'a> {
+    pub(crate) descriptor: &'a [u8],
+    pub(crate) base: u64,
 }
 
 /// A posted, ownership-transferring non-blocking put (the handle behind
@@ -223,6 +238,9 @@ pub(crate) trait GetOpHandle {
 pub(crate) trait Transport: private::Sealed {
     /// This PE's registered symmetric-heap segment.
     type Heap: HeapSegment;
+    /// This PE's registered data segment (the executable's `.data` +
+    /// `.bss`, registered in place; see [`crate::dataseg`]).
+    type Data: HeapSegment;
     /// One fully-addressed peer connection: the endpoint/peer handle plus
     /// everything the backend needs to reach that peer's heap.
     type Ep;
@@ -252,20 +270,34 @@ pub(crate) trait Transport: private::Sealed {
 
     /// Connect a peer from its exchanged bootstrap records: the address
     /// blob (that PE's [`Self::packed_address`]) plus the heap
-    /// descriptor and base the exchange publishes separately. The
-    /// returned endpoint is fully addressed: every data-plane method
-    /// below needs only it and a heap offset.
+    /// descriptor and base the exchange publishes separately, and the
+    /// peer's data-segment record (`None` when the job's data segment is
+    /// empty). The returned endpoint is fully addressed: every data-plane
+    /// method below needs only it and a [`SymAddr`].
     fn create_endpoint(
         &self,
         address: &[u8],
         heap_descriptor: &[u8],
         heap_base: u64,
+        data: Option<PeerSegment<'_>>,
     ) -> Result<Self::Ep>;
 
     /// Register this PE's symmetric heap: `size` bytes, obtained per
     /// `mode` (a backend may refuse a mode it cannot serve —
     /// libfabric serves [`AllocMode::Private`] only).
     fn register_heap(&self, size: usize, mode: AllocMode) -> Result<Self::Heap>;
+
+    /// Register `len` bytes of existing memory at `base` — the
+    /// executable's data segment — in place for remote access (UCX
+    /// `ucp_mem_map` without `UCP_MEM_MAP_ALLOCATE`; libfabric
+    /// `fi_mr_regattr` with the data segment's job-wide key).
+    ///
+    /// # Safety
+    ///
+    /// `[base, base + len)` must be mapped, writable memory that stays
+    /// mapped for as long as the returned registration lives (the
+    /// executable's segment lives for the whole process).
+    unsafe fn register_data(&self, base: *mut u8, len: usize) -> Result<Self::Data>;
 
     /// The backend's outstanding-nb-request teardown ledger.
     ///
@@ -291,16 +323,16 @@ pub(crate) trait Transport: private::Sealed {
     where
         F: FnOnce(&Self::Worker) -> T;
 
-    /// Blocking put of `data` into the peer's symmetric heap at byte
-    /// `offset`.
+    /// Blocking put of `data` into the peer's symmetric region at
+    /// `target`.
     ///
     /// Completes the transfer before returning (the backend's blocking
     /// window: the source borrow ends at return).
-    fn put_blocking(&self, ep: &Self::Ep, data: &[u8], offset: u64) -> Result<()>;
+    fn put_blocking(&self, ep: &Self::Ep, data: &[u8], target: SymAddr) -> Result<()>;
 
-    /// Blocking get of `buf.len()` bytes from the peer's symmetric heap
-    /// at byte `offset`; the bytes are in `buf` when this returns.
-    fn get_blocking(&self, ep: &Self::Ep, buf: &mut [u8], offset: u64) -> Result<()>;
+    /// Blocking get of `buf.len()` bytes from the peer's symmetric
+    /// region at `target`; the bytes are in `buf` when this returns.
+    fn get_blocking(&self, ep: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<()>;
 
     /// Post an ownership-transferring non-blocking put on `ep`.
     ///
@@ -308,14 +340,14 @@ pub(crate) trait Transport: private::Sealed {
     /// backend completes it asynchronously. An empty `data` must not be
     /// posted (the caller short-circuits, mirroring `putmem`'s empty
     /// no-op).
-    fn put_nb(&self, ep: &Self::Ep, data: Vec<u8>, offset: u64) -> Result<Self::PutOp>;
+    fn put_nb(&self, ep: &Self::Ep, data: Vec<u8>, target: SymAddr) -> Result<Self::PutOp>;
 
     /// Post an ownership-transferring non-blocking get on `ep`.
     ///
     /// The returned handle owns the destination buffer and hands it
     /// back filled on the completing poll. A zero `len` must not be
     /// posted (the caller short-circuits, mirroring `getmem`).
-    fn get_nb(&self, ep: &Self::Ep, len: usize, offset: u64) -> Result<Self::GetOp>;
+    fn get_nb(&self, ep: &Self::Ep, len: usize, target: SymAddr) -> Result<Self::GetOp>;
 
     /// Complete every outstanding operation this PE has posted
     /// (completion, not ordering: posted puts and AMOs are remotely
@@ -351,7 +383,7 @@ pub(crate) trait Transport: private::Sealed {
         op: AmoOp,
         width: AmoWidth,
         operand: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<()>;
 
     /// Post AMO with SHMEM semantics: completion is deferred to the next
@@ -364,7 +396,7 @@ pub(crate) trait Transport: private::Sealed {
         op: AmoPostOp,
         width: AmoWidth,
         operand: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<()>;
 
     /// Fetching AMO: apply the operand, return the pre-operation value
@@ -376,7 +408,7 @@ pub(crate) trait Transport: private::Sealed {
         op: FetchAmoOp,
         width: AmoWidth,
         operand: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<u64>;
 
     /// Compare-and-swap: replace the remote value with `replacement`
@@ -387,7 +419,7 @@ pub(crate) trait Transport: private::Sealed {
         width: AmoWidth,
         expected: u64,
         replacement: u64,
-        offset: u64,
+        target: SymAddr,
     ) -> Result<u64>;
 
     /// Pre-teardown at `finalize`: complete every outstanding operation

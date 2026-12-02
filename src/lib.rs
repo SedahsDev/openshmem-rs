@@ -145,9 +145,11 @@ compile_error!(
      progress thread with the default `ucx` transport"
 );
 
+pub mod addr;
 pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
+pub mod dataseg;
 #[cfg(feature = "device")]
 pub mod device;
 pub mod error;

@@ -129,9 +129,34 @@ The audit fails on any of these:
   finalizes if the program never calls `shmem_finalize`, as the 1.3 notes
   require. The handler is skipped during a `shmem_global_exit` — this
   PE's or a peer's (the exit-event handler sets the same flag).
-- **Symmetric objects.** Phase 0 handles symmetric **heap** objects only.
-  Static and global C data, which 1.3 also makes symmetric, comes with the
-  core address resolver (#53).
+- **Symmetric objects (§Memory Model).** Both kinds of C symmetric data
+  object work: `shmem_malloc` data and **global and static variables**
+  (`.data` and `.bss`, file- and function-scope `static` included). At
+  `shmem_init` the library registers the executable's writable data
+  segment with the transport and exchanges its base, size and remote key
+  next to the heap's. Every pointer-addressed routine resolves its
+  symmetric argument through one core function (`openshmem::addr::resolve`):
+  symmetric heap first, data segment second. Limits:
+  - **Shared libraries (DSOs) are excluded.** 1.3 says symmetric global and
+    static objects "must not be defined in a DSO", so only the main
+    executable's segment is registered. A variable defined in a shared
+    library (or on the stack, in thread-local storage, or in `malloc`
+    memory) is not symmetric; passing one is a fatal error.
+  - **Same-executable assumption.** A variable has the same data-segment
+    offset on every PE only when every PE runs the same executable. If two
+    PEs register data segments of different sizes, `shmem_init` fails on
+    every PE. Two different executables whose segments happen to be the same
+    size cannot be told apart, so MPMD launches must not rely on static
+    data.
+  - `const` objects live in read-only data and are not symmetric.
+  - The segment is registered in place, never UCX-allocated. Under
+    `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`, static data is therefore reachable
+    only where a private registration is reachable: RDMA, or cma on one
+    host.
+
+  `tools/data_segment_checks.sh` (with `tests-c/data_segment_checks.c`)
+  demonstrates both failure contracts: an MPMD job whose executables differ
+  in segment size, and a put to a stack address.
 - **`shmem_barrier_all`** currently runs quiet, then a non-blocking PMIx
   fence over the whole job while the waiting thread keeps driving
   transport progress, so peers' RMA into this PE still completes. This is the transport-independent interim barrier.
