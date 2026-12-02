@@ -45,8 +45,9 @@
  *    the first effect (fails on default-build UCX tcp, passes with the
  *    progress-thread build).
  *
- * Prints "locks: OK" from PE 0 on success; any failure prints a line and
- * exits nonzero. Does NOT prove anything about a transport the run does not
+ * Prints "locks: OK" from PE 0 only when no PE saw an error (every PE's
+ * count is gathered on PE 0 first); any failure prints a line and exits
+ * nonzero. Does NOT prove anything about a transport the run does not
  * use, or FCFS for arrivals closer together than the stagger (the core's
  * model test covers arbitrary interleavings of the protocol). */
 #define _POSIX_C_SOURCE 200809L
@@ -66,6 +67,7 @@ long counters[2];           /* used on PE 0: [0] for lock A, [1] for lock C */
 unsigned char block[2][PAYLOAD]; /* used on the last PE */
 long order[MAX_PES];        /* used on PE 0 */
 long order_len;             /* used on PE 0 */
+long pe_errors[MAX_PES];    /* used on PE 0: every PE's error count */
 
 static int errors;
 
@@ -208,6 +210,10 @@ int main(void) {
         return 1;
     }
     long *lock_c = shmem_malloc(sizeof *lock_c);
+    if (lock_c == NULL) {
+        fprintf(stderr, "locks: PE %d: shmem_malloc returned NULL\n", me);
+        shmem_global_exit(1);
+    }
     *lock_c = 0;
     shmem_barrier_all();
 
@@ -216,8 +222,20 @@ int main(void) {
     fcfs(me, npes, 0);
     fcfs(me, npes, 1);
 
+    /* Gather every PE's error count on PE 0, so "locks: OK" covers all PEs. */
+    long mine = errors;
+    shmem_putmem(&pe_errors[me], &mine, sizeof mine, 0);
+    shmem_barrier_all(); /* completes the puts (§shmem_barrier_all) */
+    long total = 0;
+    if (me == 0) {
+        for (int pe = 0; pe < npes; pe++) total += pe_errors[pe];
+        if (total == 0)
+            printf("locks: OK (np%d)\n", npes);
+        else
+            fprintf(stderr, "locks: FAILED (%ld errors across PEs)\n", total);
+    }
+
     shmem_free(lock_c);
-    if (me == 0 && errors == 0) printf("locks: OK (np%d)\n", npes);
     shmem_finalize();
-    return errors ? 1 : 0;
+    return errors || total ? 1 : 0;
 }

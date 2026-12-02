@@ -21,7 +21,7 @@
 //! | Bytes | Word | Meaningful on | Contents |
 //! |---|---|---|---|
 //! | `[0, 4)` | **tail** | the home PE ([`HOME_PE`], PE 0) only | `0` = no holder and no waiter; otherwise `pe + 1` of the PE that arrived last |
-//! | `[4, 8)` | **node** | every PE (its own copy) | bit 31 = `SIGNAL` (the predecessor has handed the lock to this PE); bits 0..31 = `next`, `pe + 1` of this PE's successor in the queue, `0` = none yet |
+//! | `[4, 8)` | **node** | every PE (its own copy) | bit 31 = `SIGNAL` (the predecessor has handed the lock to this PE); bits 0..=30 = `next`, `pe + 1` of this PE's successor in the queue, `0` = none yet |
 //!
 //! A zero-initialized `long` is the empty, unlocked state on every PE,
 //! which is exactly the initialization the specification mandates (no
@@ -146,6 +146,30 @@
 //! in the specification; a release of a lock nobody holds is reported as
 //! [`Error::Usage`], the other misuses may hang. Every call happens on the
 //! PE's owning thread (the crate's SHMEM_THREAD_SINGLE contract).
+//!
+//! ## Errors: the lock survives only those raised before its first AMO
+//!
+//! An `Err` from [`set_lock`], [`clear_lock`] or [`test_lock`] is one of:
+//!
+//! - **Raised before any lock-word AMO**: [`Error::NotInitialized`] and the
+//!   [`Error::Usage`] checks of the lock address and job size. No lock
+//!   word was touched; the lock is as it was before the call. The same
+//!   holds for [`clear_lock`]'s "not set" [`Error::Usage`] (its cswap found
+//!   the tail `0` and replaced nothing) and for an error from its `quiet`,
+//!   which comes before the releasing cswap: this PE still holds the lock,
+//!   and whether its critical-region stores completed is unknown.
+//! - **A transport error from a lock AMO** (the tail swap or cswap, a link
+//!   or hand-over `or`, a clearing `xor`): the lock is left in an
+//!   unspecified state and nothing repairs it. A failed tail AMO may still
+//!   have been applied, so this PE may be queued, or even hold the lock,
+//!   without knowing it; its predecessor may wait forever in release for
+//!   a link that never comes, and every later arrival queues behind a PE
+//!   that will never hand over. The MCS queue has no abort step that could
+//!   unlink a PE, and a retry arrives a second time. Such a lock must not
+//!   be used again by any PE, and the error should end the job. The C API
+//!   does exactly that: every lock routine passes its result to the shim's
+//!   `check`, which terminates the job on any error
+//!   (`shmem::init::global_exit(1)`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -333,8 +357,10 @@ impl LockWords for TransportWords {
 ///
 /// [`Error::NotInitialized`] outside `init`..`finalize`;
 /// [`Error::Usage`] for a lock outside the registered regions, a
-/// misaligned lock, or a job too large for the encoding; transport errors
-/// from the AMOs.
+/// misaligned lock, or a job too large for the encoding (all raised before
+/// any AMO; the lock is untouched); transport errors from the AMOs, after
+/// which the lock is unusable and must not be retried by any PE (module
+/// docs, "Errors").
 pub fn set_lock(lock: impl Into<SymAddr>) -> Result<()> {
     acquire(&mut TransportWords::new(lock.into())?)
 }
@@ -350,7 +376,9 @@ pub fn set_lock(lock: impl Into<SymAddr>) -> Result<()> {
 ///
 /// # Errors
 ///
-/// As [`set_lock`], plus [`Error::Usage`] when the lock is not set at all.
+/// As [`set_lock`], plus [`Error::Usage`] when the lock is not set at all
+/// (nothing changed). An error from the quiet comes before the release, so
+/// this PE still holds the lock.
 pub fn clear_lock(lock: impl Into<SymAddr>) -> Result<()> {
     let mut words = TransportWords::new(lock.into())?;
     crate::rma::quiet()?;
@@ -365,7 +393,8 @@ pub fn clear_lock(lock: impl Into<SymAddr>) -> Result<()> {
 ///
 /// # Errors
 ///
-/// As [`set_lock`].
+/// As [`set_lock`]: after a transport error from the cswap, this PE may
+/// hold the lock without knowing it, so the lock is unusable.
 pub fn test_lock(lock: impl Into<SymAddr>) -> Result<bool> {
     try_acquire(&mut TransportWords::new(lock.into())?)
 }

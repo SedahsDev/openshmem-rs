@@ -230,6 +230,13 @@ The audit fails on any of these:
   argument. The `long` must be zero on every PE before first use and be
   touched only by the lock routines (§shmem_lock); every lock is homed on
   PE 0. `shmem_clear_lock` quiets before it releases; waits drive progress.
+  FCFS order is the order in which PE 0's transport applies the arrival
+  AMOs. On transports without passive-target progress (UCX `tcp`,
+  libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
+  applies them only at its next call, so that order can differ from
+  wall-clock call order; the `progress-thread` build closes the gap on UCX.
+  A transport error inside a lock routine terminates the job (the lock
+  state could not be repaired).
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 
