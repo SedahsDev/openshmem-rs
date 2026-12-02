@@ -1268,15 +1268,15 @@ mod tests {
             expected
         );
         let whole = crate::symheap::malloc(expected).expect("whole-heap allocation");
-        assert!(matches!(
+        assert_eq!(
             crate::symheap::malloc(crate::symheap::HEAP_ALIGNMENT),
-            Err(Error::Usage(_))
-        ));
+            Err(Error::HeapExhausted)
+        );
         crate::symheap::free(whole).expect("free");
-        assert!(matches!(
+        assert_eq!(
             crate::symheap::malloc(expected + crate::symheap::HEAP_ALIGNMENT),
-            Err(Error::Usage(_))
-        ));
+            Err(Error::HeapExhausted)
+        );
         finalize().expect("PMIx finalize");
     }
 
