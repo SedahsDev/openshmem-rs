@@ -400,6 +400,12 @@ pub struct SymHeap {
     /// congruent (see [`Self::agree_base_congruence`]). Alignments up to
     /// this value yield the same offset on every PE.
     base_congruence: usize,
+    /// Bytes registered past [`Self::capacity`] for library-internal
+    /// symmetric state (a multiple of [`HEAP_ALIGNMENT`]; 0 = none). The
+    /// allocator never hands them out and [`Self::capacity`] excludes
+    /// them, so the user-visible heap stays exactly the requested size
+    /// (see [`Self::with_reserve`]).
+    reserved: usize,
 }
 
 // SAFETY: After construction, the backend segment is dormant until
@@ -455,6 +461,29 @@ impl SymHeap {
     /// check.
     #[allow(private_bounds)]
     pub fn with_mode(transport: &Backend, size: usize, mode: AllocMode) -> Result<Self> {
+        Self::with_reserve(transport, size, mode, 0)
+    }
+
+    /// [`Self::with_mode`] plus `reserve` bytes (rounded up to
+    /// [`HEAP_ALIGNMENT`]) registered right after the allocatable
+    /// capacity, for library-internal symmetric state such as the native
+    /// barrier engine's counter block (#75).
+    ///
+    /// The reserved range starts at offset [`Self::reserved_offset`] (=
+    /// [`Self::capacity`], identical on every PE because the capacity is)
+    /// and is covered by the same backend registration and remote key as
+    /// the heap, so peers reach it with ordinary heap-relative AMOs. It
+    /// is outside the allocator's free list and outside [`Self::capacity`]
+    /// (hence outside the published geometry the address resolver checks),
+    /// so a user allocation can never alias it and the user-visible heap
+    /// keeps exactly the size `SMA_SYMMETRIC_SIZE` requested.
+    #[allow(private_bounds)]
+    pub(crate) fn with_reserve(
+        transport: &Backend,
+        size: usize,
+        mode: AllocMode,
+        reserve: usize,
+    ) -> Result<Self> {
         if size < HEAP_ALIGNMENT {
             return Err(Error::Usage("symmetric heap is too small"));
         }
@@ -465,7 +494,14 @@ impl SymHeap {
         let capacity = units
             .checked_mul(HEAP_ALIGNMENT)
             .ok_or(Error::Usage("symmetric heap size overflow"))?;
-        let segment = transport.register_heap(size, mode)?;
+        let reserved = reserve
+            .checked_next_multiple_of(HEAP_ALIGNMENT)
+            .ok_or(Error::Usage("symmetric heap size overflow"))?;
+        let registered = capacity
+            .checked_add(reserved)
+            .filter(|&registered| registered <= MAX_SYMMETRIC_SIZE)
+            .ok_or(Error::Usage("symmetric heap size overflow"))?;
+        let segment = transport.register_heap(registered, mode)?;
         Ok(Self {
             local_base: segment.local_base(),
             capacity,
@@ -479,8 +515,20 @@ impl SymHeap {
             // every backend's base is HEAP_ALIGNMENT-aligned, so all bases
             // are congruent modulo it.
             base_congruence: HEAP_ALIGNMENT,
+            reserved,
             segment,
         })
+    }
+
+    /// Heap offset of the internal reserved range ([`Self::with_reserve`]):
+    /// the first byte past the allocatable capacity.
+    pub(crate) fn reserved_offset(&self) -> usize {
+        self.capacity
+    }
+
+    /// Length in bytes of the internal reserved range (0 = none).
+    pub(crate) fn reserved_len(&self) -> usize {
+        self.reserved
     }
 
     /// Record the job-wide heap-base congruence from every PE's heap base
@@ -1231,6 +1279,24 @@ mod tests {
         // SAFETY: as in `fill`.
         (0..len)
             .all(|i| unsafe { (ptr.0 as *const u8).add(i).read() } == seed.wrapping_add(i as u8))
+    }
+
+    /// The internal reserve (#75's barrier block) is registered past the
+    /// capacity and never allocatable: the user still gets every requested
+    /// byte (#68), and the reserved range starts at the capacity.
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn reserve_is_outside_the_allocatable_capacity() {
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        let mut heap = SymHeap::with_reserve(&transport, 128, AllocMode::Private, 24).unwrap();
+        assert_eq!(heap.capacity(), 128);
+        assert_eq!(heap.reserved_offset(), 128);
+        assert_eq!(heap.reserved_len(), 32, "rounded to HEAP_ALIGNMENT");
+        let whole = heap.malloc(128).expect("the whole requested size");
+        assert_eq!(whole.offset_from(heap.local_base()).unwrap(), 0);
+        assert_eq!(heap.malloc(HEAP_ALIGNMENT), Err(Error::HeapExhausted));
+        let plain = SymHeap::with_mode(&transport, 128, AllocMode::Private).unwrap();
+        assert_eq!(plain.reserved_len(), 0);
     }
 
     #[cfg(feature = "ucx")]

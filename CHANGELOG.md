@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Native active-set barrier engine (#75).** New `barrier` module:
+  `barrier::barrier(PE_start, logPE_stride, PE_size)` and
+  `barrier::barrier_all()` — quiet, then a dissemination barrier whose
+  signals are transport AMO adds into per-PE-pair sequence counters held
+  in one internal symmetric block reserved at `init` (registered right
+  past the user-visible heap capacity, so `SMA_SYMMETRIC_SIZE` bytes stay
+  allocatable; one `u64` per sender PE on every PE, i.e. `n_pes * 8`
+  bytes per PE). No PMIx, no UCC; every wait drives one
+  transport progress round per poll. The C API exports `shmem_barrier` (`pSync`
+  accepted, never touched) and switches `shmem_barrier_all` and the
+  implicit barriers of `shmem_malloc`/`shmem_free` and (#70)
+  `shmem_realloc`/`shmem_align` to the engine;
+  `init::barrier_all_oob` remains only as `finalize`'s opening barrier.
+  New example `examples/barrier_active_set.c`; `dvm_smoke.sh` now fails
+  `global_exit` if any survivor reports passing the barrier PE 0 never
+  entered.
 - **`shmem_realloc` / `shmem_align` (+ deprecated `shrealloc` /
   `shmemalign`) and the symmetric-allocator determinism contract (#70).**
   The core heap gains `SymHeap::realloc` (shrink in place, grow in place

@@ -172,10 +172,15 @@ The audit fails on any of these:
 - **Symmetric objects.** Phase 0 handles symmetric **heap** objects only.
   Static and global C data, which 1.3 also makes symmetric, comes with the
   core address resolver (#53).
-- **`shmem_barrier_all`** currently runs quiet, then a non-blocking PMIx
-  fence over the whole job while the waiting thread keeps driving
-  transport progress, so peers' RMA into this PE still completes. This is the transport-independent interim barrier.
-  The native collectives engine (#56) will replace it.
+- **`shmem_barrier` / `shmem_barrier_all`** (and the implicit barrier of
+  `shmem_malloc`/`shmem_free`/`shmem_realloc`/`shmem_align`) run the core's native active-set barrier
+  (#75): quiet, then a dissemination barrier built from transport AMOs
+  only, whose waits drive one transport progress round per poll. Its
+  sequence state is internal (one symmetric block reserved at init), so
+  `pSync` is accepted but never read or written, and needs no
+  alternation between consecutive or overlapping-set barriers. No barrier
+  uses PMIx any more; PMIx remains for init, finalize and the
+  `shmem_global_exit` event below.
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a

@@ -149,6 +149,9 @@ pub(crate) struct HotContext {
     pub(crate) heap_base: u64,
     /// The registered heap capacity in bytes (immutable geometry).
     pub(crate) heap_capacity: usize,
+    /// The native barrier engine's state (#75): the offset of its
+    /// reserved symmetric counter block and this PE's consumed counts.
+    pub(crate) barrier: crate::barrier::SyncState,
 }
 
 /// The published [`HotContext`] snapshot: null = not initialized / torn down.
@@ -349,7 +352,22 @@ pub fn init() -> Result<()> {
             return Err(error);
         }
     };
-    let mut heap = match SymHeap::with_mode(&transport, heap_config.size, heap_config.mode) {
+    // The heap registers the native barrier engine's counter block (#75)
+    // past the user-visible capacity, so the user still gets exactly the
+    // requested `SMA_SYMMETRIC_SIZE` bytes (#68).
+    let barrier_bytes = match crate::barrier::SyncState::block_bytes(size) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
+    let mut heap = match SymHeap::with_reserve(
+        &transport,
+        heap_config.size,
+        heap_config.mode,
+        barrier_bytes,
+    ) {
         Ok(heap) => heap,
         Err(error) => {
             let _ = client.disconnect(None);
@@ -373,6 +391,18 @@ pub fn init() -> Result<()> {
             ));
         }
     }
+    // The native barrier engine's counter block (#75): the heap's reserved
+    // range right past its capacity — the same offset on every PE, never
+    // handed out by the allocator — zeroed here, before the handshake
+    // publishes the heap, so no peer can reach it first (see
+    // `barrier::SyncState::reserve`).
+    let barrier = match crate::barrier::SyncState::reserve(&heap, size) {
+        Ok(barrier) => barrier,
+        Err(error) => {
+            let _ = client.disconnect(None);
+            return Err(error);
+        }
+    };
 
     let bootstrap = match handshake(&client, &transport, &heap, size) {
         Ok(bootstrap) => bootstrap,
@@ -481,6 +511,7 @@ pub fn init() -> Result<()> {
         collectives: state.collectives.clone(),
         heap_base: state.heap.local_base(),
         heap_capacity: state.heap.capacity(),
+        barrier,
     };
     publish_hot(hot);
     crate::env::debug(format_args!("init: complete"));
@@ -521,11 +552,13 @@ pub fn is_initialized() -> bool {
 /// complete, and a thread blocked inside PMIx would strand it — UCX tcp
 /// hung and libfabric left puts unapplied with the blocking fence (#59).
 ///
-/// It is the transport-independent INTERIM barrier the C API uses until
-/// the native active-set collectives engine lands (#56): correct on every
-/// backend, but a PMIx round-trip, so it is not a fast path. It does not
-/// give passive progress to a PE that is computing outside the library
-/// (still #59).
+/// Since #75 it is no longer the application barrier — `shmem_barrier_all`
+/// and the allocation routines run the native engine
+/// ([`crate::barrier::barrier_all`]). It remains [`finalize`]'s opening
+/// barrier: a PMIx round-trip (not a fast path) whose partial-success
+/// error, when a peer has aborted, latches the dying flag (see
+/// `fence_nb_wait`). It does not give passive progress to a PE that is
+/// computing outside the library (still #59).
 ///
 /// The PMIx client proc is read under the lifecycle mutex; the wait loop
 /// runs without it (single-thread contract — there is no contender).
