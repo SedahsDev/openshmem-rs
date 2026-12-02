@@ -4,9 +4,9 @@
 //! Every routine here performs the implicit `shmem_barrier_all` before
 //! returning (§shmem_malloc: "Each of these routines call the
 //! shmem_barrier_all routine before returning"), through the same
-//! interim engine `shmem_malloc` uses (`barrier_all_oob`, until the native
-//! barrier of #75). The barrier runs on every path — NULL results
-//! included — so every PE participates.
+//! native engine `shmem_malloc` uses (`shmem::barrier::barrier_all`,
+//! #75). The barrier runs on every path — NULL results included — so
+//! every PE participates.
 //!
 //! NULL symmetry rests on the core allocator's determinism contract (see
 //! the `openshmem::symheap` module docs): given identical call sequences on
@@ -49,7 +49,7 @@ fn realloc_impl(routine: &str, ptr: *mut c_void, size: usize) -> *mut c_void {
         routine,
         shmem::symheap::realloc(SymPtr::from_addr(ptr as usize), size),
     );
-    check(routine, shmem::init::barrier_all_oob());
+    check(routine, shmem::barrier::barrier_all());
     result
 }
 
@@ -65,7 +65,7 @@ fn align_impl(routine: &str, alignment: usize, size: usize) -> *mut c_void {
     } else {
         allocation(routine, shmem::symheap::align(alignment, size))
     };
-    check(routine, shmem::init::barrier_all_oob());
+    check(routine, shmem::barrier::barrier_all());
     ptr
 }
 

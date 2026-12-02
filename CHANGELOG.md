@@ -17,7 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `n_pes * 8` bytes per PE). No PMIx, no UCC; every wait drives one
   transport progress round per poll. The C API exports `shmem_barrier` (`pSync`
   accepted, never touched) and switches `shmem_barrier_all` and the
-  `shmem_malloc`/`shmem_free` implicit barriers to the engine;
+  implicit barriers of `shmem_malloc`/`shmem_free` and (#70)
+  `shmem_realloc`/`shmem_align` to the engine;
   `init::barrier_all_oob` remains only as `finalize`'s opening barrier.
   New example `examples/barrier_active_set.c`; `dvm_smoke.sh` now fails
   `global_exit` if any survivor reports passing the barrier PE 0 never

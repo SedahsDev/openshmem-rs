@@ -173,7 +173,7 @@ The audit fails on any of these:
   Static and global C data, which 1.3 also makes symmetric, comes with the
   core address resolver (#53).
 - **`shmem_barrier` / `shmem_barrier_all`** (and the implicit barrier of
-  `shmem_malloc`/`shmem_free`) run the core's native active-set barrier
+  `shmem_malloc`/`shmem_free`/`shmem_realloc`/`shmem_align`) run the core's native active-set barrier
   (#75): quiet, then a dissemination barrier built from transport AMOs
   only, whose waits drive one transport progress round per poll. Its
   sequence state is internal (one symmetric block reserved at init), so
