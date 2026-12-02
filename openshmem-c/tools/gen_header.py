@@ -13,8 +13,25 @@ link error, never a silent stub.
 
 Per the spec (Language Bindings and Conformance) shmem.h carries only the
 interfaces and constant names the specification defines; implementation
-extensions live in shmemx.h. Implementation-internal helper macros use the
-reserved `_OSHRS_` prefix.
+extensions live in shmemx.h. The one implementation-internal helper pair
+(`_OSHRS_COMPLEXF`/`_OSHRS_COMPLEXD`, reserved `_OSHRS_` prefix) is
+`#undef`'d right after the prototypes that use it, so the only non-spec
+macro left in a user's translation unit is the include guard.
+tools/header_namespace.py checks that property; tools/header_matrix.py
+compiles the header under every supported language mode.
+
+<complex.h> is NOT included: it would define `complex` and `I` in every
+including translation unit, and shmem.h may only add spec names. C99 and
+later spell the complex reduction types `float _Complex` / `double
+_Complex` without it; a program that wants the `complex` spelling includes
+<complex.h> itself (the types are identical). C++ maps the types to
+`std::complex<float>` / `std::complex<double>` via <complex>, whose names
+live in namespace std.
+
+<stdint.h> IS included (project decision, 2026-12-02): the spec's own
+example programs (alltoall, alltoalls) use int64_t with only <shmem.h>
+included. The names it adds are C-standard library names, not OpenSHMEM
+names; tools/header_namespace.py treats <stdint.h> as part of the baseline.
 """
 
 import json
@@ -57,6 +74,26 @@ DEPRECATED_ALIASES = [
 
 PARAM_RE = re.compile(r"\((.*)\)")
 
+# The helper macros c_proto() routes the complex types through; render()
+# #undefs each one after the prototypes.
+COMPLEX_HELPERS = [
+    ("_OSHRS_COMPLEXF", "std::complex<float>", "float _Complex"),
+    ("_OSHRS_COMPLEXD", "std::complex<double>", "double _Complex"),
+]
+
+
+def check_constants(api):
+    """The constant NAMES come from the spec inventory; only their values
+    are chosen here. Fail if the two drift apart."""
+    spec = {c["name"] for c in api["constants"]}
+    ours = {k for k, _ in CONSTANTS} | set(CMP)
+    if spec != ours:
+        sys.exit("gen_header.py constants differ from spec/shmem13-api.json: missing %s, extra %s"
+                 % (sorted(spec - ours), sorted(ours - spec)))
+    stray = sorted(set(DEPRECATED_ALIASES) - spec)
+    if stray:
+        sys.exit("deprecated _SHMEM_ aliases for non-spec constants: %s" % stray)
+
 
 def c_proto(proto):
     # C++ has no `float complex`; route both through an internal macro that
@@ -93,15 +130,24 @@ def render(api):
     w("#define OPENSHMEM_RS_SHMEM_H")
     w("")
     w("#include <stddef.h>")
+    w("#include <stdint.h>")
     w("")
+    w("/*")
+    w(" * Complex reduction types. <complex.h> is deliberately not included: it")
+    w(" * would define `complex` and `I` in the including program. C99+ spells")
+    w(" * the types `float _Complex` / `double _Complex` without it (include")
+    w(" * <complex.h> yourself for the `float complex` spelling; the types are")
+    w(" * the same). C++ uses std::complex, which is layout-compatible and only")
+    w(" * crosses the ABI by pointer. The helpers are #undef'd after the")
+    w(" * prototypes.")
+    w(" */")
     w("#ifdef __cplusplus")
     w("#include <complex>")
-    w("#define _OSHRS_COMPLEXF std::complex<float>")
-    w("#define _OSHRS_COMPLEXD std::complex<double>")
+    for name, cxx, _ in COMPLEX_HELPERS:
+        w("#define %s %s" % (name, cxx))
     w("#else")
-    w("#include <complex.h>")
-    w("#define _OSHRS_COMPLEXF float _Complex")
-    w("#define _OSHRS_COMPLEXD double _Complex")
+    for name, _, c in COMPLEX_HELPERS:
+        w("#define %s %s" % (name, c))
     w("#endif")
     w("")
     w("/* Library constants (library_constants.tex). */")
@@ -131,6 +177,9 @@ def render(api):
     w("} /* extern \"C\" */")
     w("#endif")
     w("")
+    for name, _, _ in COMPLEX_HELPERS:
+        w("#undef %s" % name)
+    w("")
     w("/* C11 type-generic interfaces (C11synopsis blocks). */")
     w("#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L")
     for g in api["generics"]:
@@ -147,6 +196,7 @@ def render(api):
 
 def main():
     api = json.load(open(API))
+    check_constants(api)
     text = render(api)
     if "--check" in sys.argv[1:]:
         current = open(OUT).read() if os.path.exists(OUT) else ""

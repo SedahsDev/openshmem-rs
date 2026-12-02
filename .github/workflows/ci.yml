@@ -123,21 +123,31 @@ jobs:
 
       # ── C API (openshmem-c, #52) ──
       # The header is generated from the committed v1.3 inventory and
-      # must be up to date; it must compile as C99, C11 (incl. the
-      # _Generic interfaces) and C++11; the library's exports must match
-      # the inventory minus spec/expected-missing.txt exactly; and every
-      # example must compile AND link through oshcc (DVM runs are a
-      # local gate — the runner has no PMIx server).
+      # must be up to date; it may expose only spec names (#67) and must
+      # compile header-only under C99, C11, C17 and C++11 with gcc and
+      # clang; the library's exports must match the inventory minus
+      # spec/expected-missing.txt exactly; and every example must compile
+      # AND link through oshcc (DVM runs are a local gate — the runner
+      # has no PMIx server).
       - name: "C API: shmem.h up to date"
         run: python3 openshmem-c/tools/gen_header.py --check
-      - name: "C API: shmem.h compiles (C99, C11, C++11)"
+      # Language Bindings and Conformance: identifiers visible after
+      # #include <shmem.h>, minus a libc baseline, must be spec names
+      # (+ the include guard). --self-test first proves the check fails
+      # on seeded leaks, so a check that silently passes everything
+      # cannot go green.
+      - name: "C API: shmem.h namespace check (gcc, clang)"
         shell: bash -eo pipefail {0}
         run: |
-          printf '#include <shmem.h>\n#include <shmemx.h>\nint main(void){return 0;}\n' > /tmp/hc.c
-          cp /tmp/hc.c /tmp/hc.cpp
-          cc -std=c99 -Wall -Wextra -Werror -pedantic -Iopenshmem-c/include -fsyntax-only /tmp/hc.c
-          cc -std=c11 -Wall -Wextra -Werror -pedantic -Iopenshmem-c/include -fsyntax-only /tmp/hc.c
-          c++ -std=c++11 -Wall -Wextra -Werror -Iopenshmem-c/include -fsyntax-only /tmp/hc.cpp
+          python3 openshmem-c/tools/header_namespace.py --self-test
+          python3 openshmem-c/tools/header_namespace.py
+          CC=clang CXX=clang++ python3 openshmem-c/tools/header_namespace.py
+      - name: "C API: shmem.h compile matrix (C99, C11, C17, C++11; gcc, clang)"
+        shell: bash -eo pipefail {0}
+        run: |
+          python3 openshmem-c/tools/header_matrix.py --self-test
+          python3 openshmem-c/tools/header_matrix.py
+          CC=clang CXX=clang++ python3 openshmem-c/tools/header_matrix.py
       - name: "C API: clippy (openshmem-c)"
         run: cargo clippy -p openshmem-c --all-targets -- -D warnings
       - name: "C API: build libopenshmem (release)"
