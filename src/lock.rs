@@ -590,9 +590,11 @@ mod tests {
     /// Every third round of each PE uses try-acquire (retrying until it
     /// succeeds) instead of acquire. The critical section checks the
     /// holder slot, records the acquisition, and increments the
-    /// unsynchronized counter. Returns the number of queue hand-overs, or
-    /// the violation; a wait that outlives the run's deadline is reported
-    /// as one (a lost wakeup).
+    /// unsynchronized counter. All threads start their rounds together
+    /// (a start barrier), so the run is contended even where thread spawn
+    /// is slow relative to a round. Returns the number of queue
+    /// hand-overs, or the violation; a wait that outlives the run's
+    /// deadline is reported as one (a lost wakeup).
     fn model_run(
         n_pes: usize,
         iterations: u64,
@@ -605,10 +607,13 @@ mod tests {
             Variant::SkipWait => Duration::from_secs(5),
         };
         let deadline = Instant::now() + budget;
+        let start = Arc::new(std::sync::Barrier::new(n_pes));
         let threads: Vec<_> = (0..n_pes)
             .map(|pe| {
                 let model = Arc::clone(&model);
+                let start = Arc::clone(&start);
                 std::thread::spawn(move || {
+                    start.wait();
                     let mut words = ModelWords {
                         model: Arc::clone(&model),
                         me: pe as u32 + 1,
@@ -699,7 +704,10 @@ mod tests {
     /// lost wakeup (every run finishes before its deadline) and clean
     /// reuse (all words zero at the end), for 1..=6 PEs. Also asserts the
     /// multi-PE runs actually queued (hand-overs happened), so the checks
-    /// are not vacuously passed by uncontended acquisitions.
+    /// are not vacuously passed by uncontended acquisitions: if the 4
+    /// base seeds of an np queued nowhere (seen once on a 2-vCPU CI
+    /// runner at np3 before the start barrier), up to 60 more seeds run,
+    /// every one under the same checks, until one queues.
     ///
     /// What it does NOT prove: anything about the transport (each model
     /// AMO is a mutex-protected step; the real AMOs' atomicity is the
@@ -708,13 +716,18 @@ mod tests {
     fn model_queue_lock_is_exclusive_fcfs_and_resets() {
         for n_pes in 1..=6 {
             let mut handovers = 0;
-            for seed in 0..4 {
+            let mut runs = 0;
+            for seed in 0..64 {
+                if seed >= 4 && (n_pes == 1 || handovers > 0) {
+                    break;
+                }
                 match model_run(n_pes, 150, seed * 7 + n_pes as u64, Variant::Real) {
                     Ok(count) => handovers += count,
                     Err(violation) => panic!("np{n_pes} seed {seed}: {violation}"),
                 }
+                runs += 1;
             }
-            eprintln!("model np{n_pes}: {handovers} queue hand-overs in 4 runs");
+            eprintln!("model np{n_pes}: {handovers} queue hand-overs in {runs} runs");
             if n_pes > 1 {
                 assert!(handovers > 0, "np{n_pes}: no run ever queued");
             }
