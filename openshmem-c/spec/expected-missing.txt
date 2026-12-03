@@ -61,9 +61,6 @@ shmem_short_iput
 shmem_short_put_nbi
 
 # --- #55 AMOs, wait, locks
-shmem_clear_lock
-shmem_set_lock
-shmem_test_lock
 
 # --- #56 collectives
 shmem_alltoall32

@@ -236,6 +236,25 @@ The audit fails on any of these:
   Whether a peer's ivar-sized put can be observed half-applied depends on
   the writer's transport: see the core `sync` module docs (§shmem_wait
   implementation notes).
+- **`shmem_set_lock` / `shmem_clear_lock` / `shmem_test_lock`** are an
+  FCFS MCS queue lock kept entirely inside the user's symmetric `long`
+  (bytes 0-3: the queue tail, used on PE 0 only; bytes 4-7: each PE's own
+  successor link and hand-over bit), updated only by transport AMOs —
+  see the core `lock` module docs for the encoding and the correctness
+  argument. The `long` must be zero on every PE before first use and be
+  touched only by the lock routines (§shmem_lock); every lock is homed on
+  PE 0. `shmem_clear_lock` quiets before it releases; waits drive progress.
+  FCFS order is the order in which PE 0's transport applies the arrival
+  AMOs. On transports without passive-target progress (UCX `tcp`,
+  libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
+  applies them only at its next call, so that order can differ from
+  wall-clock call order; the `progress-thread` build closes the gap on UCX.
+  Known gap on UCX (#102): a call whose own AMO UCX completes immediately
+  (e.g. PE 0's `shmem_test_lock` on a lock it homes) runs no progress round
+  today, so PE 0 spinning on `shmem_test_lock` can starve the other PEs'
+  lock calls (without `progress-thread`).
+  A transport error inside a lock routine terminates the job (the lock
+  state could not be repaired).
 - **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30
   1.3 routines) always go through the transport, self-targeted ones
   included: no CPU-atomic fast path on the local copy (#72). `int` is a

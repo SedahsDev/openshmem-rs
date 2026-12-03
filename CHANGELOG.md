@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **FCFS distributed locks (#79, §shmem_lock).** New core module `lock`:
+  `lock::set_lock` / `clear_lock` / `test_lock` on a symmetric 8-byte
+  object, and the C exports `shmem_set_lock`, `shmem_clear_lock`,
+  `shmem_test_lock` (symbol audit +3; `shmem_lock_example` now passes).
+  The algorithm is an MCS queue lock whose whole state lives in the user's
+  zero-initialized `long`: a 32-bit queue tail in PE 0's copy and a 32-bit
+  successor link + hand-over bit in each PE's own copy, updated only by
+  strict transport AMOs (decision #72), waits on `sync::progress_until`.
+  `clear_lock` quiets before releasing. The module docs carry the
+  encoding and the mutual-exclusion / FCFS / no-lost-wakeup argument; a
+  threaded model test runs the protocol functions themselves (with a
+  negative control), plus the DVM test
+  `lock::tests::dvm_lock_counter_stress_and_test_lock` (counter stress,
+  test_lock, and a posted-AMO check that catches a release without the
+  quiet) and the C example `examples/locks.c` (counter + payload stress,
+  test_lock, staggered FCFS order in both directions).
 - **`shmem_ptr`, `shmem_addr_accessible`, `shmem_pe_accessible` with
   same-executable (MPMD) semantics (#76).** `init` now exchanges an
   executable identity (new `exeid` module: the main program's GNU build ID,

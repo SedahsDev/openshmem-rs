@@ -49,9 +49,11 @@
 //!   between polls,
 //! - the point-to-point waits ([`sync::wait_until`], [`sync::wait`]) run
 //!   one transport progress round per poll through the shared
-//!   [`sync::progress_until`] loop, and
+//!   [`sync::progress_until`] loop,
 //! - the native barrier engine ([`barrier`]) drives one backend progress
-//!   round per poll of its wait loop.
+//!   round per poll of its wait loop, and
+//! - the FCFS lock waits ([`lock::set_lock`], [`lock::clear_lock`]) run
+//!   on [`sync::progress_until`].
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
 //!
@@ -167,6 +169,7 @@ pub mod env;
 pub mod error;
 pub mod exeid;
 pub mod init;
+pub mod lock;
 #[cfg(feature = "progress-thread")]
 mod progress;
 pub mod rma;

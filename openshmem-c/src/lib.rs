@@ -38,6 +38,7 @@ use shmem::error::Error;
 mod access;
 mod amo;
 mod coll;
+mod lock;
 mod memory;
 mod rma;
 mod wait;
