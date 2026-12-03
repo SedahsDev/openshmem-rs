@@ -27,15 +27,27 @@
 //!
 //! [`resolve`] reports such an address as [`Error::Usage`].
 //!
-//! ## The same-executable assumption
+//! ## Same-executable symmetry (#76)
 //!
-//! The data-segment offset of a global variable is the same on every PE
-//! only when every PE runs the same executable (SPMD). The bootstrap
-//! checks that every PE registered a data segment of the same size and
-//! fails initialization otherwise, but it cannot prove two different
-//! executables with equal-sized segments lay their variables out
-//! identically. MPMD jobs must therefore run one executable on every PE
-//! for static/global symmetric data to be meaningful.
+//! The data-segment offset of a global variable is the same on two PEs
+//! only when they run the same executable: static objects are symmetric
+//! "between processes running from the same executable file", heap
+//! objects "across the same or different executable files"
+//! (§shmem_addr_accessible). The bootstrap exchanges each PE's
+//! [`crate::exeid::ExecutableId`] and records per peer whether it matches
+//! this PE's. Under an MPMD launch a peer running a different executable
+//! is reachable for symmetric-heap addresses only: [`pe_accessible`]
+//! reports it as 0 (§shmem_pe_accessible), [`addr_accessible`] reports a
+//! data-segment address on it as 0, and RMA/AMO to a data-segment address
+//! on it fail with [`Error::Usage`] (see `crate::rma`). What the identity
+//! does and does not detect is listed in [`crate::exeid`].
+//!
+//! ## Query routines
+//!
+//! [`pe_accessible`], [`addr_accessible`] and [`local_pointer`] back the C
+//! `shmem_pe_accessible`, `shmem_addr_accessible` and `shmem_ptr`. They
+//! are queries: an address that is not symmetric or a PE that is not in
+//! the job yields `false` / `None`, never an error.
 
 use crate::error::{Error, Result};
 
@@ -52,12 +64,15 @@ pub enum Segment {
 /// A symmetric address: a region plus the byte offset from that region's
 /// base.
 ///
-/// The same `SymAddr` denotes the corresponding object on every PE.
+/// A heap `SymAddr` denotes the corresponding object on every PE of the
+/// job. A data-segment `SymAddr` denotes it only on PEs running this
+/// PE's executable (§shmem_addr_accessible; see the module docs): on any
+/// other PE the offset is meaningless, and [`crate::rma`] refuses it.
 /// Heap addresses can be built directly from an offset ([`Self::heap`], or
 /// the `From<usize>` conversion every heap-offset caller of [`crate::rma`]
 /// uses); data-segment addresses come only from [`resolve`], which checks
-/// them against this PE's registered segment (every PE registered the same
-/// size — the bootstrap enforces it).
+/// them against this PE's registered segment (PEs of one executable
+/// registered the same size — the bootstrap enforces it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymAddr {
     segment: Segment,
@@ -107,8 +122,10 @@ impl From<usize> for SymAddr {
     }
 }
 
-/// Resolve the local address range `[addr, addr + len)` to the symmetric
-/// address of the corresponding object on every PE.
+/// Resolve the local address range `[addr, addr + len)` to its symmetric
+/// address: for a heap range, the corresponding object on every PE; for a
+/// data-segment range, the corresponding object on the PEs running this
+/// executable only (see [`SymAddr`]).
 ///
 /// The symmetric heap is checked first with one range check against the
 /// snapshot's immutable heap geometry (the hot path for `shmem_malloc`
@@ -122,24 +139,111 @@ impl From<usize> for SymAddr {
 #[inline]
 pub fn resolve(addr: usize, len: usize) -> Result<SymAddr> {
     crate::init::with_hot(|hot| {
-        locate(
-            addr,
-            len,
-            Region {
-                base: hot.heap_base as usize,
-                size: hot.heap_capacity,
-            },
-            Region {
-                base: hot.data_base as usize,
-                size: hot.data_size,
-            },
-        )
-        .ok_or(Error::Usage(
+        locate_in(hot, addr, len).ok_or(Error::Usage(
             "address range is not a symmetric data object: it lies in neither \
              the symmetric heap nor the executable's data segment (objects in \
              shared libraries, on the stack, or in private heap memory are not \
              symmetric — OpenSHMEM 1.3 Memory Model)",
         ))
+    })
+}
+
+/// [`locate`] against this PE's registered regions in the hot snapshot.
+#[inline(always)]
+fn locate_in(hot: &crate::init::HotContext, addr: usize, len: usize) -> Option<SymAddr> {
+    locate(
+        addr,
+        len,
+        Region {
+            base: hot.heap_base as usize,
+            size: hot.heap_capacity,
+        },
+        Region {
+            base: hot.data_base as usize,
+            size: hot.data_size,
+        },
+    )
+}
+
+/// Whether an address in `segment` is accessible on a peer, given
+/// whether that peer runs this PE's executable: heap objects always,
+/// data-segment (static) objects only within one executable
+/// (§shmem_addr_accessible). The one rule both [`addr_accessible`] and the
+/// RMA/AMO guard in `crate::rma` apply.
+#[inline(always)]
+pub(crate) fn segment_accessible(segment: Segment, same_executable: bool) -> bool {
+    segment == Segment::Heap || same_executable
+}
+
+/// The peer-connection flag for `pe`, or `None` when `pe` is not in the
+/// job.
+#[inline]
+fn same_executable(hot: &crate::init::HotContext, pe: usize) -> Option<bool> {
+    hot.peers
+        .get(pe)
+        .and_then(Option::as_ref)
+        .map(|peer| peer.same_executable)
+}
+
+/// §shmem_pe_accessible: `true` iff `pe` is in the job and runs the same
+/// executable as this PE (always `true` for this PE itself).
+///
+/// Every PE in the job has a connected endpoint after the bootstrap (init
+/// fails otherwise), so "in the job" is also "reachable". The executable
+/// comparison is [`crate::exeid::ExecutableId`] equality, with the
+/// detection limits that module lists.
+///
+/// Snapshot read, no lock. Returns [`Error::NotInitialized`] before
+/// [`crate::init::init`] and after [`crate::init::finalize`].
+pub fn pe_accessible(pe: usize) -> Result<bool> {
+    crate::init::with_hot(|hot| Ok(same_executable(hot, pe) == Some(true)))
+}
+
+/// §shmem_addr_accessible: `true` iff the byte at local address `addr`
+/// lies in a symmetric region ([`resolve`]: the heap, or the executable's
+/// data segment) AND `pe` is in the job AND that region is accessible on
+/// `pe` ([`crate::addr`] module docs: a data-segment address only when
+/// `pe` runs this executable).
+///
+/// The routine has no length argument, so only the byte at `addr` is
+/// checked. A non-symmetric address (stack, private heap, a DSO's data,
+/// NULL) is `false`, not an error.
+///
+/// Snapshot read, no lock. Returns [`Error::NotInitialized`] before
+/// [`crate::init::init`] and after [`crate::init::finalize`].
+pub fn addr_accessible(addr: usize, pe: usize) -> Result<bool> {
+    crate::init::with_hot(|hot| {
+        Ok(match (same_executable(hot, pe), locate_in(hot, addr, 1)) {
+            (Some(same), Some(target)) => segment_accessible(target.segment(), same),
+            _ => false,
+        })
+    })
+}
+
+/// §shmem_ptr: the local address through which ordinary loads and stores
+/// reach the symmetric object at local address `addr` on PE `pe`, or
+/// `None` when there is none.
+///
+/// - `pe` is this PE and the byte at `addr` is symmetric ([`resolve`]):
+///   `Some(addr)` — the object itself.
+/// - `pe` is a peer: `None`. Neither backend maps a peer's registered
+///   regions into this process (UCX `ucp_rkey_ptr` mapping of
+///   shared-memory-backed heaps is a follow-up), and §shmem_ptr requires
+///   NULL whenever load/store access is not available.
+/// - `addr` not symmetric, or `pe` not in the job: `None` (a query, never
+///   an error).
+///
+/// The returned address is this PE's own object, so nothing is mapped or
+/// needs releasing at finalize.
+///
+/// Snapshot read, no lock. Returns [`Error::NotInitialized`] before
+/// [`crate::init::init`] and after [`crate::init::finalize`].
+pub fn local_pointer(addr: usize, pe: usize) -> Result<Option<usize>> {
+    crate::init::with_hot(|hot| {
+        if pe != hot.rank as usize {
+            return Ok(None);
+        }
+        Ok(locate_in(hot, addr, 1).map(|_| addr))
     })
 }
 
@@ -223,6 +327,8 @@ mod tests {
         assert_eq!(locate(0x10_0008, usize::MAX, HEAP, DATA), None);
         // An address far below the base wraps to a huge offset.
         assert_eq!(locate(0, 8, HEAP, DATA), None);
+        // The top of the address space: `addr + len` is never computed.
+        assert_eq!(locate(usize::MAX, 1, HEAP, DATA), None);
     }
 
     #[test]
@@ -244,6 +350,27 @@ mod tests {
     #[test]
     fn resolve_fails_before_init() {
         assert!(matches!(resolve(0x1000, 8), Err(Error::NotInitialized)));
+    }
+
+    #[test]
+    fn heap_is_accessible_across_executables_static_data_only_within_one() {
+        assert!(segment_accessible(Segment::Heap, true));
+        assert!(segment_accessible(Segment::Heap, false));
+        assert!(segment_accessible(Segment::Data, true));
+        assert!(!segment_accessible(Segment::Data, false));
+    }
+
+    #[test]
+    fn queries_fail_before_init() {
+        assert!(matches!(pe_accessible(0), Err(Error::NotInitialized)));
+        assert!(matches!(
+            addr_accessible(0x1000, 0),
+            Err(Error::NotInitialized)
+        ));
+        assert!(matches!(
+            local_pointer(0x1000, 0),
+            Err(Error::NotInitialized)
+        ));
     }
 }
 
@@ -336,6 +463,58 @@ mod dvm_tests {
         if pe == 0 {
             let total = (n * (n + 1) / 2) as u64;
             assert_eq!(read_static(counter_ptr, 1), vec![total], "AMO sum");
+        }
+        crate::init::barrier_all_oob().expect("exit barrier");
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// Run under a PMIx DVM with at least 2 PEs, SPMD (one executable).
+    /// Asserts the query answers of [`pe_accessible`], [`addr_accessible`]
+    /// and [`local_pointer`] for every PE of the job: every PE (this one
+    /// included) runs the same executable, so every in-range PE is
+    /// accessible and out-of-range PE numbers are not; a heap block and a
+    /// `.data` static are accessible on every PE, a stack array and address
+    /// 0 on none; `local_pointer` returns the object itself for this PE and
+    /// `None` for every peer and for non-symmetric addresses. What it does
+    /// NOT prove: the different-executable answers (MPMD; covered by
+    /// `openshmem-c/tools/data_segment_checks.sh`).
+    #[test]
+    #[ignore = "requires a PMIx DVM with at least 2 PEs"]
+    fn dvm_access_queries_spmd() {
+        crate::init::init().expect("PMIx init");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        let data = (&raw mut IN_DATA) as usize;
+        let heap = crate::symheap::malloc(64).expect("heap block").as_addr();
+        let on_stack = [0_u64; 4];
+        let stack = on_stack.as_ptr() as usize;
+        for other in 0..n {
+            assert!(pe_accessible(other).expect("query"), "PE {other}");
+            assert!(
+                addr_accessible(data, other).expect("query"),
+                "static on {other}"
+            );
+            assert!(
+                addr_accessible(heap, other).expect("query"),
+                "heap on {other}"
+            );
+            assert!(
+                !addr_accessible(stack, other).expect("query"),
+                "stack on {other}"
+            );
+            assert!(
+                !addr_accessible(0, other).expect("query"),
+                "NULL on {other}"
+            );
+            let expected = |addr| (other == pe).then_some(addr);
+            assert_eq!(local_pointer(heap, other).expect("query"), expected(heap));
+            assert_eq!(local_pointer(data, other).expect("query"), expected(data));
+            assert_eq!(local_pointer(stack, other).expect("query"), None);
+        }
+        for out_of_range in [n, n + 1, usize::MAX] {
+            assert!(!pe_accessible(out_of_range).expect("query"));
+            assert!(!addr_accessible(heap, out_of_range).expect("query"));
+            assert_eq!(local_pointer(heap, out_of_range).expect("query"), None);
         }
         crate::init::barrier_all_oob().expect("exit barrier");
         crate::init::finalize().expect("PMIx finalize");

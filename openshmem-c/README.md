@@ -182,12 +182,18 @@ The audit fails on any of these:
     executable's segment is registered. A variable defined in a shared
     library (or on the stack, in thread-local storage, or in `malloc`
     memory) is not symmetric; passing one is a fatal error.
-  - **Same-executable assumption.** A variable has the same data-segment
-    offset on every PE only when every PE runs the same executable. If two
-    PEs register data segments of different sizes, `shmem_init` fails on
-    every PE. Two different executables whose segments happen to be the same
-    size cannot be told apart, so MPMD launches must not rely on static
-    data.
+  - **Same-executable rule (#76).** A variable has the same data-segment
+    offset on two PEs only when they run the same executable; 1.3 makes
+    static objects symmetric only "between processes running from the same
+    executable file" (§shmem_addr_accessible). `shmem_init` exchanges an
+    executable identity: the main program's GNU build ID, or, without one, a
+    hash of `/proc/self/exe`. In an MPMD job a PE running a different
+    executable is reachable for symmetric-heap data only:
+    `shmem_pe_accessible` returns 0 for it, `shmem_addr_accessible` returns
+    0 for a static object on it, and an RMA or AMO to a static object on it
+    is a fatal error. Byte-identical copies of one executable count as the
+    same executable. Two different files that share a build ID (for
+    example one edited by a tool that keeps the note) are not detected.
   - `const` objects live in read-only data and are not symmetric.
   - The segment is registered in place, never UCX-allocated. Under
     `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`, static data is therefore reachable
@@ -195,8 +201,16 @@ The audit fails on any of these:
     host.
 
   `tools/data_segment_checks.sh` (with `tests-c/data_segment_checks.c`)
-  demonstrates both failure contracts: an MPMD job whose executables differ
-  in segment size, and a put to a stack address.
+  checks these in MPMD jobs (same executable, different executables with
+  different and with equal segment sizes, and a three-context mix), plus
+  the two fatal contracts: a put to a static object on a different
+  executable, and a put to a stack address.
+- **`shmem_ptr`** returns `dest` itself for the calling PE (when `dest` is
+  symmetric) and NULL for every other PE: neither backend maps a peer's
+  symmetric memory into the process yet, and §shmem_ptr requires NULL
+  when load/store access is not available. `shmem_addr_accessible` and
+  `shmem_ptr` are queries: a non-symmetric address or an out-of-range PE
+  gives 0 / NULL, not an error.
 - **`shmem_barrier` / `shmem_barrier_all`** (and the implicit barrier of
   `shmem_malloc`/`shmem_free`/`shmem_realloc`/`shmem_align`) run the core's native active-set barrier
   (#75): quiet, then a dissemination barrier built from transport AMOs
@@ -237,6 +251,17 @@ The audit fails on any of these:
   wall-clock call order; the `progress-thread` build closes the gap on UCX.
   A transport error inside a lock routine terminates the job (the lock
   state could not be repaired).
+- **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30
+  1.3 routines) always go through the transport, self-targeted ones
+  included: no CPU-atomic fast path on the local copy (#72). `int` is a
+  32-bit AMO, `long`/`long long` 64-bit; `float`/`double` swap/fetch/set
+  move the IEEE bit pattern unchanged (NaN payloads, `-0.0`).
+  `shmem_*_fetch` is an atomic fetch-add of 0. `shmem_*_add`/`_inc` may
+  return before the update is visible and are complete at `shmem_quiet` /
+  `shmem_barrier[_all]`; `shmem_*_set` is a strict swap that returns after
+  the backend's per-operation completion (the transports' posted-AMO
+  surfaces have no store opcode). `dest`
+  must be a naturally aligned symmetric object (heap or global/static).
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 
