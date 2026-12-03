@@ -249,6 +249,10 @@ The audit fails on any of these:
   libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
   applies them only at its next call, so that order can differ from
   wall-clock call order; the `progress-thread` build closes the gap on UCX.
+  Known gap (#102): a call whose own AMO completes immediately (e.g. PE 0's
+  `shmem_test_lock` on a lock it homes) runs no progress round today, so
+  PE 0 spinning on `shmem_test_lock` can starve the other PEs' lock calls
+  (without `progress-thread`).
   A transport error inside a lock routine terminates the job (the lock
   state could not be repaired).
 - **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30

@@ -88,7 +88,12 @@
 //!    outside the library applies the arrivals pending at it only at its
 //!    next library call, in the order it then reads them, so wall-clock
 //!    call order and arrival order can differ there; the opt-in
-//!    `progress-thread` feature closes that gap (UCX).
+//!    `progress-thread` feature closes that gap (UCX). Known gap (#102):
+//!    a library call whose own AMO the transport completes immediately
+//!    (a self-targeted one) does not run a progress round today, so a
+//!    home PE spinning on `test_lock` of a lock it homes can leave the
+//!    other PEs' lock AMOs unapplied indefinitely (SOS `test_lock` hangs
+//!    at np3/np4 on UCX without `progress-thread`).
 //! 4. **No lost wakeup.** If a release's cswap fails, some acquire's swap
 //!    followed the releaser's arrival, and the FIRST such swap returned the
 //!    releaser's id: that PE links itself into the releaser's `next`, for
