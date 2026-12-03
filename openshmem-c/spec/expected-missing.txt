@@ -65,36 +65,6 @@ shmem_short_put_nbi
 
 # --- #55 AMOs, wait, locks
 shmem_clear_lock
-shmem_double_fetch
-shmem_double_set
-shmem_double_swap
-shmem_float_fetch
-shmem_float_set
-shmem_float_swap
-shmem_int_add
-shmem_int_cswap
-shmem_int_fadd
-shmem_int_fetch
-shmem_int_finc
-shmem_int_inc
-shmem_int_set
-shmem_int_swap
-shmem_long_add
-shmem_long_cswap
-shmem_long_fadd
-shmem_long_fetch
-shmem_long_finc
-shmem_long_inc
-shmem_long_set
-shmem_long_swap
-shmem_longlong_add
-shmem_longlong_cswap
-shmem_longlong_fadd
-shmem_longlong_fetch
-shmem_longlong_finc
-shmem_longlong_inc
-shmem_longlong_set
-shmem_longlong_swap
 shmem_set_lock
 shmem_test_lock
 

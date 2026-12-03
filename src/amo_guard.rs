@@ -71,8 +71,11 @@
 //! ## What it does NOT check
 //!
 //! * Atomic **loads/stores** — a wait/wait_until poll's acquire load of
-//!   a local symmetric variable is not an AMO, and OpenSHMEM 1.3 has no
-//!   atomic set/fetch AMO a store or load could implement.
+//!   a local symmetric variable is not an AMO. The 1.3 `shmem_*_fetch` /
+//!   `shmem_*_set` AMOs are not loads/stores either: the C shim issues
+//!   them through the transport (a fetch-add of 0 and a swap,
+//!   `openshmem-c/src/amo.rs`, #73); a self-targeted one implemented as a
+//!   plain local load or store would be the non-atomic bypass below.
 //! * A NON-atomic bypass (e.g. a self AMO emulated with a plain local
 //!   read + write, or with get + put). That is not an atomicity-domain
 //!   split but a plain lost-update bug; the DVM contention test
@@ -791,6 +794,7 @@ fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
         "src/transport/ucx.rs",
         "src/transport/libfabric.rs",
         "openshmem-c/src/lib.rs",
+        "openshmem-c/src/amo.rs",
         "openshmem-c/include/shmem.h",
     ] {
         assert!(
