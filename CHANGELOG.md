@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **C API: typed and sized contiguous RMA (#71).** `shmem_<TYPENAME>_put`,
+  `_get`, `_p`, `_g` for the eight 1.3 TYPENAMEs and `shmem_put/get{8,16,32,64,128}`
+  (42 routines; the C11 generics now resolve), generated from one table in
+  `openshmem-c/src/rma.rs` that a unit test checks against the spec
+  inventory. Every routine is a shim onto `putmem`/`getmem_into` through
+  `symmetric_address`, so heap and static targets both work; element-count
+  overflow is a fatal usage error (now also a length past `isize::MAX` in
+  `shmem_putmem`/`shmem_getmem`, which share the shim). `long double` moves as 16 opaque bytes;
+  its by-value `_p`/`_g` are naked-function ABI shims (x86_64 SysV, AArch64),
+  checked by `tools/longdouble_abi_check.sh` (now a CI step), and the C
+  crate's `rust-version` is 1.88 for naked functions. `amo_guard` gains an
+  `ASM_ALLOWLIST` for `naked_asm!` in that file only, with every template
+  audited for atomic instructions. `examples/typed_rma.c` checks every
+  routine byte-exact on the DVM; nine spec examples now pass.
+
 - **One atomic domain: every AMO, self-targeted included, goes through
   the transport (#72).** The decision is now enforced and tested: a
   lexical source lint (`amo_guard`, run by `cargo test --lib`) fails on

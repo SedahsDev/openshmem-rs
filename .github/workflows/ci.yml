@@ -154,6 +154,8 @@ jobs:
         run: cargo build -p openshmem-c --release
       - name: "C API: symbol audit vs the 1.3 inventory"
         run: python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
+      - name: "C API: long double ABI shims vs a C caller (#71)"
+        run: openshmem-c/tools/longdouble_abi_check.sh
       - name: "C API: examples and tests-c compile and link via oshcc"
         shell: bash -eo pipefail {0}
         run: |

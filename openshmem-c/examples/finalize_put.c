@@ -9,9 +9,9 @@
  * exists to catch (post-merge review of #60, blocker 2; pass-2 review of
  * #65: no post-finalize read of symmetric data — the heap is released).
  *
- * (On UCX the core's put already completes at the target inside the
- * call; finalize's barrier covers the remote-visibility contract on
- * every transport.) */
+ * (The core's blocking put is only locally complete on return, UCX and
+ * libfabric alike; finalize's barrier carries the remote-visibility
+ * contract on every transport.) */
 #include <shmem.h>
 #include <stdio.h>
 
