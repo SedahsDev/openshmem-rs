@@ -36,7 +36,12 @@
 //!   inline assembly (`asm!`/`global_asm!`/`naked_asm!`/`llvm_asm!`),
 //!   `__atomic_*`/`__sync_*` builtins, `_Interlocked*`, `cmpxchg*`; and in
 //!   C sources/headers additionally `atomic_fetch_*`, `atomic_exchange*`,
-//!   `atomic_compare_exchange*`, `_Atomic`, `asm`/`__asm__`.
+//!   `atomic_compare_exchange*`, `_Atomic`, `asm`/`__asm__`. The one
+//!   exception is `naked_asm!` in an [`ASM_ALLOWLIST`] file (C calling-
+//!   convention shims that no Rust type can express, e.g. by-value
+//!   `long double`): every template string of every asm macro in such a
+//!   file is audited instead, and an atomic or locked instruction mnemonic
+//!   ([`ATOMIC_MNEMONICS`]) fails the guard.
 //!
 //! A CPU-atomic self AMO written with the std `Atomic*` RMW API, a C11/GCC
 //! atomic builtin, a path-qualified intrinsic or inline assembly trips
@@ -66,8 +71,11 @@
 //! ## What it does NOT check
 //!
 //! * Atomic **loads/stores** — a wait/wait_until poll's acquire load of
-//!   a local symmetric variable is not an AMO, and OpenSHMEM 1.3 has no
-//!   atomic set/fetch AMO a store or load could implement.
+//!   a local symmetric variable is not an AMO. The 1.3 `shmem_*_fetch` /
+//!   `shmem_*_set` AMOs are not loads/stores either: the C shim issues
+//!   them through the transport (a fetch-add of 0 and a swap,
+//!   `openshmem-c/src/amo.rs`, #73); a self-targeted one implemented as a
+//!   plain local load or store would be the non-atomic bypass below.
 //! * A NON-atomic bypass (e.g. a self AMO emulated with a plain local
 //!   read + write, or with get + put). That is not an atomicity-domain
 //!   split but a plain lost-update bug; the DVM contention test
@@ -118,6 +126,28 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "state.seq.fetch_add(",
         "process-private collective sequence counter",
     ),
+];
+
+/// Files whose `naked_asm!` uses are allowed, `(path, why)`: C ABI shims,
+/// not AMOs. Only `naked_asm!` is exempt (an `asm!`/`global_asm!` in the
+/// same file is still a violation), every asm template in the file is
+/// audited for [`ATOMIC_MNEMONICS`], and every entry must still match a
+/// `naked_asm!` hit (stale entries fail the guard).
+const ASM_ALLOWLIST: &[(&str, &str)] = &[(
+    "openshmem-c/src/rma/longdouble_abi.rs",
+    "by-value long double C ABI shims of shmem_longdouble_p/_g (no Rust type has that ABI); \
+     they only move the value between its ABI location and the shim's own frame",
+)];
+
+/// Atomic / locked instruction mnemonics (x86_64 and AArch64, lowercase),
+/// matched as a PREFIX of every word of an allowlisted asm template
+/// (`cas` covers `casal`/`casp`, `ldadd` covers `ldaddal`, ...).
+const ATOMIC_MNEMONICS: &[&str] = &[
+    // x86_64: the lock prefix and the implicitly locked / RMW forms.
+    "lock", "xchg", "cmpxchg", "xadd", // AArch64: exclusives and LSE atomics.
+    "ldxr", "ldaxr", "stxr", "stlxr", "ldxp", "ldaxp", "stxp", "stlxp", "cas", "swp", "ldadd",
+    "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin", "stadd", "stclr", "steor",
+    "stset", "stsmax", "stsmin", "stumax", "stumin",
 ];
 
 /// CPU atomic read-modify-write method names (Rust `Atomic*` API).
@@ -552,6 +582,116 @@ fn scan_c(src: &str) -> Vec<Hit> {
     hits
 }
 
+/// The string-literal contents of every asm-macro invocation
+/// (`asm!`/`global_asm!`/`naked_asm!`/`llvm_asm!`) in a Rust source, with
+/// the 1-based line each literal starts on. Comments inside the argument
+/// list are skipped; operands outside literals (`sym f`, `in(reg) x`) are
+/// not templates.
+fn asm_templates(src: &str) -> Vec<(usize, String)> {
+    let raw: Vec<char> = src.chars().collect();
+    let stripped: Vec<char> = strip(src, true).chars().collect();
+    // `strip` maps every char to exactly one char (blanks keep positions).
+    assert_eq!(raw.len(), stripped.len(), "strip changed the char count");
+    let line_of = |at: usize| raw[..at].iter().filter(|&&c| c == '\n').count() + 1;
+    let stripped_text: String = stripped.iter().collect();
+    let mut templates = Vec::new();
+    let mut offset = 0usize;
+    for line in stripped_text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        for (start, ident) in identifiers(line) {
+            if !ASM_MACROS.contains(&ident.as_str()) {
+                continue;
+            }
+            let mut j = start + ident.chars().count();
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if chars.get(j) != Some(&'!') {
+                continue;
+            }
+            // The `(...)` after `!`, matched on the stripped text (so a
+            // parenthesis inside a template cannot end it).
+            let Some(args) = call_args(&stripped, offset + j + 1) else {
+                continue;
+            };
+            let open = offset
+                + j
+                + 1
+                + stripped[offset + j + 1..]
+                    .iter()
+                    .position(|&c| c == '(')
+                    .expect("call_args found a parenthesis");
+            let close = open + args.chars().count();
+            let mut i = open;
+            while i < close {
+                if raw[i] == '/' && raw.get(i + 1) == Some(&'/') {
+                    while i < close && raw[i] != '\n' {
+                        i += 1;
+                    }
+                } else if raw[i] == '/' && raw.get(i + 1) == Some(&'*') {
+                    while i + 1 < close && !(raw[i] == '*' && raw[i + 1] == '/') {
+                        i += 1;
+                    }
+                    i += 2;
+                } else if raw[i] == '"' {
+                    let first = i;
+                    let mut text = String::new();
+                    i += 1;
+                    while i < close && raw[i] != '"' {
+                        if raw[i] == '\\' {
+                            i += 1;
+                        }
+                        if let Some(&c) = raw.get(i) {
+                            text.push(c);
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    templates.push((line_of(first), text));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        offset += chars.len() + 1;
+    }
+    templates
+}
+
+/// `(line, word)` for every word of an asm template in `src` that starts
+/// with an [`ATOMIC_MNEMONICS`] entry (case-insensitive).
+fn atomic_mnemonics_in_asm(src: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (line, template) in asm_templates(src) {
+        for (_, word) in identifiers(&template) {
+            let lower = word.to_ascii_lowercase();
+            if ATOMIC_MNEMONICS.iter().any(|m| lower.starts_with(m)) {
+                found.push((line, word));
+            }
+        }
+    }
+    found
+}
+
+/// Split off the `naked_asm!` hits in [`ASM_ALLOWLIST`] files (audited by
+/// [`atomic_mnemonics_in_asm`] instead); every other hit stays for the
+/// RMW allowlist. Returns `(remaining hits, per-entry used)`.
+fn take_allowlisted_asm(
+    hits: Vec<(String, Hit)>,
+    allowlist: &[(&str, &str)],
+) -> (Vec<(String, Hit)>, Vec<bool>) {
+    let mut used = vec![false; allowlist.len()];
+    let mut remaining = Vec::new();
+    for (path, hit) in hits {
+        let entry = allowlist.iter().position(|(file, _)| *file == path);
+        match entry {
+            Some(index) if hit.what == "naked_asm!" => used[index] = true,
+            _ => remaining.push((path, hit)),
+        }
+    }
+    (remaining, used)
+}
+
 /// The repository root (this crate's manifest dir — the workspace root).
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -654,6 +794,7 @@ fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
         "src/transport/ucx.rs",
         "src/transport/libfabric.rs",
         "openshmem-c/src/lib.rs",
+        "openshmem-c/src/amo.rs",
         "openshmem-c/include/shmem.h",
     ] {
         assert!(
@@ -663,7 +804,17 @@ fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
         );
     }
 
-    let (violations, used) = check_allowlist(&hits, ALLOWLIST);
+    let (hits, asm_used) = take_allowlisted_asm(hits, ASM_ALLOWLIST);
+    let (mut violations, used) = check_allowlist(&hits, ALLOWLIST);
+    for (file, _) in ASM_ALLOWLIST {
+        let src = std::fs::read_to_string(repo_root().join(file))
+            .unwrap_or_else(|error| panic!("amo_guard: cannot read {file}: {error}"));
+        for (line, word) in atomic_mnemonics_in_asm(&src) {
+            violations.push(format!(
+                "  {file}:{line}: atomic instruction `{word}` in an allowlisted asm template"
+            ));
+        }
+    }
     assert!(
         violations.is_empty(),
         "decision #72: no AMO may run with CPU atomics on symmetric memory — every AMO, \
@@ -687,6 +838,78 @@ fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
         "amo_guard::ALLOWLIST entries match nothing (remove them):\n{}",
         stale.join("\n")
     );
+    let stale_asm: Vec<_> = ASM_ALLOWLIST
+        .iter()
+        .zip(&asm_used)
+        .filter(|(_, used)| !**used)
+        .map(|((file, _), _)| format!("  {file}"))
+        .collect();
+    assert!(
+        stale_asm.is_empty(),
+        "amo_guard::ASM_ALLOWLIST entries have no naked_asm! (remove them):\n{}",
+        stale_asm.join("\n")
+    );
+}
+
+#[test]
+fn asm_allowlist_audits_templates_and_exempts_only_naked_asm() {
+    // Atomic / locked instructions in a template are found, whatever the
+    // macro, on the line of their literal; comments are not templates.
+    let bad = [
+        (
+            "core::arch::naked_asm!(\"lock xadd [rdi], rax\", \"ret\")",
+            "lock",
+        ),
+        (
+            "naked_asm!(\n    \"mov rax, 1\",\n    \"xchg [rdi], rax\",\n)",
+            "xchg",
+        ),
+        ("naked_asm!(\"cmpxchg16b [rdi]\")", "cmpxchg16b"),
+        ("naked_asm!(\"ldaddal x1, x0, [x2]\")", "ldaddal"),
+        (
+            "naked_asm!(\"1: ldaxr x0, [x1]\", \"stlxr w2, x0, [x1]\")",
+            "ldaxr",
+        ),
+        ("naked_asm!(\"casal x0, x1, [x2]\")", "casal"),
+        ("asm!(\"swpal x0, x1, [x2]\", options(nostack))", "swpal"),
+    ];
+    for (src, word) in bad {
+        let found = atomic_mnemonics_in_asm(src);
+        assert!(
+            found.iter().any(|(_, w)| w == word),
+            "missed `{word}` in `{src}`: {found:?}"
+        );
+    }
+    let multi = "naked_asm!(\n    \"mov rax, 1\",\n    \"lock inc qword ptr [rdi]\",\n)";
+    assert_eq!(atomic_mnemonics_in_asm(multi)[0].0, 3);
+    let ok = "naked_asm!(\n    // lock xchg cas in a comment\n    \"lea rdx, [rsp + 8]\",\n    \
+              \"jmp {f}\",\n    f = sym super::f,\n)";
+    assert!(atomic_mnemonics_in_asm(ok).is_empty());
+    // The shipped shims hold no atomic instruction.
+    let shims = include_str!("../openshmem-c/src/rma/longdouble_abi.rs");
+    assert_eq!(atomic_mnemonics_in_asm(shims), []);
+    assert!(
+        asm_templates(shims).len() >= 4,
+        "the shim templates were not found"
+    );
+
+    // Only `naked_asm!` in a listed file is exempt.
+    const LIST: &[(&str, &str)] = &[("src/x.rs", "test")];
+    let hits = |path: &str, src: &str| -> Vec<(String, Hit)> {
+        scan_rust(src)
+            .into_iter()
+            .map(|hit| (path.to_owned(), hit))
+            .collect()
+    };
+    let (rest, used) = take_allowlisted_asm(hits("src/x.rs", "naked_asm!(\"ret\")"), LIST);
+    assert!(rest.is_empty());
+    assert_eq!(used, [true]);
+    let (rest, used) =
+        take_allowlisted_asm(hits("src/x.rs", "asm!(\"nop\"); global_asm!(\"\")"), LIST);
+    assert_eq!(rest.len(), 2, "{rest:?}");
+    assert_eq!(used, [false]);
+    let (rest, _) = take_allowlisted_asm(hits("src/y.rs", "naked_asm!(\"ret\")"), LIST);
+    assert_eq!(rest.len(), 1);
 }
 
 #[test]

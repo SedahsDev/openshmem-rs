@@ -236,6 +236,17 @@ The audit fails on any of these:
   Whether a peer's ivar-sized put can be observed half-applied depends on
   the writer's transport: see the core `sync` module docs (§shmem_wait
   implementation notes).
+- **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30
+  1.3 routines) always go through the transport, self-targeted ones
+  included: no CPU-atomic fast path on the local copy (#72). `int` is a
+  32-bit AMO, `long`/`long long` 64-bit; `float`/`double` swap/fetch/set
+  move the IEEE bit pattern unchanged (NaN payloads, `-0.0`).
+  `shmem_*_fetch` is an atomic fetch-add of 0. `shmem_*_add`/`_inc` may
+  return before the update is visible and are complete at `shmem_quiet` /
+  `shmem_barrier[_all]`; `shmem_*_set` is a strict swap that returns after
+  the backend's per-operation completion (the transports' posted-AMO
+  surfaces have no store opcode). `dest`
+  must be a naturally aligned symmetric object (heap or global/static).
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 

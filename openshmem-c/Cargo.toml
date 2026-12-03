@@ -2,7 +2,9 @@
 name = "openshmem-c"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# 1.88: naked functions (`#[unsafe(naked)]` + `naked_asm!`), which the
+# by-value `long double` shims in src/rma/longdouble_abi.rs need.
+rust-version = "1.88"
 description = "OpenSHMEM 1.3 C API (libopenshmem + shmem.h) over the openshmem-rs crate"
 license = "MIT"
 publish = false

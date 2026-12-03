@@ -36,8 +36,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shmem::error::Error;
 
 mod access;
+mod amo;
 mod coll;
 mod memory;
+mod rma;
 mod wait;
 
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
@@ -284,12 +286,15 @@ pub unsafe extern "C" fn shfree(ptr: *mut c_void) {
 /// `void shmem_putmem(void *dest, const void *source, size_t nelems, int pe)`.
 ///
 /// Blocking put of `nelems` bytes: `source` may be reused when this
-/// returns (1.3 local completion). Remote completion — the value being
-/// visible at `dest` on `pe` — is guaranteed at `shmem_quiet` /
-/// `shmem_barrier_all`. On UCX the core's put already completes at the
-/// target inside the call, which is stronger than 1.3 requires; on
-/// libfabric the put is origin-complete only, and remote visibility
-/// remains limited by #59.
+/// returns (§shmem_put, local completion). Remote completion — the value
+/// being visible at `dest` on `pe` — is guaranteed only at `shmem_quiet` /
+/// `shmem_barrier_all` (§shmem_quiet). The core's blocking put waits for
+/// transport completion, which is local on both backends: UCX
+/// `ucp_put_nbx` request completion means the source buffer may be reused
+/// (remote completion needs a flush), and libfabric `fi_write` is
+/// origin-complete, with remote visibility further limited by #59. The
+/// same shim as the sized/typed puts (`rma::put_elems`, 1-byte elements),
+/// so a length past `isize::MAX` is a fatal usage error.
 ///
 /// # Safety
 ///
@@ -305,23 +310,18 @@ pub unsafe extern "C" fn shmem_putmem(
     nelems: usize,
     pe: c_int,
 ) {
-    const ROUTINE: &str = "shmem_putmem";
-    // The PE is validated before the zero-count early return: a negative
-    // PE is an error even with nothing to transfer (post-merge review of
-    // #60).
-    let pe = pe_index(ROUTINE, pe);
-    if nelems == 0 {
-        return;
-    }
-    let target = symmetric_address(ROUTINE, dest, nelems);
-    // SAFETY: caller contract — `source` is valid for `nelems` reads.
-    let bytes = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), nelems) };
-    check(ROUTINE, shmem::rma::putmem(pe, bytes, target));
+    // `put_elems` validates the PE before the zero-count early return (a
+    // negative PE is an error even with nothing to transfer; post-merge
+    // review of #60), then bounds the length before translation.
+    // SAFETY: forwarded caller contract (1-byte elements).
+    unsafe { rma::put_elems("shmem_putmem", dest, source, nelems, 1, pe) }
 }
 
 /// `void shmem_getmem(void *dest, const void *source, size_t nelems, int pe)`.
 ///
-/// Blocking get: the data is in `dest` when this returns.
+/// Blocking get: the data is in `dest` when this returns (§shmem_get).
+/// The same shim as the sized/typed gets (`rma::get_elems`, 1-byte
+/// elements): a length past `isize::MAX` is a fatal usage error.
 ///
 /// # Safety
 ///
@@ -336,18 +336,10 @@ pub unsafe extern "C" fn shmem_getmem(
     nelems: usize,
     pe: c_int,
 ) {
-    const ROUTINE: &str = "shmem_getmem";
-    // PE validated before the zero-count early return (as in
-    // `shmem_putmem`).
-    let pe = pe_index(ROUTINE, pe);
-    if nelems == 0 {
-        return;
-    }
-    let target = symmetric_address(ROUTINE, source, nelems);
-    // SAFETY: caller contract — `dest` is valid for `nelems` writes and is
-    // not otherwise borrowed for the duration of the call.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>(), nelems) };
-    check(ROUTINE, shmem::rma::getmem_into(pe, target, bytes));
+    // PE validated before the zero-count early return, as in
+    // `shmem_putmem`.
+    // SAFETY: forwarded caller contract (1-byte elements).
+    unsafe { rma::get_elems("shmem_getmem", dest, source, nelems, 1, pe) }
 }
 
 // ───────────────────────────── Ordering / completion / sync ──────────────────
