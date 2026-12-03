@@ -912,6 +912,12 @@ pod_types!(
 /// `crate::transport` module docs); the range check here is the
 /// backend-independent geometry guarantee (offset and length fit the
 /// offset address space).
+///
+/// A data-segment address on a peer that runs a different executable is
+/// refused here, before the transport is reached: static and global
+/// variables are symmetric only between PEs of the same executable
+/// (§shmem_addr_accessible; the bootstrap records the per-peer
+/// [`crate::bootstrap::PeerConnection::same_executable`] flag, #76).
 #[inline]
 fn hot_peer_and_target(
     hot: &crate::init::HotContext,
@@ -925,6 +931,14 @@ fn hot_peer_and_target(
         .get(pe as usize)
         .and_then(|peer| peer.as_ref())
         .ok_or(Error::Usage("PE number is not in the job"))?;
+    if !crate::addr::segment_accessible(target.segment(), peer.same_executable) {
+        return Err(Error::Usage(
+            "the target PE runs a different executable: global and static \
+             variables are symmetric only between PEs running the same \
+             executable file (OpenSHMEM 1.3 shmem_addr_accessible); use \
+             symmetric-heap memory for cross-executable access",
+        ));
+    }
     target
         .offset()
         .checked_add(u64::try_from(len).map_err(|_| Error::Usage("RMA length is out of range"))?)
