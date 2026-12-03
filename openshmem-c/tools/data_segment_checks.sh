@@ -18,6 +18,8 @@
 #                                                      diagnostic
 #   static-get PE 0 gets from a static on PE 1,     -> as static-put
 #              same:bigger
+#   static-amo PE 0 shmem_long_fadd's a static on    -> as static-put (the AMOs
+#              PE 1, same:bigger                       share the guard)
 #   stack      shmem_putmem to a stack address      -> rc 1, the resolver's
 #              (np 2)                                  "not a symmetric data object"
 #                                                      diagnostic
@@ -67,5 +69,7 @@ run static-put one 0 "runs a different executable" "UNEXPECTED" -- \
     -np 1 "$out/same" static-put : -np 1 "$out/bigger" static-put
 run static-get one 0 "shmem_getmem: usage error: the target PE runs a different executable" \
     "UNEXPECTED" -- -np 1 "$out/same" static-get : -np 1 "$out/bigger" static-get
+run static-amo one 0 "shmem_long_fadd: usage error: the target PE runs a different executable" \
+    "UNEXPECTED" -- -np 1 "$out/same" static-amo : -np 1 "$out/bigger" static-amo
 run stack one 0 "not a symmetric data object" "UNEXPECTED" -- -np 2 "$out/same" stack
 exit "$fail"

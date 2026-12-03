@@ -20,11 +20,12 @@
  *       this library's contract today (no backend maps peer memory); a
  *       backend that maps peers (UCX ucp_rkey_ptr) must relax them to "NULL
  *       or a coherent pointer" for same-executable / heap targets.
- *   argv[1] == "static-put" / "static-get": PE 0 shmem_putmem's into /
- *       shmem_getmem's from a static on PE 1, which must run a different
- *       executable; the RMA guard must terminate the job with the "runs a
- *       different executable" diagnostic. (No C AMO routine exists yet; the
- *       Rust AMOs share the same guard, rma::hot_peer_and_target.)
+ *   argv[1] == "static-put" / "static-get" / "static-amo": PE 0
+ *       shmem_putmem's into / shmem_getmem's from / shmem_long_fadd's on a
+ *       static on PE 1, which must run a different executable; the RMA/AMO
+ *       guard (rma::hot_peer_and_target, shared by put, get and every AMO)
+ *       must terminate the job with the "runs a different executable"
+ *       diagnostic.
  *   argv[1] == "stack": shmem_putmem to a stack array, which is not a
  *       symmetric data object; the resolver must terminate the job with
  *       the "not a symmetric data object" diagnostic. */
@@ -90,13 +91,16 @@ int main(int argc, char **argv) {
         shmem_putmem(on_stack, src, sizeof src, (me + 1) % npes);
         printf("data_segment_checks: PE %d: UNEXPECTED: stack put returned\n", me);
         rc = 3;
-    } else if (strcmp(mode, "static-put") == 0 || strcmp(mode, "static-get") == 0) {
+    } else if (strcmp(mode, "static-put") == 0 || strcmp(mode, "static-get") == 0 ||
+               strcmp(mode, "static-amo") == 0) {
         if (me == 0) {
             long buf[8] = {0};
             if (strcmp(mode, "static-put") == 0)
                 shmem_putmem(static_target, buf, sizeof buf, 1);
-            else
+            else if (strcmp(mode, "static-get") == 0)
                 shmem_getmem(buf, static_target, sizeof buf, 1);
+            else
+                (void)shmem_long_fadd(&static_target[0], 1, 1);
             printf("data_segment_checks: PE %d: UNEXPECTED: %s returned\n", me, mode);
             rc = 3;
         }
