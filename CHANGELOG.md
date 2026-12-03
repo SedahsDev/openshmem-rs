@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_ptr`, `shmem_addr_accessible`, `shmem_pe_accessible` with
+  same-executable (MPMD) semantics (#76).** `init` now exchanges an
+  executable identity (new `exeid` module: the main program's GNU build ID,
+  else a hash of `/proc/self/exe`) and records per peer whether it runs
+  this PE's executable. A peer running a different executable is connected
+  for the symmetric heap only: RMA/AMO to a data-segment address on it fail
+  with a usage error, and the data-segment size check now applies only
+  between PEs of the same executable (it used to fail `init` for any MPMD
+  job with unequal segment sizes). New core queries
+  `addr::{pe_accessible, addr_accessible, local_pointer}`; `local_pointer` /
+  `shmem_ptr` return the object itself for the calling PE and NULL for
+  peers. New C example `ptr_accessible.c`; `tools/data_segment_checks.sh`
+  now covers MPMD jobs of equal, different, and equal-size-but-different
+  executables.
 - **The full OpenSHMEM 1.3 AMO matrix in the C API (#73).** The 30
   routines of §Atomic Memory Operations — `shmem_{int,long,longlong}_{cswap,
   fadd,finc,add,inc}` and `shmem_{int,long,longlong,float,double}_{swap,

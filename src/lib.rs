@@ -165,6 +165,7 @@ pub mod dataseg;
 pub mod device;
 pub mod env;
 pub mod error;
+pub mod exeid;
 pub mod init;
 #[cfg(feature = "progress-thread")]
 mod progress;

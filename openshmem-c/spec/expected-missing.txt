@@ -3,9 +3,6 @@
 # unlisted routine is missing. Conformance (#51) = this file has no entries.
 
 # --- #53 symmetric addressing / memory management
-shmem_addr_accessible
-shmem_pe_accessible
-shmem_ptr
 
 # --- #54 RMA matrix
 shmem_char_get_nbi
