@@ -255,6 +255,20 @@ The audit fails on any of these:
   lock calls (without `progress-thread`).
   A transport error inside a lock routine terminates the job (the lock
   state could not be repaired).
+- **Strided RMA** (`shmem_*_iput` / `shmem_*_iget`, `shmem_iput*` /
+  `shmem_iget*`, #78): strides count elements of the routine's type.
+  `dst` or `sst` below 1 is a fatal usage error in both families, even
+  with `nelems == 0`; §shmem_iput states the rule, §shmem_iget does not,
+  and the library applies it there too (see `src/strided.rs`). The
+  symmetric side's whole extent, `((nelems - 1) * stride + 1)` elements,
+  must lie in one symmetric region (the heap or the data segment) and is
+  checked before anything moves;
+  an extent that overflows is fatal. `dst == sst == 1` is one contiguous
+  transfer, the same as `shmem_put` / `shmem_get`. Other strides run one
+  blocking transport operation per element, so `iput` returns once every
+  element has been copied out of `source`, and `iget` returns with every
+  element in `dest`. `tools/strided_usage_check.sh` (with
+  `tests-c/strided_usage.c`) checks the fatal cases.
 - **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30
   1.3 routines) always go through the transport, self-targeted ones
   included: no CPU-atomic fast path on the local copy (#72). `int` is a

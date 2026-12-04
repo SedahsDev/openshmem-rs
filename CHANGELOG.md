@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **C API: strided RMA (#78, §shmem_iput, §shmem_iget).**
+  `shmem_<TYPENAME>_iput` / `_iget` for the eight 1.3 TYPENAMEs and
+  `shmem_iput/iget{8,16,32,64,128}` (26 routines; the C11 `shmem_iput` /
+  `shmem_iget` generics now resolve). They are generated from one table in the
+  new `openshmem-c/src/strided.rs`, and a unit test checks that table against
+  the spec inventory. A stride below 1 is a fatal usage error. The symmetric
+  extent `((nelems - 1) * stride + 1) * sizeof(TYPE)` is computed with checked
+  arithmetic and resolved through `symmetric_address` before the first
+  transfer. `dst == sst == 1` reuses the contiguous put/get shim. Other strides
+  run one blocking core `putmem` / `getmem_into` per element. New DVM example
+  `examples/strided_rma.c` covers every routine, strides {1,2,7}², nelems
+  0/1/1000, self and remote, heap and static, and stride-1 equivalence to
+  put/get. New `tools/strided_usage_check.sh` covers the fatal cases.
+  `shmem_iput_example` now passes.
 - **FCFS distributed locks (#79, §shmem_lock).** New core module `lock`:
   `lock::set_lock` / `clear_lock` / `test_lock` on a symmetric 8-byte
   object, and the C exports `shmem_set_lock`, `shmem_clear_lock`,
