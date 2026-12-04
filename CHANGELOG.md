@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Sandia OpenSHMEM 1.3-era unit tests as a local conformance gate
+  (#83).** `openshmem-c/tools/sos_tests.sh` downloads the SOS `v1.3.5`
+  tag archive (commit 8dd35dc) and checks its pinned sha256 and commit
+  on every run. It never runs SOS's build system. It builds the 66
+  `test/unit/` C tests that use only the 1.3 API with `oshcc`, verifying
+  each file against the sha256 of the inspected bytes in
+  `tools/sos_tests.tsv`. The table also gives the reason for each of the
+  25 excluded files. The results are compared with
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 38
+  tests pass at np 2/3/4 and 24 fail to link for routines that later
+  slices add. `shmemalign` is a flaky conformance failure:
+  `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
+  congruent modulo the alignment (#101). `set_fetch` hangs, and
+  `test_lock` and `test_lock_cswap` hang on most np 3/4 launches, on UCX
+  without `progress-thread`: a PE spinning on a self-targeted AMO that
+  the transport completes immediately never drives worker progress, so
+  its peers' operations into it stall (#102).
 - **Native broadcast, collect and fcollect on a reusable collective
   framework (#80, §shmem_broadcast, §shmem_collect).** New core module
   `collective`: a `Team` (validated active set + member index) with three
