@@ -12,6 +12,4 @@
 # --- routines libopenshmem does not export yet
 shmem_alltoall_example     link     shmem_alltoall64 (#81)
 shmem_alltoalls_example    link     shmem_alltoalls64 (#81)
-shmem_broadcast_example    link     shmem_broadcast64 (#80)
-shmem_collect_example      link     shmem_collect32 (#80)
 shmem_iput_example         link     shmem_short_iput (#78)
