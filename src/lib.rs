@@ -39,16 +39,16 @@
 //! progress entry point is exposed. Concretely, on this crate:
 //!
 //! - every blocking RMA/AMO call — put, get, and the strict, fetching and
-//!   posted AMO families — and every `quiet`/`quiet_pe` runs **at least
-//!   one** round of the backend's progress (UCX: `ucp_worker_progress`;
+//!   posted AMO families — and every `quiet`/`quiet_pe`/`fence` runs **at
+//!   least one** round of the backend's progress (UCX: `ucp_worker_progress`;
 //!   libfabric: the `FI_PROGRESS_MANUAL` CQ drain), and keeps running
 //!   rounds in its completion loop until the posted operation completes.
 //!   That includes a call the backend completes immediately, with no
 //!   completion loop at all (UCX `Completion::Immediate`, an inline
-//!   flush, `ucp_atomic_post` with no pending request; libfabric posted
-//!   AMOs): it runs one non-blocking round before returning (#102), so a
-//!   PE spinning on, say, a self-targeted fetch or cswap keeps applying
-//!   the peers' operations that need its progress,
+//!   flush, `ucp_atomic_post` with no pending request, `ucp_worker_fence`;
+//!   libfabric posted AMOs): it runs one non-blocking round before
+//!   returning (#102), so a PE spinning on, say, a self-targeted fetch or
+//!   cswap keeps applying the peers' operations that need its progress,
 //! - the non-blocking request handles' `test`/`wait` methods drive the
 //!   backend's progress on every poll (a poll never starves the
 //!   transport),
@@ -63,10 +63,8 @@
 //!   on [`sync::progress_until`].
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
-//! Not covered: [`rma::fence`] on UCX (`ucp_worker_fence`, an ordering
-//! call that runs no progress round) and the post step of
-//! [`rma::putmem_nb`]/[`rma::getmem_nb`] (the returned request's
-//! `test`/`wait` drives progress).
+//! Not covered: the post step of [`rma::putmem_nb`]/[`rma::getmem_nb`]
+//! (the returned request's `test`/`wait` drives progress).
 //!
 //! ### Passive-target progress and the `progress-thread` feature
 //!

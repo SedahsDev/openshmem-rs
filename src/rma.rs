@@ -1610,6 +1610,10 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// ordering is the honest mapping. It is not a completion operation:
 /// use [`quiet`] when remote data must be complete before proceeding.
 ///
+/// Every call drives at least one backend progress round (#102): UCX runs
+/// one non-blocking `ucp_worker_progress` round after `ucp_worker_fence`;
+/// libfabric's counter wait drains the CQ before its first check.
+///
 /// Snapshot read + the backend fence call. In the default build no lock
 /// is taken anywhere (the single-thread contract replaces the old
 /// worker mutex); with the `progress-thread` feature the backend's

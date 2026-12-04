@@ -27,7 +27,7 @@ use ucx_sys::worker::RemoteWorkerAddress;
 // co-own): the lock-free `ThreadMode::Single` `StWorker` by default; under
 // the opt-in `progress-thread` feature (#61) the Serialized-mode,
 // mutex-backed `LockedWorker` so the dedicated progress thread can share
-// the worker. Both expose the same `with`/`fence`/`create_ep`/`clone`
+// the worker. Both expose the same `with`/`create_ep`/`clone`
 // surface, so no call site below changes.
 #[cfg(feature = "progress-thread")]
 use self::locked::LockedWorker as WorkerHandle;
@@ -106,11 +106,6 @@ mod locked {
             F: FnOnce(&Worker) -> T,
         {
             self.inner.with_worker(operation)
-        }
-
-        /// Worker-wide UCX fence, under the lock.
-        pub(crate) fn fence(&self) -> Result<(), Status> {
-            self.inner.fence()
         }
 
         /// Create an endpoint, under the lock.
@@ -666,9 +661,20 @@ impl Transport for UcxTransport {
     }
 
     /// Order UCX operations issued before this call before operations
-    /// issued afterward (worker-scoped `ucp_worker_fence`).
+    /// issued afterward (worker-scoped `ucp_worker_fence`), then run one
+    /// [`progress_after_immediate`] round (#102). `ucp_worker_fence` is
+    /// an ordering call, not a completion wait (`ucp.h`: it "does not
+    /// guarantee completion of the operations on the call return"), and
+    /// is not documented to progress the worker, so without the round a
+    /// PE looping on fence could starve peers that need its progress.
+    /// Fence and round run in one `with` closure: one lock acquisition
+    /// under `progress-thread`, as before.
     fn fence(&self) -> Result<()> {
-        self.worker.fence().map_err(Error::from)
+        self.worker.with(|worker| {
+            worker.fence().map_err(Error::from)?;
+            progress_after_immediate(worker);
+            Ok(())
+        })
     }
 
     /// Strict AMO: post the request and drive it to completion inside
@@ -1981,7 +1987,8 @@ mod tests {
     /// applied it.
     /// Only then are both workers driven so A's request completes. Cases:
     /// `amo`, `amo_post`, `amo_fetch`, `amo_cswap`, `put_blocking`,
-    /// `get_blocking`, `quiet`, `quiet_ep`.
+    /// `get_blocking`, `quiet`, `quiet_ep`, and `fence` (an ordering call
+    /// with no completion to wait for: its round is unconditional).
     ///
     /// Precondition: A's add must NOT land before B progresses (observed
     /// on Beast, UCX 1.20.1 default `UCX_TLS`: the add lands only inside
@@ -1990,7 +1997,8 @@ mod tests {
     /// and asserts nothing. What it does NOT prove: that the B call's
     /// own operation completed inline (on a pending completion the
     /// existing wait loop progresses anyway, and the assertion holds for
-    /// that reason), or anything across processes (the C
+    /// that reason), anything about the fence's ordering guarantee, or
+    /// anything across processes (the C
     /// `progress_self_amo` DVM example covers that).
     #[test]
     fn immediately_completing_ops_still_progress_the_worker() {
@@ -2049,7 +2057,7 @@ mod tests {
             &'static str,
             fn(&UcxTransport, &UcxPeerEndpoint) -> Result<()>,
         );
-        let cases: [Case; 8] = [
+        let cases: [Case; 9] = [
             ("amo", |t, p| {
                 t.amo(p, AmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
             }),
@@ -2072,6 +2080,7 @@ mod tests {
             }),
             ("quiet", |t, p| t.quiet(&[p])),
             ("quiet_ep", |t, p| t.quiet_ep(p)),
+            ("fence", |t, _p| t.fence()),
         ];
         let mut expected = read_word();
         for (i, (name, op)) in cases.iter().enumerate() {
