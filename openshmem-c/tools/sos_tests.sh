@@ -44,8 +44,11 @@
 # cause named in its reason) is launched FLAKY_RUNS (default 5) times per np: it
 # is an expected failure while any launch fails and STALE when all of them pass.
 # A flaky STALE is evidence only at the default np set (2 3 4, i.e. FLAKY_RUNS
-# launches at each of three counts); a single-np run can pass every launch by
-# chance, so rerun at the default nps before deleting the entry.
+# launches at each of three counts) against the default build (no
+# progress-thread feature); a single-np run can pass every launch by chance,
+# and a progress-thread library hides progress bugs that only the default
+# build hits, so rerun the default build at the default nps before deleting
+# the entry.
 # A malformed table row or expected-fail entry (bad nps/timeout/rc, missing
 # fail_re or reason, unknown stage, duplicate name) stops the run (exit 2).
 # Out-of-scope rows (C++, Fortran, shmemx extensions, 1.4+ features,

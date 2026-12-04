@@ -14,7 +14,9 @@
 #   flaky = the run fails on some launches only (the cause is named in the
 #   reason); sos_tests.sh launches it FLAKY_RUNS (default 5) times per np and
 #   reports it STALE only when every launch passes. Trust a flaky STALE only at
-#   the default np set (2 3 4): a single-np run can pass every launch by chance.
+#   the default np set (2 3 4) against the default build (no progress-thread):
+#   a single-np run can pass every launch by chance, and a progress-thread
+#   library hides progress bugs that only the default build hits.
 #   Reasons name the missing routines (the link log lists all of them) and the
 #   slice that adds them; run/flaky reasons name the issue filed for the bug.
 #   A duplicate name, an unknown stage or a missing reason stops the run.

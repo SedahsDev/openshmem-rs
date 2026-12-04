@@ -737,12 +737,16 @@ impl Transport for UcxTransport {
     /// libucp, no request handle; remote completion is `quiet`/`quiet_ep`'s
     /// endpoint flush.
     ///
-    /// One progress round follows every successful post (#102): libucp's
-    /// `ucp_atomic_post` progresses the worker only while its request is
-    /// pending (`ucp_rma_wait`, `src/ucp/rma/rma.inl`) and returns at once
-    /// when the operation completed inline, and the wrapper cannot tell
-    /// the two apart — so the round runs unconditionally, after a pending
-    /// post's own rounds too.
+    /// One progress round follows every successful post (#102). On
+    /// libucp's default protocol path `ucp_atomic_post` never progresses
+    /// the worker: `ucp_atomic_op_nbx` (`src/ucp/rma/amo_send.c`) frees a
+    /// request whose operand it packed and returns `UCS_OK`, so
+    /// `ucp_rma_wait` (`src/ucp/rma/rma.inl`) has nothing to wait on even
+    /// while the operation is in flight; an inline completion returns
+    /// `UCS_OK` too. Only a pending request whose operand was not packed
+    /// (the `goto out` path) is progressed to completion inside libucp.
+    /// The wrapper cannot tell these cases apart, so the round runs
+    /// unconditionally, after such a post's own rounds too.
     fn amo_post(
         &self,
         peer: &Self::Ep,
@@ -1218,8 +1222,10 @@ pub struct UcxPutOp {
 }
 
 impl PutOpHandle for UcxPutOp {
-    /// Poll once, driving one round of worker progress first (the
-    /// progress guarantee: a poll loop can never starve the transport).
+    /// Poll once, driving one round of worker progress first while the
+    /// request is in flight (the progress guarantee: a poll loop can never
+    /// starve the transport). A put UCX completed at post time, or a
+    /// completed poll, leaves no request and returns without a round.
     fn poll(&mut self) -> Result<bool> {
         let Some(request) = self.request.take() else {
             return Ok(true);
@@ -1286,8 +1292,10 @@ pub struct UcxGetOp {
 }
 
 impl crate::transport::GetOpHandle for UcxGetOp {
-    /// Poll once, driving one round of worker progress first; the
-    /// completing poll hands the filled buffer back.
+    /// Poll once, driving one round of worker progress first while the
+    /// request is in flight (none when UCX completed the get at post time
+    /// or an earlier poll completed it); the completing poll hands the
+    /// filled buffer back.
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
         let Some(request) = self.request.take() else {
             // Inline completion at post time, or a completed poll: the

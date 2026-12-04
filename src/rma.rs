@@ -1082,7 +1082,9 @@ impl PutmemRequest {
         }
     }
 
-    /// Poll once, driving one round of backend progress first.
+    /// Poll once. A request still in flight drives one round of backend
+    /// progress first; a request that is already complete (at post time
+    /// or on an earlier poll) returns at once, without a round.
     ///
     /// Returns `true` when the put has completed. Polling is safe to call
     /// after completion — from the owning thread (see the type-level
@@ -1157,7 +1159,9 @@ impl GetmemRequest {
         }
     }
 
-    /// Poll once, driving one round of backend progress first.
+    /// Poll once. A request still in flight drives one round of backend
+    /// progress first; a request that is already complete (at post time
+    /// or on an earlier poll) returns at once, without a round.
     ///
     /// Returns `true` when the get has completed and [`Self::wait`] can
     /// hand back the bytes. Polling is safe to call after completion —

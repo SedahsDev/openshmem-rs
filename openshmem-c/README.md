@@ -28,7 +28,8 @@ complete puts, gets, and AMOs that target it.
   progress only while it is inside a library call. Every blocking routine
   (quiet, barrier, waits) drives progress while it waits, and every RMA
   and AMO call runs at least one progress round even when the transport
-  completes it at once (a self-targeted fetch or cswap, #102), so programs
+  completes it at once (a self-targeted fetch or cswap, #102; a
+  zero-length put or get is a no-op and runs none), so programs
   that synchronize through the library work, spin loops on such calls
   included. A target that computes without
   calling the library, however, stalls a peer's `shmem_quiet` until its
@@ -442,7 +443,10 @@ Tag v1.4.0 and later target 1.4.
   that only some launches hit. Such a test is launched `FLAKY_RUNS`
   (default 5) times per np, and its entry goes stale only when every
   launch passes. Trust a flaky STALE only at the default np set
-  (`2 3 4`): a single-np run can pass every launch by chance. Run and
+  (`2 3 4`) against the default build (no `progress-thread`): a
+  single-np run can pass every launch by chance, and a
+  `progress-thread` library hides progress bugs that only the default
+  build hits. Run and
   flaky entries are conformance bugs, not missing routines, and each
   names its issue (`shmemalign`: #101).
   A stage mismatch is only a NOTE, and a `link` entry that still fails

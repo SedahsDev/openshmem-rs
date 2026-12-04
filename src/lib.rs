@@ -43,15 +43,17 @@
 //!   least one** round of the backend's progress (UCX: `ucp_worker_progress`;
 //!   libfabric: the `FI_PROGRESS_MANUAL` CQ drain), and keeps running
 //!   rounds in its completion loop until the posted operation completes.
+//!   (A zero-length put or get is the exception: it returns before
+//!   posting anything and runs no round.)
 //!   That includes a call the backend completes immediately, with no
 //!   completion loop at all (UCX `Completion::Immediate`, an inline
 //!   flush, `ucp_atomic_post` with no pending request, `ucp_worker_fence`;
 //!   libfabric posted AMOs): it runs one non-blocking round before
 //!   returning (#102), so a PE spinning on, say, a self-targeted fetch or
 //!   cswap keeps applying the peers' operations that need its progress,
-//! - the non-blocking request handles' `test`/`wait` methods drive the
-//!   backend's progress on every poll (a poll never starves the
-//!   transport),
+//! - the non-blocking request handles' `test`/`wait` methods drive one
+//!   round of the backend's progress on every poll of a request that is
+//!   still in flight (a poll loop never starves the transport),
 //! - the UCC collective wait/test paths drive `ucc_context_progress`
 //!   between polls,
 //! - the point-to-point waits ([`sync::wait_until`], [`sync::wait`]) run
@@ -64,8 +66,12 @@
 //!   on [`sync::progress_until`].
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
-//! Not covered: the post step of [`rma::putmem_nb`]/[`rma::getmem_nb`]
-//! (the returned request's `test`/`wait` drives progress).
+//! Not covered: [`rma::putmem_nb`]/[`rma::getmem_nb`] when the operation
+//! is already complete. Their post step runs no progress round, and a
+//! request that completed at post time (UCX inline completion) or on an
+//! earlier poll returns from `test`/`wait` at once, without one. A loop
+//! of nb posts that complete inline, each followed by `test`/`wait`,
+//! therefore never progresses the worker.
 //!
 //! ### Passive-target progress and the `progress-thread` feature
 //!

@@ -1448,7 +1448,8 @@ pub struct FiPutOp {
 }
 
 impl PutOpHandle for FiPutOp {
-    /// One progress round, then claim by pointer identity.
+    /// One progress round, then claim by pointer identity (no round once
+    /// the put is complete).
     fn poll(&mut self) -> Result<bool> {
         if self.completed {
             return Ok(true);
@@ -1515,7 +1516,8 @@ pub struct FiGetOp {
 }
 
 impl GetOpHandle for FiGetOp {
-    /// One progress round, then claim; the completing poll hands the
+    /// One progress round, then claim (no round for a never-posted or
+    /// already-claimed get); the completing poll hands the
     /// filled buffer back (read through volatile byte reads — the
     /// provider filled it by DMA).
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
