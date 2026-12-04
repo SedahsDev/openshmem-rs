@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Reductions on the native collective framework (#82, §Reductions).**
+  New core module `reduction`: one generic engine `reduce::<T>(op, ..)`
+  over `ReduceOp` (`And`/`Or`/`Xor` for integers, `Max`/`Min`/`Sum`/`Prod`
+  for all) and `ReduceElement` (`i16`/`i32`/`i64`/`f32`/`f64`), in 1 KiB
+  chunks: reduce up a binomial tree whose subtrees are contiguous member
+  ranges, then broadcast the root's bytes down it. Every member gets a
+  bit-identical result in a documented combine order (member order with
+  halving brackets); integer sums/products wrap; `source == dest` works
+  in place (`None` source in Rust) and partial overlap is refused. The
+  partials go through a per-global-PE slot grown into `CollState`'s
+  reserved block, so `pWrk`/`pSync` are never touched and back-to-back
+  calls need no barrier. The C API exports the 36 `shmem_*_to_all`
+  routines for short/int/long/long long/float/double (symbol audit
+  118 -> 154); long double and complex stay with #84.
 - **Native broadcast, collect and fcollect on a reusable collective
   framework (#80, §shmem_broadcast, §shmem_collect).** New core module
   `collective`: a `Team` (validated active set + member index) with three

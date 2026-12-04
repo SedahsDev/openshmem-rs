@@ -21,8 +21,9 @@ use shmem::error::Error;
 
 use crate::{check, fatal, pe_index, symmetric_address};
 
-/// The validated `(PE_start, logPE_stride, PE_size)` triple.
-fn active_set(
+/// The validated `(PE_start, logPE_stride, PE_size)` triple (shared with
+/// the reductions).
+pub(crate) fn active_set(
     routine: &str,
     pe_start: c_int,
     log_pe_stride: c_int,
