@@ -370,3 +370,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`HotContext`, `HOT`, `with_hot`, ...), now allowed at crate level via
   `rustdoc::private_intra_doc_links`, and one redundant explicit doc link
   was collapsed.
+
+### Fixed
+
+- **Blocking RMA/AMO calls that complete immediately now drive progress
+  (#102, §Execution Model, progress of OpenSHMEM operations).** On UCX a
+  `Completion::Immediate` (blocking put/get, strict and fetching AMOs,
+  cswap), an inline endpoint flush (`quiet`/`quiet_pe`) and
+  `ucp_atomic_post` (posted AMOs) returned without a
+  `ucp_worker_progress` round, so a PE spinning on a self-targeted fetch
+  or cswap never applied its peers' AMOs: SOS `set_fetch` hung at every
+  np, `test_lock`/`test_lock_cswap` on most np3/np4 launches (default
+  build). Each such call now runs one non-blocking progress round before
+  returning (once per `quiet`, not per endpoint); libfabric posted AMOs
+  now run one CQ drain round after the post (its blocking ops already
+  drained before their first claim). New unit test
+  `transport::ucx::tests::immediately_completing_ops_still_progress_the_worker`
+  and C example `examples/progress_self_amo.c` (run by `dvm_smoke.sh`); the
+  #102 caveats in the `lock` docs and the C README are gone.

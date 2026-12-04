@@ -26,8 +26,11 @@ complete puts, gets, and AMOs that target it.
   build.** Examples are UCX `tcp` (RMA emulated over active messages) and
   libfabric `tcp;ofi_rxm` (manual progress). On these, a target makes
   progress only while it is inside a library call. Every blocking routine
-  (quiet, barrier, waits) drives progress while it waits, so programs that
-  synchronize through the library work. A target that computes without
+  (quiet, barrier, waits) drives progress while it waits, and every RMA
+  and AMO call runs at least one progress round even when the transport
+  completes it at once (a self-targeted fetch or cswap, #102), so programs
+  that synchronize through the library work, spin loops on such calls
+  included. A target that computes without
   calling the library, however, stalls a peer's `shmem_quiet` until its
   next call, and it never sees data that arrives while it spins on a plain
   load.
@@ -249,10 +252,6 @@ The audit fails on any of these:
   libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
   applies them only at its next call, so that order can differ from
   wall-clock call order; the `progress-thread` build closes the gap on UCX.
-  Known gap on UCX (#102): a call whose own AMO UCX completes immediately
-  (e.g. PE 0's `shmem_test_lock` on a lock it homes) runs no progress round
-  today, so PE 0 spinning on `shmem_test_lock` can starve the other PEs'
-  lock calls (without `progress-thread`).
   A transport error inside a lock routine terminates the job (the lock
   state could not be repaired).
 - **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30

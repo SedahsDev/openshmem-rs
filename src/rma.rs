@@ -1453,7 +1453,9 @@ macro_rules! atomic_op_post {
         /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe). `Err` covers
         /// immediate rejection (unsupported operation, invalid key, ...)
         /// and the backend's local-completion status; remote errors
-        /// surface at the next `quiet`/`quiet_pe`.
+        /// surface at the next `quiet`/`quiet_pe`. One non-blocking
+        /// progress round follows the post (the crate-level progress
+        /// guarantee, #102); it is not a wait for this operation.
         ///
         /// **Do not call from a UCX callback.** The UCX arm re-enters
         /// `ucp_worker_progress` inside libucp, and UCX forbids driving a

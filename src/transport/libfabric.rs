@@ -1212,6 +1212,12 @@ impl Transport for FiTransport {
     /// counts it, which is what `quiet`/`quiet_ep` wait out). No
     /// per-operation wait runs: the operand travels by value and the
     /// deferred completion is the SHMEM "complete at quiet" contract.
+    ///
+    /// One `FI_PROGRESS_MANUAL` drain round follows every successful post
+    /// (#102): the post itself drives progress only on its `-FI_EAGAIN`
+    /// retry path, so without the round a PE looping on posted AMOs would
+    /// never progress the provider (the blocking ops above all go through
+    /// [`Self::wait_ctx`], whose loop drains before its first claim).
     fn amo_post(
         &self,
         peer: &Self::Ep,
@@ -1222,7 +1228,7 @@ impl Transport for FiTransport {
     ) -> Result<()> {
         let (key, remote) = Self::remote(peer, target)?;
         let atomic_op = Self::amo_post_op(op);
-        match width {
+        let posted = match width {
             AmoWidth::W32 => {
                 let operands = [operand as u32];
                 // SAFETY: as `amo`'s 32-bit arm, with the NULL context
@@ -1261,7 +1267,9 @@ impl Transport for FiTransport {
                     std::ptr::null_mut(),
                 )
             }
-        }
+        };
+        posted?;
+        self.shared.drive_progress()
     }
 
     /// Fetching AMO: `fi_fetch_atomic` + correlation wait, then the
