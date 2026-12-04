@@ -88,12 +88,7 @@
 //!    outside the library applies the arrivals pending at it only at its
 //!    next library call, in the order it then reads them, so wall-clock
 //!    call order and arrival order can differ there; the opt-in
-//!    `progress-thread` feature closes that gap (UCX). Known gap (#102):
-//!    a library call whose own AMO the transport completes immediately
-//!    (a self-targeted one) does not run a progress round today, so a
-//!    home PE spinning on `test_lock` of a lock it homes can leave the
-//!    other PEs' lock AMOs unapplied indefinitely (SOS `test_lock` hangs
-//!    at np3/np4 on UCX without `progress-thread`).
+//!    `progress-thread` feature closes that gap (UCX).
 //! 4. **No lost wakeup.** If a release's cswap fails, some acquire's swap
 //!    followed the releaser's arrival, and the FIRST such swap returned the
 //!    releaser's id: that PE links itself into the releaser's `next`, for
@@ -138,7 +133,11 @@
 //! worker lock taken per iteration (never across the wait) under the
 //! `progress-thread` feature. The AMOs use the strict family (complete in
 //! the call), so no lock-protocol AMO is left in flight for a later quiet
-//! to finish. A local atomic LOAD of the node is not an AMO (see the
+//! to finish. Each of them also runs at least one transport progress
+//! round, even when the transport completes it immediately (the
+//! crate-level progress guarantee, #102), so a home PE spinning on
+//! [`test_lock`] of a lock it homes keeps applying the other PEs' lock
+//! AMOs. A local atomic LOAD of the node is not an AMO (see the
 //! `sync` module docs); every read-modify-write of a lock word, the
 //! clearing of a PE's own bits included, is a transport AMO.
 //!

@@ -1,0 +1,40 @@
+# In-scope Sandia OpenSHMEM v1.3.5 test/unit C tests (tools/sos_tests.tsv) that
+# do not pass yet. tools/sos_tests.sh FAILS if a listed test passes (delete its
+# line in the change that makes it pass), if an unlisted test fails, or if a
+# listed name is not an in-scope test — the same discipline as
+# expected-fail-examples.txt + spec_examples.sh.
+#
+# Format: <test>  <stage>  <reason>
+#   stage = compile | link | run | flaky: where the test fails today. A listed
+#   test that starts failing at a different stage is reported as a NOTE
+#   (update the stage and reason), not a failure. A `link` entry whose test
+#   still fails to link, but for different symbols, is not even a NOTE: the
+#   LDFAIL line of the run lists every missing symbol, so read it (not only
+#   the summary) when a slice lands.
+#   flaky = the run fails on some launches only (the cause is named in the
+#   reason); sos_tests.sh launches it FLAKY_RUNS (default 5) times per np and
+#   reports it STALE only when every launch passes. Trust a flaky STALE only at
+#   the default np set (2 3 4) against the default build (no progress-thread):
+#   a single-np run can pass every launch by chance, and a progress-thread
+#   library hides progress bugs that only the default build hits.
+#   Reasons name the missing routines (the link log lists all of them) and the
+#   slice that adds them; run/flaky reasons name the issue filed for the bug.
+#   A duplicate name, an unknown stage or a missing reason stops the run.
+
+# --- conformance bugs (not a missing routine), each filed as an issue
+shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the PEs' ASLR-placed heap bases are not congruent modulo 2^k, seen for 2^23 with 64 MiB free (#101; §shmem_malloc: shmem_align allocates a block with the requested alignment)
+
+# --- routines libopenshmem does not export yet
+alltoall               link   shmem_alltoall32 (#81)
+alltoalls              link   shmem_alltoalls32 (#81)
+get_nbi                link   shmem_long_get_nbi (#77)
+nop_collectives        link   shmem_alltoall32 +3 more (#81)
+put_nbi                link   shmem_long_put_nbi (#77)
+rma_coverage           link   shmem_char_get_nbi +15 more (#77)
+self_collectives       link   shmem_alltoall32 +3 more (#81)
+to_all                 link   shmem_longdouble_max_to_all +3 more (#84)
+zero_comm              link   shmem_getmem_nbi, shmem_putmem_nbi (#77)
+
+# --- notes on tests that pass (no entry)
+# reduce_active_set sets max_psync twice and never min_psync: harmless (SHMEM_SYNC_VALUE is 0, the array is in BSS)
+# ns never reads the swapped value: its pass shows only that shmem_long_swap returns, not swap conformance (#73)

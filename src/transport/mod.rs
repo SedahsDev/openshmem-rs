@@ -192,9 +192,10 @@ pub(crate) struct PeerSegment<'a> {
 /// The handle OWNS the source buffer while the operation may be in
 /// flight (the backend may read it lazily until completion).
 pub(crate) trait PutOpHandle {
-    /// Poll once, driving one round of backend progress first (the
-    /// crate's progress guarantee: a poll loop can never starve the
-    /// transport). `Ok(true)` once the put has completed; polling after
+    /// Poll once, driving one round of backend progress first while the
+    /// put is in flight (the crate's progress guarantee: a poll loop can
+    /// never starve the transport); an already-complete handle returns
+    /// without a round. `Ok(true)` once the put has completed; polling after
     /// completion keeps returning `Ok(true)`.
     ///
     /// Must be called on the PE's owning thread (the single-thread
@@ -215,7 +216,8 @@ pub(crate) trait PutOpHandle {
 /// The handle OWNS the destination buffer while the operation may be
 /// in flight (the backend writes it lazily).
 pub(crate) trait GetOpHandle {
-    /// Poll once, driving one round of backend progress first. Returns
+    /// Poll once, driving one round of backend progress first while the
+    /// get is in flight (an already-complete handle runs none). Returns
     /// `Ok(Some(bytes))` exactly once — on the poll that observes
     /// completion, handing back the filled destination buffer;
     /// `Ok(None)` while still in flight, and after completion (the
