@@ -91,8 +91,9 @@
 //! caller memory without copying it, so the entry points are `unsafe`:
 //! the source must stay unmodified, and the destination untouched, until
 //! that completion point. The backends bound what may accumulate without
-//! a quiet ([`crate::transport::NBI_OUTSTANDING_BOUND`]: a drain, never
-//! an error).
+//! a quiet ([`crate::transport::NBI_OUTSTANDING_BOUND`]: reaching it
+//! drains before the next post; only a failed drain is an error, and then
+//! that post did not happen).
 //!
 //! Self-targeted AMOs run on the bootstrap's self endpoint like any
 //! other (see "One atomic domain" above): with UCX 1.20 on a single
@@ -1301,8 +1302,11 @@ fn check_in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -
 ///
 /// [`Error::Usage`] for a PE outside the job, a data-segment address on
 /// a PE running another executable, or a range outside the symmetric
-/// region; a transport error from the post (or from the bound drain).
-/// A failure of the transfer itself is not attributed to this call: a
+/// region; a transport error from the post, or from the bound drain that
+/// runs before it. Every `Err` means this operation was NOT posted:
+/// `source` was never handed to the transport and may be reused at once
+/// (operations posted by earlier calls are unaffected and still complete
+/// at the next completion point). A failure of the transfer itself is not attributed to this call: a
 /// released UCX request reports no status to anyone (only an error the
 /// completion point's flush itself returns is reported); on libfabric the
 /// completion point's drain-count wait reports that some transmit failed.

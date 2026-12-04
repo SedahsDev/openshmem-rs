@@ -19,7 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `fi_write`/`fi_read` with a NULL context. `quiet` (so the barriers and
   `finalize`) is the completion point. The only state is a bounded
   count (`transport::NBI_OUTSTANDING_BOUND` = 1024): reaching it drains
-  (UCX worker flush / libfabric drain-count wait), never errors. Tests:
+  (UCX worker flush / libfabric drain-count wait) before the next post,
+  so a failed drain returns with that post not made. Tests:
   UCX + libfabric loopback unit tests for the bound and the completion
   point, and the C DVM example `examples/nbi_rma.c` (puts to and gets
   from every PE completed by quiet, by a barrier alone, a burst past the

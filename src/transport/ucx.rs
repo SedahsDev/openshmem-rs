@@ -192,7 +192,7 @@ pub struct UcxTransport {
     /// [`OutstandingRequests`] and [`crate::init::finalize`].
     outstanding: Arc<OutstandingRequests>,
     /// Non-blocking-implicit requests released to UCX while still in
-    /// flight since the last completion point (see [`Self::release_nbi`]
+    /// flight since the last completion point (see [`Self::post_nbi`]
     /// and [`crate::transport::NBI_OUTSTANDING_BOUND`]). A plain `Cell`:
     /// touched only on the PE's owning thread (the single-thread contract;
     /// the `progress-thread` feature's thread never reads it).
@@ -346,11 +346,13 @@ impl UcxTransport {
             // complete at the flush that point runs). The slice is only
             // the post's view; UCX keeps the raw pointer.
             let bytes = unsafe { std::slice::from_raw_parts(source, len) };
-            // SAFETY: the owning thread runs this closure (single-thread
-            // contract); the buffer outlives the operation (above); the
-            // endpoint and rkey belong to this worker.
-            let request = unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) }?;
-            self.release_nbi(worker, request)
+            self.post_nbi(
+                || flush_worker(worker),
+                // SAFETY: the owning thread runs this closure (single-thread
+                // contract); the buffer outlives the operation (above); the
+                // endpoint and rkey belong to this worker.
+                || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) },
+            )
         })
     }
 
@@ -374,49 +376,59 @@ impl UcxTransport {
             // and untouched by anything else until the next completion
             // point, the latest moment UCX writes it.
             let bytes = unsafe { std::slice::from_raw_parts_mut(dest, len) };
-            // SAFETY: as `post_put_nbi`.
-            let request = unsafe { post_raw_get(&peer.endpoint, bytes, address, rkey, params) }?;
-            self.release_nbi(worker, request)
+            self.post_nbi(
+                || flush_worker(worker),
+                // SAFETY: as `post_put_nbi`.
+                || unsafe { post_raw_get(&peer.endpoint, bytes, address, rkey, params) },
+            )
         })
     }
 
-    /// Hand an nbi request back to UCX and keep the released count
-    /// bounded (see [`crate::transport::NBI_OUTSTANDING_BOUND`]).
+    /// One nbi post under the released-request bound (see
+    /// [`crate::transport::NBI_OUTSTANDING_BOUND`]): drain first if this
+    /// post could reach the bound, then post, then release the request.
     ///
-    /// `None` (UCX completed the operation inline) costs nothing. A live
-    /// request is released at once with `ucp_request_free`, which UCX
-    /// defines for an incomplete request: "releases the non-blocking
-    /// request back to the library, regardless of its current state.
-    /// Communications operations associated with this request will make
-    /// progress internally" (`ucp.h`, UCX 1.20). The operation then
-    /// completes at the next flush — `quiet`'s `ucp_ep_flush_nbx` per
-    /// endpoint, "completed both at the origin and at the target" — so
-    /// nothing is kept per operation, only this count. When it reaches the
-    /// bound, a worker flush (`ucp_worker_flush_nbx`, the same contract
-    /// for every endpoint of the worker) drains everything before the call
-    /// returns and the count restarts.
+    /// The drain (`drain`: in production [`flush_worker`],
+    /// `ucp_worker_flush_nbx` — "All the AMO and RMA operations issued on
+    /// the worker prior to this call are completed both at the origin and
+    /// at the target", `ucp.h`, UCX 1.20) runs BEFORE `post`, like
+    /// libfabric's `drain_nbi_at_bound`, so an `Err` from this call always
+    /// means the new operation was NOT handed to UCX: a drain failure
+    /// returns before `post` runs, with the caller's buffer unused and the
+    /// count unchanged (the next post retries the drain); a `post` failure
+    /// is UCX refusing the operation. Draining after the post instead
+    /// would report an operation already released to UCX (and still
+    /// reading or writing the caller's buffer) as a failed post.
+    ///
+    /// `None` from `post` (UCX completed the operation inline) costs
+    /// nothing. A live request is released at once with
+    /// `ucp_request_free`, which UCX defines for an incomplete request:
+    /// "releases the non-blocking request back to the library, regardless
+    /// of its current state. Communications operations associated with
+    /// this request will make progress internally" (`ucp.h`, UCX 1.20).
+    /// The operation then completes at the next flush — `quiet`'s
+    /// `ucp_ep_flush_nbx` per endpoint, or the next bound drain — so
+    /// nothing is kept per operation, only this count, which never
+    /// exceeds `NBI_OUTSTANDING_BOUND - 1` when a post returns.
     ///
     /// Runs inside the post's `with` closure (one worker touch per post).
     /// Under `progress-thread` that means the bound drain holds the
     /// `LockedWorker` mutex across its flush wait, exactly as `quiet` does:
     /// ucx-rs's flush request borrows the worker for the closure, so the
     /// wait cannot release the lock between rounds.
-    fn release_nbi(
+    fn post_nbi(
         &self,
-        worker: &ucx_sys::worker::Worker,
-        request: Option<ucx_sys::Request>,
+        drain: impl FnOnce() -> Result<()>,
+        post: impl FnOnce() -> Result<Option<ucx_sys::Request>>,
     ) -> Result<()> {
-        let Some(request) = request else {
-            return Ok(());
-        };
-        request.free();
-        let released = self.nbi_released.get() + 1;
-        if released < crate::transport::NBI_OUTSTANDING_BOUND {
-            self.nbi_released.set(released);
-            return Ok(());
+        if self.nbi_released.get() + 1 >= crate::transport::NBI_OUTSTANDING_BOUND {
+            drain()?;
+            self.nbi_released.set(0);
         }
-        flush_worker(worker)?;
-        self.nbi_released.set(0);
+        if let Some(request) = post()? {
+            request.free();
+            self.nbi_released.set(self.nbi_released.get() + 1);
+        }
         Ok(())
     }
 }
@@ -707,7 +719,7 @@ impl Transport for UcxTransport {
     /// Handle-less put: `ucp_put_nbx` straight from the caller's buffer
     /// (no copy — §shmem_put_nbi lets the source stay in use until
     /// `shmem_quiet`), the request released at once (see
-    /// [`UcxTransport::release_nbi`]).
+    /// [`UcxTransport::post_nbi`]).
     unsafe fn put_nbi(
         &self,
         peer: &Self::Ep,
@@ -757,6 +769,9 @@ impl Transport for UcxTransport {
     fn quiet_ep(&self, peer: &Self::Ep) -> Result<()> {
         self.worker.with(|worker| {
             flush_endpoint(&peer.endpoint, worker)?;
+            // `nbi_released` is deliberately not reset: requests released
+            // toward OTHER endpoints may still be in flight, so the count
+            // stays an upper bound (the next bound drain only runs early).
             Ok(())
         })
     }
@@ -1428,7 +1443,7 @@ impl crate::transport::GetOpHandle for UcxGetOp {
 }
 
 /// Flush every endpoint of `worker` to remote completion: the nbi bound
-/// drain ([`UcxTransport::release_nbi`]). `ucp_worker_flush_nbx`: "All
+/// drain ([`UcxTransport::post_nbi`]). `ucp_worker_flush_nbx`: "All
 /// the AMO and RMA operations issued on the worker prior to this call are
 /// completed both at the origin and at the target when this call returns"
 /// (`ucp.h`, UCX 1.20). The same drive loop as [`flush_endpoint`], on the
@@ -1905,15 +1920,46 @@ mod tests {
         assert_eq!(lb.transport.nbi_released.get(), 0);
     }
 
+    /// `NO_IMM_CMPL` params for the bound tests: every nbi post returns a
+    /// live UCX request (the contiguous-bytes datatype is the raw-post
+    /// workaround the in-flight drop tests use too).
+    fn forced_request_params() -> ucx_sys::RequestParam {
+        RequestParamBuilder::new()
+            .no_imm_cmpl()
+            .datatype(ucx_sys::dt::dt_make_contig(1))
+            .build()
+    }
+
+    /// One 4-byte word per heap slot, distinct per slot: `NBI_OUTSTANDING_BOUND`
+    /// of them fill the 4 KiB loopback target.
+    fn bound_values() -> Vec<u32> {
+        use crate::transport::NBI_OUTSTANDING_BOUND;
+        (0..NBI_OUTSTANDING_BOUND as u32)
+            .map(|i| i.wrapping_mul(2_654_435_761))
+            .collect()
+    }
+
+    /// Count the target words that differ from `values` in `0..n`.
+    fn wrong_words(target: &[u8], values: &[u32], n: usize) -> usize {
+        target
+            .chunks_exact(4)
+            .take(n)
+            .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+            .zip(values)
+            .filter(|(a, b)| a != *b)
+            .count()
+    }
+
     /// The released-request bound (#77): with `NO_IMM_CMPL` every nbi post
-    /// returns a live UCX request, which `release_nbi` frees at once and
+    /// returns a live UCX request, which `post_nbi` frees at once and
     /// counts. Asserted: after `NBI_OUTSTANDING_BOUND - 1` puts the count
     /// is exactly that (one per released in-flight request, nothing
-    /// else kept); the put that reaches the bound drains (a worker flush)
-    /// instead of failing — the count restarts at 0 and EVERY put's bytes
-    /// are in the target with no `quiet` called; a further get is counted
-    /// again and `quiet` both completes it and restarts the count. What it
-    /// does NOT show: that the drain is what made the bytes land
+    /// else kept); the next put, which would reach the bound, drains first
+    /// (a worker flush) and then posts — so it succeeds, leaves the count
+    /// at 1, and every EARLIER put's bytes are in the target with no
+    /// `quiet` called; `quiet` then completes the last put and restarts
+    /// the count; a further get is counted again and completed by `quiet`.
+    /// What it does NOT show: that the drain is what made the bytes land
     /// (`NO_IMM_CMPL` defers UCX's completion report; the `self` lane may
     /// still copy at post time), nor UCX's internal reuse of the freed
     /// requests (`ucp_request_free` makes that UCX's job). The count
@@ -1922,17 +1968,9 @@ mod tests {
     fn loopback_nbi_released_requests_drain_at_the_bound() {
         use crate::transport::NBI_OUTSTANDING_BOUND;
         let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
-        // NO_IMM_CMPL forces a request; the contiguous-bytes datatype is
-        // the raw-post workaround the in-flight drop tests use too.
-        let params = RequestParamBuilder::new()
-            .no_imm_cmpl()
-            .datatype(ucx_sys::dt::dt_make_contig(1))
-            .build();
-        // 4-byte puts: BOUND of them fill the 4 KiB loopback target.
+        let params = forced_request_params();
         assert_eq!(NBI_OUTSTANDING_BOUND * 4, lb.target.len());
-        let values: Vec<u32> = (0..NBI_OUTSTANDING_BOUND as u32)
-            .map(|i| i.wrapping_mul(2_654_435_761))
-            .collect();
+        let values = bound_values();
         let post = |i: usize| {
             // SAFETY: `values` lives, unmodified, past every completion
             // point below; slot i lies inside the target.
@@ -1952,15 +1990,24 @@ mod tests {
         }
         assert_eq!(lb.transport.nbi_released.get(), NBI_OUTSTANDING_BOUND - 1);
         post(NBI_OUTSTANDING_BOUND - 1);
-        assert_eq!(lb.transport.nbi_released.get(), 0, "the bound drains");
-        // The drain completed every put: no quiet has run.
-        let landed: Vec<u32> = lb
-            .target
-            .chunks_exact(4)
-            .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
-            .collect();
-        let wrong = landed.iter().zip(&values).filter(|(a, b)| a != b).count();
-        assert_eq!(wrong, 0, "puts not complete after the bound drain");
+        assert_eq!(
+            lb.transport.nbi_released.get(),
+            1,
+            "the bound drains before the post, which is then counted"
+        );
+        // The drain completed every earlier put: no quiet has run.
+        assert_eq!(
+            wrong_words(&lb.target, &values, NBI_OUTSTANDING_BOUND - 1),
+            0,
+            "puts not complete after the bound drain"
+        );
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(lb.transport.nbi_released.get(), 0);
+        assert_eq!(
+            wrong_words(&lb.target, &values, NBI_OUTSTANDING_BOUND),
+            0,
+            "puts not complete after quiet"
+        );
 
         let mut dest = vec![0_u8; 64];
         // SAFETY: `dest` is not touched until after the quiet below.
@@ -1982,6 +2029,101 @@ mod tests {
             "quiet restarts the count"
         );
         assert!(dest[..] == lb.target[64..128], "nbi get after quiet");
+    }
+
+    /// A failing bound drain (#77 review): with the count at
+    /// `NBI_OUTSTANDING_BOUND - 1` (forced live requests), a post whose
+    /// drain fails (injected through `post_nbi`'s `drain` argument; the
+    /// real post closure is the production `post_raw_put` on the
+    /// loopback) must return that error WITHOUT posting — the post
+    /// closure never runs, so the caller's buffer was never handed to UCX
+    /// and may be reused — and leave the count unchanged, so the next
+    /// post (the production path, real `flush_worker`) retries the drain:
+    /// it succeeds and leaves the count at 1. Fails on the old
+    /// post-then-free-then-flush order (the post ran and its request was
+    /// already released when the flush error came back, and the retry
+    /// did not drain first, leaving the count at 0). What it does NOT
+    /// show: a real `ucp_worker_flush_nbx` failure (not injectable on a
+    /// healthy loopback).
+    #[test]
+    fn loopback_nbi_failed_bound_drain_posts_nothing_and_retries() {
+        use crate::transport::NBI_OUTSTANDING_BOUND;
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
+        let params = forced_request_params();
+        let values = bound_values();
+        let post = |i: usize| {
+            // SAFETY: `values` lives, unmodified, past the quiet below;
+            // slot i lies inside the target.
+            unsafe {
+                lb.transport.post_put_nbi(
+                    &lb.peer,
+                    values[i..].as_ptr().cast(),
+                    4,
+                    SymAddr::heap(i * 4),
+                    &params,
+                )
+            }
+            .expect("post nbi put")
+        };
+        for i in 0..NBI_OUTSTANDING_BOUND - 1 {
+            post(i);
+        }
+        assert_eq!(lb.transport.nbi_released.get(), NBI_OUTSTANDING_BOUND - 1);
+
+        let last = NBI_OUTSTANDING_BOUND - 1;
+        let (address, rkey) =
+            UcxTransport::remote(&lb.peer, SymAddr::heap(last * 4)).expect("slot address");
+        let posted = Cell::new(false);
+        let drained = Cell::new(false);
+        let result = lb.transport.worker.with(|_worker| {
+            lb.transport.post_nbi(
+                || {
+                    drained.set(true);
+                    Err(Error::Internal("injected bound-drain failure"))
+                },
+                || {
+                    posted.set(true);
+                    let bytes: &[u8] = word_bytes(&values[last]);
+                    // SAFETY: `values` outlives the quiet below; the
+                    // endpoint and rkey belong to this worker, on its
+                    // owning thread.
+                    unsafe { post_raw_put(&lb.peer.endpoint, bytes, address, rkey, &params) }
+                },
+            )
+        });
+        assert!(drained.get(), "the post that would reach the bound drains");
+        assert!(
+            matches!(result, Err(Error::Internal("injected bound-drain failure"))),
+            "the drain error is returned: {result:?}"
+        );
+        assert!(!posted.get(), "a failed bound drain must not post");
+        assert_eq!(
+            lb.transport.nbi_released.get(),
+            NBI_OUTSTANDING_BOUND - 1,
+            "a failed drain leaves the count unchanged"
+        );
+
+        // The retry runs the real drain first, then posts and counts.
+        post(last);
+        assert_eq!(
+            lb.transport.nbi_released.get(),
+            1,
+            "the next post retried the drain"
+        );
+        assert_eq!(
+            wrong_words(&lb.target, &values, NBI_OUTSTANDING_BOUND - 1),
+            0,
+            "the retried drain completed every earlier put"
+        );
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(wrong_words(&lb.target, &values, NBI_OUTSTANDING_BOUND), 0);
+    }
+
+    /// The native-endian bytes of one `u32` (a borrowed view, no copy).
+    fn word_bytes(word: &u32) -> &[u8] {
+        // SAFETY: a `u32` is 4 initialized bytes with no padding; the
+        // slice borrows `word` for its lifetime.
+        unsafe { std::slice::from_raw_parts((word as *const u32).cast::<u8>(), 4) }
     }
 
     /// Dropping an in-flight put request must run the cancel +

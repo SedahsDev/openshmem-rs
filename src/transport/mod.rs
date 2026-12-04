@@ -153,16 +153,21 @@ pub(crate) enum AmoWidth {
 /// mechanism leaves outstanding — UCX: requests released to UCX while
 /// still in flight (`ucp_request_free` on an incomplete request; an
 /// operation UCX completes inline is not counted); libfabric: transmits
-/// posted but not yet drained from the CQs (`posted - completed`). Once
-/// the count reaches the bound the backend **drains** — it completes
-/// everything outstanding (UCX: `ucp_worker_flush_nbx` + wait, the
-/// worker-wide form of `quiet`'s per-endpoint flush, right after the post
-/// that reached the bound; libfabric: `quiet`'s own CQ drain-count wait,
-/// before the next post) — so no nbi post returns with more than the
-/// bound outstanding. Reaching it is never an error; it only completes
-/// operations earlier than the next `shmem_quiet`, which the completion
-/// rule of §shmem_put_nbi / §shmem_get_nbi (complete after a subsequent
-/// `shmem_quiet`) allows.
+/// posted but not yet drained from the CQs (`posted - completed`). The
+/// backend **drains** — completes everything outstanding — BEFORE an nbi
+/// post that would otherwise exceed the bound (UCX: a
+/// `ucp_worker_flush_nbx` and its wait, the worker-wide form of `quiet`'s
+/// per-endpoint flush, when the post could take the count to the bound;
+/// libfabric: `quiet`'s own CQ
+/// drain-count wait, once the count has reached it) — so no nbi post
+/// returns with more than the bound outstanding. Reaching the bound is not
+/// itself an error; it only completes operations earlier than the next
+/// `shmem_quiet`, which the completion rule of §shmem_put_nbi /
+/// §shmem_get_nbi (complete after a subsequent `shmem_quiet`) allows. A
+/// drain that FAILS is returned as the post's error, and because the
+/// drain runs first, that error always means the new operation was not
+/// posted (its buffer was never handed to the transport) and the count is
+/// unchanged, so the next post retries the drain.
 pub(crate) const NBI_OUTSTANDING_BOUND: usize = 1024;
 
 /// The progress surface a backend's `Transport::Worker` exposes.
