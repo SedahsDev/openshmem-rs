@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shmem::error::Error;
 
 mod access;
+mod alltoall;
 mod amo;
 mod bcast_collect;
 mod coll;

@@ -236,6 +236,12 @@ The audit fails on any of these:
   barrier or alternation (`dest` must still be ready on every PE, as the
   specification requires). `source` is read only locally; `dest` must be
   symmetric (checked).
+- **`shmem_alltoall32/64`, `shmem_alltoalls32/64`** run on the same
+  framework (#81) as a direct exchange: block `j` goes straight into
+  member `j`'s `dest` with blocking puts (per element when `dst > 1`) and
+  one AMO signal per ordered pair per call; the own block is a local copy.
+  `pSync` is accepted but never used; `dest` must be symmetric over the
+  whole strided range (checked) and must not overlap `source` (checked).
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a
@@ -464,7 +470,7 @@ Tag v1.4.0 and later target 1.4.
   `progress-thread` library hides progress bugs that only the default
   build hits. Run and
   flaky entries are conformance bugs, not missing routines, and each
-  names its issue (`shmemalign`: #101).
+  names its issue (`shmemalign`: #101; `nop_collectives`: #108).
   A stage mismatch is only a NOTE, and a `link` entry that still fails
   to link for other symbols is not even that, so read the `LDFAIL` line
   when a slice lands. A malformed table row or list entry (duplicate

@@ -10,5 +10,3 @@
 #   Reasons name the missing routines and the slice that adds them.
 
 # --- routines libopenshmem does not export yet
-shmem_alltoall_example     link     shmem_alltoall64 (#81)
-shmem_alltoalls_example    link     shmem_alltoalls64 (#81)

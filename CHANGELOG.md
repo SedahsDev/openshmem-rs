@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Native alltoall and alltoalls (#81, §shmem_alltoall,
+  §shmem_alltoalls).** `collective::alltoall` and
+  `collective::alltoalls` (with the public `AlltoallLayout`: element
+  size, `nelems`, `dst`/`sst` element strides) run on the #80 framework as
+  a direct exchange: each member copies its own block into its own `dest`
+  locally, puts block `j` straight into member `j`'s `dest` (one put per
+  pair when `dst == 1`, packing a strided `source`; one put per element
+  otherwise), signals it, and waits once per other member — one signal per
+  ordered pair per call, so `pSync` is never read and back-to-back calls
+  need no barrier. Usage errors (stride < 1, short `source`, `dest`
+  outside its region, any byte of the `source` slice overlapping `dest`)
+  are raised before anything is posted. The C API exports
+  `shmem_alltoall32/64` and `shmem_alltoalls32/64` (symbol audit
+  +4); the spec's alltoall and alltoalls examples now pass, and so do
+  the SOS unit tests `alltoall`, `alltoalls` and `self_collectives`.
+  SOS `nop_collectives` now links and fails at run: the C collectives
+  reject NULL buffers with a zero count (#108).
 - **Non-blocking-implicit RMA (#77, §shmem_put_nbi / §shmem_get_nbi).**
   New core `rma::putmem_nbi` / `rma::getmem_nbi` (`unsafe`: they move
   caller memory in place) and the 28 C exports
@@ -64,11 +81,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each file against the sha256 of the inspected bytes in
   `tools/sos_tests.tsv`. The table also gives the reason for each of the
   25 excluded files. The results are compared with
-  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 60
-  tests pass at np 2/3/4 and 5 fail to link for routines that later
-  slices add. `shmemalign` is a flaky conformance failure:
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 63
+  tests pass at np 2/3/4 and 1 fails to link for routines that a later
+  slice adds. `shmemalign` is a flaky conformance failure:
   `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
-  congruent modulo the alignment (#101).
+  congruent modulo the alignment (#101), and `nop_collectives` fails at
+  run because the C collectives reject NULL buffers with a zero count
+  (#108).
 - **Native broadcast, collect and fcollect on a reusable collective
   framework (#80, §shmem_broadcast, §shmem_collect).** New core module
   `collective`: a `Team` (validated active set + member index) with three

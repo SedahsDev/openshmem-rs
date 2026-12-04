@@ -24,7 +24,7 @@ use shmem::error::Error;
 use crate::{check, fatal, pe_index, symmetric_address};
 
 /// The validated `(PE_start, logPE_stride, PE_size)` triple (shared with
-/// the reductions).
+/// the reductions and the alltoall routines).
 pub(crate) fn active_set(
     routine: &str,
     pe_start: c_int,
@@ -42,7 +42,7 @@ pub(crate) fn active_set(
 }
 
 /// `nelems` elements of `width` bytes, in bytes.
-fn byte_count(routine: &str, nelems: usize, width: usize) -> usize {
+pub(crate) fn byte_count(routine: &str, nelems: usize, width: usize) -> usize {
     match nelems.checked_mul(width) {
         Some(bytes) => bytes,
         None => fatal(routine, Error::Usage("nelems is too large")),
@@ -56,7 +56,7 @@ fn byte_count(routine: &str, nelems: usize, width: usize) -> usize {
 ///
 /// For `len > 0`, `source` must be valid for `len` byte reads for the
 /// duration of the call.
-unsafe fn source_bytes<'a>(source: *const c_void, len: usize) -> &'a [u8] {
+pub(crate) unsafe fn source_bytes<'a>(source: *const c_void, len: usize) -> &'a [u8] {
     if len == 0 {
         &[]
     } else {
