@@ -156,6 +156,8 @@ jobs:
         run: python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
       - name: "C API: long double ABI shims vs a C caller (#71)"
         run: openshmem-c/tools/longdouble_abi_check.sh
+      - name: "C API: long double / complex reduction combine helper vs a C reference (#84)"
+        run: openshmem-c/tools/reduce_combine_check.sh
       - name: "C API: examples and tests-c compile and link via oshcc"
         shell: bash -eo pipefail {0}
         run: |

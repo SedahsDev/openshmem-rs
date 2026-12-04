@@ -242,6 +242,19 @@ The audit fails on any of these:
   one AMO signal per ordered pair per call; the own block is a local copy.
   `pSync` is accepted but never used; `dest` must be symmetric over the
   whole strided range (checked) and must not overlap `source` (checked).
+- **`long double` and complex reductions** (`shmem_longdouble_*_to_all`,
+  `shmem_complex{f,d}_{sum,prod}_to_all`, #84) run on the same engine as
+  the other reductions (root-only combine, so every member gets
+  bit-identical bytes); only the combine step is C
+  (`src/reductions/combine.c`, built by `build.rs`), so the arithmetic is
+  the platform's own `long double` (x87 80-bit on x86_64, binary128 on
+  aarch64) and C's `_Complex` `+` / `*`. Complex `prod` is C11's multiply
+  with the Annex G infinity recovery (§Reductions defines none of its
+  own); `long double` `max`/`min` keep the left (lower members') value on
+  ties and on a right NaN, as for `float`/`double`. On x86_64 the six
+  padding bytes of each result are the root's.
+  `tools/reduce_combine_check.sh` checks the helper against a C reference
+  without a launcher (CI on x86_64; by hand on aarch64).
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a

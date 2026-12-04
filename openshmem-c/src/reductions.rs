@@ -2,7 +2,8 @@
 //! core's native reduction engine (`shmem::reduction`, #82): `and`, `or`,
 //! `xor` over `short`/`int`/`long`/`long long`, and `max`, `min`, `sum`,
 //! `prod` over those and `float`/`double`. The long double and complex
-//! variants are #84.
+//! variants (#84) are in the child module `reductions/extended.rs`, on the
+//! same wrapper.
 //!
 //! `pWrk` and `pSync` are accepted and never read or written: the engine
 //! keeps its scratch and sequence state in the framework's internal
@@ -143,3 +144,6 @@ reduction!(shmem_double_max_to_all, c_double, "double", Max);
 reduction!(shmem_double_min_to_all, c_double, "double", Min);
 reduction!(shmem_double_sum_to_all, c_double, "double", Sum);
 reduction!(shmem_double_prod_to_all, c_double, "double", Prod);
+
+// After `reduction!`: the child module invokes it (textual macro scope).
+mod extended;

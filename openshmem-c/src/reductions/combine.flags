@@ -1,0 +1,14 @@
+# C compiler flags for combine.c, one per line; `#` lines are comments.
+# Read by build.rs (cc crate) and tools/reduce_combine_check.sh, so the
+# library and the launcher-less check compile the helper identically.
+#
+# ISO C11 (no GNU extensions in the helper).
+-std=c11
+# No FMA contraction: each `*` and `+` rounds on its own, so a complex
+# product's plain-formula fast path is the one an ISO C build of the
+# caller's own reference computes (gcc contracts by default outside ISO
+# modes, clang within expressions; both fuse on aarch64).
+-ffp-contract=off
+-Wall
+-Wextra
+-Werror

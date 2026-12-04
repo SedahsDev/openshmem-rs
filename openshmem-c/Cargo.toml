@@ -26,6 +26,11 @@ doc = false
 # `ucx`/`libfabric`, the same compile-time option as the core).
 shmem = { package = "openshmem", path = "..", default-features = false }
 
+[build-dependencies]
+# Compiles the C combine helper of the long double / complex reductions
+# (src/reductions/combine.c, #84; see build.rs).
+cc = "1"
+
 [features]
 default = ["ucx"]
 ucx = ["shmem/ucx"]

@@ -9,14 +9,6 @@
 # --- #55 AMOs, wait, locks
 
 # --- #56 collectives
-shmem_complexd_prod_to_all
-shmem_complexd_sum_to_all
-shmem_complexf_prod_to_all
-shmem_complexf_sum_to_all
-shmem_longdouble_max_to_all
-shmem_longdouble_min_to_all
-shmem_longdouble_prod_to_all
-shmem_longdouble_sum_to_all
 
 # --- #57 remaining surface
 shmem_clear_cache_inv
