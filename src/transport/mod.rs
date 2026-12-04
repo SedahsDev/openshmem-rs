@@ -144,6 +144,32 @@ pub(crate) enum AmoWidth {
     W64,
 }
 
+/// The bound on non-blocking-implicit (`put_nbi`/`get_nbi`) operations a
+/// backend lets accumulate between completion points.
+///
+/// The nbi family is handle-less: the caller holds nothing, so the
+/// backend must keep its own in-flight state finite even for a program
+/// that posts without ever calling `quiet`. Each backend counts what its
+/// mechanism leaves outstanding — UCX: requests released to UCX while
+/// still in flight (`ucp_request_free` on an incomplete request; an
+/// operation UCX completes inline is not counted); libfabric: transmits
+/// posted but not yet drained from the CQs (`posted - completed`). The
+/// backend **drains** — completes everything outstanding — BEFORE an nbi
+/// post that would otherwise exceed the bound (UCX: a
+/// `ucp_worker_flush_nbx` and its wait, the worker-wide form of `quiet`'s
+/// per-endpoint flush, when the post could take the count to the bound;
+/// libfabric: `quiet`'s own CQ
+/// drain-count wait, once the count has reached it) — so no nbi post
+/// returns with more than the bound outstanding. Reaching the bound is not
+/// itself an error; it only completes operations earlier than the next
+/// `shmem_quiet`, which the completion rule of §shmem_put_nbi /
+/// §shmem_get_nbi (complete after a subsequent `shmem_quiet`) allows. A
+/// drain that FAILS is returned as the post's error, and because the
+/// drain runs first, that error always means the new operation was not
+/// posted (its buffer was never handed to the transport) and the count is
+/// unchanged, so the next post retries the drain.
+pub(crate) const NBI_OUTSTANDING_BOUND: usize = 1024;
+
 /// The progress surface a backend's `Transport::Worker` exposes.
 ///
 /// `progress` drives ONE round of the backend's progress engine; the
@@ -192,9 +218,10 @@ pub(crate) struct PeerSegment<'a> {
 /// The handle OWNS the source buffer while the operation may be in
 /// flight (the backend may read it lazily until completion).
 pub(crate) trait PutOpHandle {
-    /// Poll once, driving one round of backend progress first (the
-    /// crate's progress guarantee: a poll loop can never starve the
-    /// transport). `Ok(true)` once the put has completed; polling after
+    /// Poll once, driving one round of backend progress first while the
+    /// put is in flight (the crate's progress guarantee: a poll loop can
+    /// never starve the transport); an already-complete handle returns
+    /// without a round. `Ok(true)` once the put has completed; polling after
     /// completion keeps returning `Ok(true)`.
     ///
     /// Must be called on the PE's owning thread (the single-thread
@@ -215,7 +242,8 @@ pub(crate) trait PutOpHandle {
 /// The handle OWNS the destination buffer while the operation may be
 /// in flight (the backend writes it lazily).
 pub(crate) trait GetOpHandle {
-    /// Poll once, driving one round of backend progress first. Returns
+    /// Poll once, driving one round of backend progress first while the
+    /// get is in flight (an already-complete handle runs none). Returns
     /// `Ok(Some(bytes))` exactly once — on the poll that observes
     /// completion, handing back the filled destination buffer;
     /// `Ok(None)` while still in flight, and after completion (the
@@ -349,11 +377,55 @@ pub(crate) trait Transport: private::Sealed {
     /// posted (the caller short-circuits, mirroring `getmem`).
     fn get_nb(&self, ep: &Self::Ep, len: usize, target: SymAddr) -> Result<Self::GetOp>;
 
+    /// Post a handle-less non-blocking-implicit put (§shmem_put_nbi) of
+    /// the `len` bytes at `source` into the peer's region at `target`.
+    ///
+    /// Returns once the operation is posted; nothing the caller can see
+    /// tracks it. It is complete after the next [`Self::quiet`], or
+    /// earlier when the backend drains at [`NBI_OUTSTANDING_BOUND`]. The
+    /// backend may read `source` lazily until then. A zero `len` must not
+    /// be posted (the caller short-circuits).
+    ///
+    /// # Safety
+    ///
+    /// `source` must be valid for `len` byte reads, and the bytes must
+    /// stay valid and unmodified until the next completion point —
+    /// `quiet`, which `crate::barrier`'s barriers and `finalize` run.
+    unsafe fn put_nbi(
+        &self,
+        ep: &Self::Ep,
+        source: *const u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// Post a handle-less non-blocking-implicit get (§shmem_get_nbi) of
+    /// `len` bytes from the peer's region at `target` into `dest`.
+    ///
+    /// The bytes are in `dest` only once the next completion point
+    /// (as [`Self::put_nbi`]) has returned; before it, `dest` may hold
+    /// any mix of old and new bytes. A zero `len` must not be posted.
+    ///
+    /// # Safety
+    ///
+    /// `dest` must be valid for `len` byte writes until the next
+    /// completion point, and nothing else may access it until then.
+    unsafe fn get_nbi(
+        &self,
+        ep: &Self::Ep,
+        dest: *mut u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()>;
+
     /// Complete every outstanding operation this PE has posted
     /// (completion, not ordering: posted puts and AMOs are remotely
     /// complete when this returns, per the backend's own completion
     /// mechanism — UCX flushes each endpoint; libfabric waits its CQ
-    /// drain count out to the posted count).
+    /// drain count out to the posted count). `eps` is every connected
+    /// peer. This is also the completion point of [`Self::put_nbi`] /
+    /// [`Self::get_nbi`]: a get's bytes are in its destination when this
+    /// returns.
     fn quiet(&self, eps: &[&Self::Ep]) -> Result<()>;
 
     /// Complete outstanding operations for one PE.

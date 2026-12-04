@@ -7,8 +7,8 @@
 //! Everything here is transport puts and AMOs plus the progress-driving
 //! wait of [`crate::sync::progress_until`] — no PMIx, no UCC. (The
 //! UCC-backed `coll` module of the `collectives` feature is a
-//! separate path.) User `pSync` arrays (and, for the reductions to come,
-//! `pWrk`) are accepted by the C API and never read or written; the framework's own state lives
+//! separate path.) User `pSync` arrays (and the reductions' `pWrk`,
+//! [`crate::reduction`]) are accepted by the C API and never read or written; the framework's own state lives
 //! in the internal symmetric block [`crate::barrier::SyncState`] reserves
 //! at [`crate::init::init`], past the user-visible heap.
 //!
@@ -18,12 +18,11 @@
 //! calling PE's member index and the hot snapshot — and moves data with
 //! three primitives:
 //!
-//! * [`Team::put`]: a blocking transport put of local bytes to a member's
-//!   symmetric address. [`broadcast`], [`collect`] and [`fcollect`] also
-//!   put the calling PE's own block into its own `dest` through the self
-//!   endpoint; [`alltoall`] / [`alltoalls`] never put to the calling PE
-//!   (their own block is a plain local copy, see the direct exchange
-//!   below);
+//! * [`Team::put`]: a blocking transport put of local bytes to another
+//!   member's symmetric address (never the calling PE: a blocking put's
+//!   return promises a reusable source (§shmem_put), not that a self-put's
+//!   bytes are in place, so a PE's own block is a plain local copy,
+//!   [`place_own`]);
 //! * [`Team::signal`]: `fence`, then a 64-bit posted transport AMO add of
 //!   1 into the receiver's counter slot **for the sender's global PE**
 //!   (never a CPU atomic — locked decision #72; never to the sender
@@ -52,7 +51,10 @@
 //!   copy), coalesces adjacent blocks into one put, and is shared by
 //!   [`fcollect`] (fixed blocks in `dest`), [`collect`]'s count exchange
 //!   (one `u64` per member in the internal scratch) and its data phase
-//!   (prefix-sum offsets in `dest`);
+//!   (prefix-sum offsets in `dest`). Its first round forwards the
+//!   caller's own block straight from local memory, so every caller
+//!   places that block LOCALLY first ([`place_own`], or a local store
+//!   into its own scratch slot) — never with a self-put;
 //! * the direct exchange of [`alltoall`] / [`alltoalls`]: every block
 //!   has exactly one destination, so member `i` puts block `j` straight
 //!   into member `j`'s `dest` and signals it, for `j = i + 1, i + 2, ...`
@@ -97,7 +99,9 @@
 //! after `s` entered `X`, which (by fact 2) is after `s` finished every
 //! earlier common call `Y`. Finishing `Y`'s data phase requires every
 //! member's data-phase signals (the dissemination schedule gives every
-//! member a causal chain from every other member's first round), and a
+//! member a causal chain from every other member's first round; a call
+//! rejected after its count exchange still runs those signals, without
+//! data, for exactly this reason), and a
 //! member reads the scratch only during the count phase that precedes
 //! its own data phase — so no write for `X` can land while a member still
 //! reads its `Y` counts. Back-to-back calls, and calls on overlapping
@@ -135,7 +139,9 @@
 //!    followed by ONE [`Team::signal`] to that member, and a [`Team::wait`]
 //!    for each signal this PE expects. The pair counts must be a pure
 //!    function of the collective's equal-on-every-member arguments (fact
-//!    1): send a signal even when the round moves zero bytes.
+//!    1): send a signal even when the round moves zero bytes. Data for
+//!    the calling PE itself is a local copy ([`place_own`], after
+//!    [`check_disjoint`]); [`Team::put`] refuses the own PE.
 //! 3. Reuse a schedule if one fits ([`allgather`] with your own [`Block`]
 //!    layout, [`binomial_children`]/[`binomial_parent`],
 //!    [`crate::barrier::schedule`] for dissemination or recursive
@@ -167,17 +173,26 @@ use crate::transport::{AmoPostOp, AmoWidth, Backend, Transport};
 /// Bytes per counter or scratch slot.
 const SLOT_BYTES: usize = std::mem::size_of::<u64>();
 
+/// Bytes per reduction scratch slot ([`crate::reduction`], #82): the
+/// largest partial result one member sends its tree parent in one chunk.
+/// A multiple of every reduction element width, so a chunk always holds
+/// whole elements.
+pub(crate) const REDUCE_SLOT_BYTES: usize = 1024;
+
 /// The framework's per-PE state, held by [`crate::barrier::SyncState`]
 /// in the hot snapshot.
 ///
 /// Its symmetric block (same heap offset on every PE, zeroed by
 /// `SyncState::reserve` before the handshake publishes the heap) is laid
-/// out as `[signal counters: n_pes u64 | scratch: n_pes u64]`:
+/// out as `[signal counters: n_pes u64 | scratch: n_pes u64 | reduction
+/// scratch: n_pes x REDUCE_SLOT_BYTES]`:
 ///
 /// * signal slot `s` on PE `j` counts every collective signal PE `s` has
 ///   sent PE `j` (cumulative, never reset);
 /// * scratch slot `s` on PE `j` holds PE `s`'s contribution to the
-///   current count exchange ([`collect`]).
+///   current count exchange ([`collect`]);
+/// * reduction slot `s` on PE `j` holds the partial result PE `s` sent
+///   its tree parent `j` for the current chunk ([`crate::reduction`]).
 ///
 /// `consumed[s]` counts the signals this PE has consumed from PE `s`; it
 /// is process-local and touched only by the PE's one application thread
@@ -186,15 +201,16 @@ const SLOT_BYTES: usize = std::mem::size_of::<u64>();
 pub(crate) struct CollState {
     signals: usize,
     scratch: usize,
+    reduce: usize,
     consumed: Box<[AtomicU64]>,
 }
 
 impl CollState {
     /// Bytes of the framework's block for a job of `n_pes` PEs: one
-    /// signal slot and one scratch slot per PE.
+    /// signal slot, one scratch slot and one reduction slot per PE.
     pub(crate) fn block_bytes(n_pes: usize) -> Result<usize> {
         n_pes
-            .checked_mul(2 * SLOT_BYTES)
+            .checked_mul(2 * SLOT_BYTES + REDUCE_SLOT_BYTES)
             .ok_or(Error::Usage("collective sync block size overflow"))
     }
 
@@ -204,6 +220,7 @@ impl CollState {
         Self {
             signals: offset,
             scratch: offset + n_pes * SLOT_BYTES,
+            reduce: offset + 2 * n_pes * SLOT_BYTES,
             consumed: (0..n_pes).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -216,6 +233,11 @@ impl CollState {
     /// The heap offset of PE `pe`'s scratch slot (on any PE).
     fn scratch_offset(&self, pe: usize) -> usize {
         self.scratch + pe * SLOT_BYTES
+    }
+
+    /// The heap offset of PE `pe`'s reduction slot (on any PE).
+    fn reduce_offset(&self, pe: usize) -> usize {
+        self.reduce + pe * REDUCE_SLOT_BYTES
     }
 
     /// This PE's local `u64` slot at heap offset `offset` inside the
@@ -237,7 +259,12 @@ impl CollState {
         // the `wait` that observed the delivering put's signal, and never
         // while a put to the same slot can be in flight (each slot is
         // delivered once per call; see the scratch argument in the module
-        // docs). The application thread sequences both accesses.
+        // docs). The one exception to "peers write it through the
+        // transport" is this PE's scratch slot for ITSELF: no peer ever
+        // writes it (an allgather never delivers a block to its owner),
+        // and this PE writes it with a plain atomic store
+        // ([`Team::set_own_scratch`]) before its count exchange. The
+        // application thread sequences both accesses.
         unsafe { AtomicU64::from_ptr(address as *mut u64) }
     }
 }
@@ -368,15 +395,43 @@ impl<'h> Team<'h> {
         }
     }
 
+    /// The reduction slot for global PE `pe` as a block
+    /// ([`REDUCE_SLOT_BYTES`], in the internal reserved block): where PE
+    /// `pe` puts its partial result on its tree parent, and where the
+    /// parent reads it ([`crate::reduction`]).
+    pub(crate) fn reduce_block(&self, pe: usize) -> Block {
+        let offset = self.state().reduce_offset(pe);
+        Block {
+            addr: SymAddr::heap(offset),
+            local: self.hot.heap_base as usize + offset,
+            len: REDUCE_SLOT_BYTES,
+        }
+    }
+
     /// Read this PE's scratch slot for global PE `pe`.
     pub(crate) fn scratch_value(&self, pe: usize) -> u64 {
         CollState::local_slot(self.hot, self.state().scratch_offset(pe)).load(Ordering::Acquire)
     }
 
+    /// Store `value` into this PE's scratch slot for ITSELF — its own
+    /// block of a count exchange, placed locally before the
+    /// [`allgather`] that forwards it (a plain store: no peer writes this
+    /// slot, see [`CollState::local_slot`]).
+    pub(crate) fn set_own_scratch(&self, value: u64) {
+        let offset = self.state().scratch_offset(self.hot.rank as usize);
+        CollState::local_slot(self.hot, offset).store(value, Ordering::Relaxed);
+    }
+
     /// Blocking put of `bytes` to member `member`'s symmetric address
-    /// `dst` (the calling PE included). `bytes` is reusable on return
-    /// (the transport's blocking window). An empty `bytes` posts nothing.
+    /// `dst` — never the calling PE's own (an `Error::Internal`): a
+    /// blocking put returns "after the data has been copied out of the
+    /// source array" (§shmem_put), which does not say a self-put's bytes
+    /// are in place, so the own block is a local copy ([`place_own`]).
+    /// An empty `bytes` posts nothing.
     pub(crate) fn put(&self, member: usize, bytes: &[u8], dst: SymAddr) -> Result<()> {
+        if member == self.index {
+            return Err(Error::Internal("a collective put to its own PE"));
+        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -449,13 +504,73 @@ pub(crate) fn allgather_round(index: usize, size: usize, distance: usize) -> (us
     ((index + size + 1 - count) % size, count)
 }
 
+/// The blocks member `index` forwards in the [`allgather`] round at
+/// `distance`, as coalesced runs of the `block` layout (what
+/// [`allgather`] reads from local memory and puts to `index + distance`).
+pub(crate) fn round_runs(
+    index: usize,
+    size: usize,
+    distance: usize,
+    block: impl Fn(usize) -> Block,
+) -> Vec<Block> {
+    let (first, count) = allgather_round(index, size, distance);
+    coalesce((0..count).map(|k| block((first + k) % size)))
+}
+
+/// Reject a source range `[source, + source_len)` (local addresses) that
+/// overlaps this PE's `dest` range `[dest_local, + dest_len)`.
+/// §shmem_collect gives overlapping `source` and `dest` arrays no meaning
+/// (undefined), and the own block is copied out of `source` while peers
+/// write the rest of `dest`, so the concatenations raise it as
+/// [`Error::Usage`]. Empty ranges never overlap; an end past `usize::MAX`
+/// saturates (it still overlaps anything after its start). The alltoalls
+/// use it too, on the whole `source` borrow ([`check_source`]).
+pub(crate) fn check_disjoint(
+    source: usize,
+    source_len: usize,
+    dest_local: usize,
+    dest_len: usize,
+    what: &'static str,
+) -> Result<()> {
+    let ends_after = |start: usize, len: usize, other: usize| start.saturating_add(len) > other;
+    if source_len > 0
+        && dest_len > 0
+        && ends_after(dest_local, dest_len, source)
+        && ends_after(source, source_len, dest_local)
+    {
+        return Err(Error::Usage(what));
+    }
+    Ok(())
+}
+
+/// Place this PE's own block: copy `source` into `own` with a plain
+/// local copy. Program order makes it visible to this PE's later reads
+/// (the [`allgather`] precondition, and "`dest` complete on return")
+/// whatever the transport's self-put completion semantics.
+///
+/// # Safety
+///
+/// `[own.local, + own.len)` must be a writable range of this PE's mapped
+/// symmetric memory (bounds-checked, e.g. by [`Team::local`]) that no
+/// peer writes during the call and that does not overlap `source`
+/// ([`check_disjoint`]); `own.len == source.len()`.
+pub(crate) unsafe fn place_own(own: Block, source: &[u8]) {
+    debug_assert_eq!(own.len, source.len());
+    if !source.is_empty() {
+        // SAFETY: the caller contract above.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), own.local as *mut u8, own.len) };
+    }
+}
+
 /// Bruck-style allgather over the dissemination schedule: on return this
 /// PE's local copy of every member's block (as `block` lays them out)
 /// holds that member's data.
 ///
 /// Precondition: this PE's own block (`block(team.index())`) is already
-/// in place locally. In the round at distance `d` member `i` puts the
-/// blocks `[i - m + 1, i]` (`m = min(d, n - d)`, cyclic) to member
+/// in place locally — placed by a local copy or store, never a self-put
+/// (the first round forwards exactly that block, read from local memory;
+/// `tests::allgather_first_round_*`, `tests::allgather_bytes_model_*`).
+/// In the round at distance `d` member `i` puts the blocks `[i - m + 1, i]` (`m = min(d, n - d)`, cyclic) to member
 /// `i + d`, signals it, and waits for member `i - d`, which delivers
 /// `[i - d - m + 1, i - d]`; after the last round every member holds all
 /// `n` blocks. Each member's blocks reach every other member exactly
@@ -466,8 +581,7 @@ pub(crate) fn allgather(team: &Team<'_>, block: impl Fn(usize) -> Block) -> Resu
     let (size, index) = (team.size(), team.index());
     for (to, from) in schedule(index, size) {
         let distance = (to + size - index) % size;
-        let (first, count) = allgather_round(index, size, distance);
-        for run in coalesce((0..count).map(|k| block((first + k) % size))) {
+        for run in round_runs(index, size, distance, &block) {
             // SAFETY: `run` covers whole blocks of the caller's layout,
             // whose local ranges the caller validated (`Team::local`, or
             // the reserved scratch block). They are blocks this PE
@@ -551,9 +665,11 @@ pub fn broadcast(
 ///
 /// `dest` must hold `pe_size * source.len()` bytes; member `k`'s block
 /// lands at byte `k * source.len()`. The calling PE's own block goes into
-/// its `dest` through its self endpoint, the rest by [`allgather`]. On
-/// return the calling PE's `dest` is complete and `source` is reusable.
-/// Errors as [`broadcast`].
+/// its `dest` with a local copy ([`place_own`]), the rest by
+/// [`allgather`]. On return the calling PE's `dest` is complete and
+/// `source` is reusable. Errors as [`broadcast`]; in addition a `source`
+/// that overlaps this PE's `dest` range (no meaning in §shmem_collect) is
+/// [`Error::Usage`], raised before anything is posted.
 pub fn fcollect(
     dest: impl Into<SymAddr>,
     source: &[u8],
@@ -574,9 +690,58 @@ pub fn fcollect(
             local: base + member * len,
             len,
         };
-        team.put(team.index(), source, block(team.index()).addr)?;
+        check_disjoint(
+            source.as_ptr() as usize,
+            len,
+            base,
+            total,
+            "fcollect source and dest overlap",
+        )?;
+        // SAFETY: the own block lies inside `[base, + total)`, which
+        // `Team::local` bounds-checked against this PE's mapped region
+        // and which does not overlap `source` (checked above); peers write
+        // only the other members' blocks of this PE's `dest`, and the user
+        // may not touch `dest` during the call.
+        unsafe { place_own(block(team.index()), source) };
         allgather(&team, block)
     })
+}
+
+/// [`collect`]'s data-phase layout from the exchanged counts: every
+/// member's byte offset and length in `dest` and this PE's local address
+/// of `dest`, after the checks that can only run once the total is known
+/// (the counts fit, `dest` holds the total, `source` does not overlap
+/// it).
+fn data_layout(
+    team: &Team<'_>,
+    dest: SymAddr,
+    source: &[u8],
+) -> Result<(Vec<usize>, Vec<usize>, usize)> {
+    let size = team.size();
+    let mut offsets = Vec::with_capacity(size);
+    let mut lens = Vec::with_capacity(size);
+    let mut total = 0usize;
+    for member in 0..size {
+        let len = usize::try_from(team.scratch_value(team.pe(member)))
+            .map_err(|_| Error::Usage("collect element count overflow"))?;
+        offsets.push(total);
+        lens.push(len);
+        total = total
+            .checked_add(len)
+            .ok_or(Error::Usage("collect destination size overflow"))?;
+    }
+    let base = team.local(dest, total)?;
+    // Every member tests the same range (the largest count, from the same
+    // symmetric `source`), so the rejection is uniform.
+    let widest = lens.iter().copied().max().unwrap_or(0);
+    check_disjoint(
+        source.as_ptr() as usize,
+        widest,
+        base,
+        total,
+        "collect source and dest overlap",
+    )?;
+    Ok((offsets, lens, base))
 }
 
 /// Concatenate every member's `source` into `dest` on every member, in
@@ -587,10 +752,19 @@ pub fn fcollect(
 /// framework's per-PE scratch slots (see the module docs), from which
 /// every member computes the same exclusive prefix sum; then the data,
 /// member `k`'s block at byte `sum(len_0 .. len_{k-1})` of `dest`. `dest`
-/// must hold the total. On return the calling PE's `dest` is complete and
+/// must hold the total. Each phase places the calling PE's own block
+/// locally (a store into its own scratch slot, then [`place_own`]) before
+/// its [`allgather`]. On return the calling PE's `dest` is complete and
 /// `source` is reusable. Errors as [`broadcast`], except that the `dest`
-/// range can only be checked after the count exchange (an error there is
-/// raised mid-call).
+/// range can only be checked after the count exchange. Likewise a
+/// `source` that overlaps `dest` (no meaning in §shmem_collect) is
+/// [`Error::Usage`] raised after the count exchange: every member tests
+/// the range `[source, + the largest member count)`, so when every
+/// member passes the same symmetric `source` and `dest` (§shmem_collect
+/// requires it) all of them reject together. A member that rejects after
+/// the count exchange puts no data but still sends and waits for the
+/// data phase's signals, so the pair counts stay matched and later calls
+/// are unaffected.
 pub fn collect(
     dest: impl Into<SymAddr>,
     source: &[u8],
@@ -600,33 +774,40 @@ pub fn collect(
 ) -> Result<()> {
     crate::init::with_hot(|hot| {
         let team = Team::new(hot, pe_start, log_pe_stride, pe_size)?;
-        let (size, index) = (team.size(), team.index());
+        let index = team.index();
         let dest = dest.into();
         // Phase 1: the byte counts, one scratch slot per global PE.
-        let count = (source.len() as u64).to_ne_bytes();
-        let own = team.scratch_block(team.pe(index));
-        team.put(index, &count, own.addr)?;
+        team.set_own_scratch(source.len() as u64);
         allgather(&team, |member| team.scratch_block(team.pe(member)))?;
-        let mut offsets = Vec::with_capacity(size);
-        let mut lens = Vec::with_capacity(size);
-        let mut total = 0usize;
-        for member in 0..size {
-            let len = usize::try_from(team.scratch_value(team.pe(member)))
-                .map_err(|_| Error::Usage("collect element count overflow"))?;
-            offsets.push(total);
-            lens.push(len);
-            total = total
-                .checked_add(len)
-                .ok_or(Error::Usage("collect destination size overflow"))?;
-        }
-        // Phase 2: the data at the prefix-sum offsets.
-        let base = team.local(dest, total)?;
+        // Every error from here on is a function of the exchanged counts
+        // and of `dest`/`source` (the same on every member under the
+        // §shmem_collect argument rules), so every member raises it
+        // together; it still runs the data phase's signals, with no data,
+        // because that phase is what orders a later call's count writes
+        // after this call's count reads (the scratch argument).
+        let layout = data_layout(&team, dest, source);
+        let (offsets, lens, base) = match layout {
+            Ok(layout) => layout,
+            Err(error) => {
+                allgather(&team, |_| Block {
+                    addr: dest,
+                    local: 0,
+                    len: 0,
+                })?;
+                return Err(error);
+            }
+        };
         let block = |member: usize| Block {
             addr: advance(dest, offsets[member]),
             local: base + offsets[member],
             len: lens[member],
         };
-        team.put(index, source, block(index).addr)?;
+        // SAFETY: as in `fcollect`: the own block lies inside `dest`'s
+        // range `[base, + total)`, which `data_layout` bounds-checked and
+        // found disjoint from `[source, + widest)` (`widest >=
+        // source.len()`, this PE's own count); no peer writes this PE's
+        // own block.
+        unsafe { place_own(block(index), source) };
         allgather(&team, block)
     })
 }
@@ -786,28 +967,6 @@ fn check_source(
     )
 }
 
-/// Reject a source range `[source, + source_len)` (local addresses) that
-/// overlaps this PE's `dest` range `[dest_local, + dest_len)` as
-/// [`Error::Usage`] (`what`). Empty ranges never overlap; an end past
-/// `usize::MAX` saturates (it still overlaps anything after its start).
-pub(crate) fn check_disjoint(
-    source: usize,
-    source_len: usize,
-    dest_local: usize,
-    dest_len: usize,
-    what: &'static str,
-) -> Result<()> {
-    let ends_after = |start: usize, len: usize, other: usize| start.saturating_add(len) > other;
-    if source_len > 0
-        && dest_len > 0
-        && ends_after(dest_local, dest_len, source)
-        && ends_after(source, source_len, dest_local)
-    {
-        return Err(Error::Usage(what));
-    }
-    Ok(())
-}
-
 /// The direct exchange behind [`alltoall`] and [`alltoalls`] (see the
 /// module docs' schedules).
 ///
@@ -948,7 +1107,10 @@ mod tests {
 
     #[test]
     fn coll_state_layout_is_signals_then_scratch() {
-        assert_eq!(CollState::block_bytes(5).unwrap(), 80);
+        assert_eq!(
+            CollState::block_bytes(5).unwrap(),
+            80 + 5 * REDUCE_SLOT_BYTES
+        );
         assert!(matches!(
             CollState::block_bytes(usize::MAX),
             Err(Error::Usage(_))
@@ -958,11 +1120,15 @@ mod tests {
         assert_eq!(state.signal_offset(4), 96);
         assert_eq!(state.scratch_offset(0), 104);
         assert_eq!(state.scratch_offset(4), 136);
+        assert_eq!(state.reduce_offset(0), 144);
+        assert_eq!(state.reduce_offset(4), 144 + 4 * REDUCE_SLOT_BYTES);
+        // Every reduction element width divides a slot.
+        assert!([2, 4, 8].iter().all(|w| REDUCE_SLOT_BYTES % w == 0));
         // The barrier's block precedes the collective block and the total
         // is what `init` reserves.
         assert_eq!(
             crate::barrier::SyncState::block_bytes(5).unwrap(),
-            5 * 8 + 80
+            5 * 8 + 80 + 5 * REDUCE_SLOT_BYTES
         );
     }
 
@@ -1085,6 +1251,147 @@ mod tests {
             }
             for (index, blocks) in held.iter().enumerate() {
                 assert_eq!(blocks.len(), size, "size {size}: member {index} incomplete");
+            }
+        }
+    }
+
+    /// Every overlap of a non-empty source with a non-empty `dest` range
+    /// is rejected (in-place, front, tail, containing, contained); empty
+    /// ranges and exactly adjacent ranges are not.
+    #[test]
+    fn check_disjoint_rejects_every_overlap() {
+        let overlaps =
+            |source: usize, len: usize| check_disjoint(source, len, 100, 40, "o").is_err();
+        for (source, len) in [
+            (100, 8),
+            (96, 8),
+            (136, 8),
+            (90, 60),
+            (110, 4),
+            (139, 1),
+            (99, 2),
+        ] {
+            assert!(
+                overlaps(source, len),
+                "[{source}, +{len}) overlaps [100, +40)"
+            );
+        }
+        for (source, len) in [(92, 8), (140, 8), (0, 100), (140, 1), (110, 0)] {
+            assert!(!overlaps(source, len), "[{source}, +{len}) is disjoint");
+        }
+        assert!(check_disjoint(100, 8, 100, 0, "o").is_ok(), "empty dest");
+        assert!(check_disjoint(usize::MAX - 4, 8, usize::MAX - 2, 2, "o").is_err());
+    }
+
+    /// The allgather precondition, structurally: for every size up to 130
+    /// the first round of every member forwards exactly ONE block, its
+    /// own — the block it must have placed locally before the call's
+    /// first put, since nothing has been delivered to it yet.
+    #[test]
+    fn allgather_first_round_forwards_only_the_own_block() {
+        for size in 2..=130usize {
+            for index in 0..size {
+                let (to, _) = schedule(index, size).next().expect("a first round");
+                let distance = (to + size - index) % size;
+                assert_eq!(
+                    allgather_round(index, size, distance),
+                    (index, 1),
+                    "size {size}"
+                );
+            }
+        }
+    }
+
+    /// Replay [`allgather`] at the byte level on `size` simulated PEs'
+    /// `dest` buffers (pre-filled with a sentinel): optionally place each
+    /// member's own block with the real [`place_own`], then for every
+    /// round copy the real [`round_runs`] of every member out of ITS
+    /// buffer (local memory, as `allgather` reads it) into the receiver's
+    /// buffer at the same symmetric offset. Returns whether every buffer
+    /// ends as the member-order concatenation with the sentinel tail
+    /// intact.
+    fn allgather_bytes_model(lens: &[usize], place: bool) -> bool {
+        const SENTINEL: u8 = 0xEE;
+        const OFFSET: usize = 64; // the simulated `dest` heap offset
+        let size = lens.len();
+        let offsets: Vec<usize> = lens
+            .iter()
+            .scan(0, |sum, &len| {
+                let at = *sum;
+                *sum += len;
+                Some(at)
+            })
+            .collect();
+        let total: usize = lens.iter().sum();
+        let sources: Vec<Vec<u8>> = (0..size).map(|k| dvm_pattern(size, k, lens[k])).collect();
+        let mut buffers: Vec<Vec<u8>> = vec![vec![SENTINEL; total + 8]; size];
+        let ptrs: Vec<*mut u8> = buffers
+            .iter_mut()
+            .map(|buffer| buffer.as_mut_ptr())
+            .collect();
+        let (offsets, ptrs) = (&offsets, &ptrs);
+        let block = |pe: usize| {
+            move |member: usize| Block {
+                addr: SymAddr::heap(OFFSET + offsets[member]),
+                local: ptrs[pe] as usize + offsets[member],
+                len: lens[member],
+            }
+        };
+        if place {
+            for (pe, source) in sources.iter().enumerate() {
+                // SAFETY: inside `buffers[pe]` (offset + len <= total),
+                // disjoint from the separately allocated `source`.
+                unsafe { place_own(block(pe)(pe), source) };
+            }
+        }
+        for round in 0..schedule(0, size).count() {
+            let mut sends = Vec::new();
+            for pe in 0..size {
+                let (to, _) = schedule(pe, size).nth(round).unwrap();
+                let distance = (to + size - pe) % size;
+                for run in round_runs(pe, size, distance, block(pe)) {
+                    // SAFETY: a run of whole blocks inside `buffers[pe]`.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(run.local as *const u8, run.len) };
+                    sends.push((to, run.addr.offset() as usize - OFFSET, bytes.to_vec()));
+                }
+            }
+            for (to, at, bytes) in sends {
+                // SAFETY: `at + len <= total`, inside `buffers[to]`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptrs[to].add(at), bytes.len())
+                };
+            }
+        }
+        let expected: Vec<u8> = sources.concat().into_iter().chain([SENTINEL; 8]).collect();
+        (0..size).all(|pe| {
+            // SAFETY: `buffers[pe]` is `total + 8` bytes long.
+            let observed = unsafe { std::slice::from_raw_parts(ptrs[pe], total + 8) };
+            observed == expected.as_slice()
+        })
+    }
+
+    /// The byte-level allgather model, fixed and variable (zero
+    /// included) block lengths, every size up to 40: with the own block
+    /// placed locally first every member ends complete; WITHOUT the
+    /// placement (an own block not yet in place when the first round
+    /// reads it — what a self-put not yet delivered would leave) the
+    /// same replay ends wrong, for every size including 1 (the
+    /// non-vacuity check). It replays the schedule sequentially; it does
+    /// not exercise a transport or the signal/wait ordering.
+    #[test]
+    fn allgather_bytes_model_needs_the_own_block_in_place() {
+        for size in 1..=40usize {
+            let fixed = vec![5usize; size];
+            let variable: Vec<usize> = (0..size)
+                .map(|k| if k % 3 == 1 { 0 } else { k % 7 + 1 })
+                .collect();
+            for lens in [&fixed, &variable] {
+                assert!(allgather_bytes_model(lens, true), "size {size} {lens:?}");
+                assert!(
+                    !allgather_bytes_model(lens, false),
+                    "size {size}: vacuous without placement"
+                );
             }
         }
     }
@@ -1522,6 +1829,68 @@ mod tests {
                 Err(Error::Usage(_))
             ));
         }
+        // A `source` overlapping `dest` (§shmem_collect gives it no
+        // meaning) is a usage error on every member — fcollect before
+        // anything is posted, collect after its count exchange — and the
+        // pair counts stay matched, so the checked calls after it succeed.
+        // Every member passes the same symmetric `source` (here inside the
+        // `dests` allocation, which is far larger than `2 * total`).
+        let len = 12;
+        let total = len * n;
+        dvm_fill(dests_local, 2 * total + 8, SENTINEL);
+        crate::barrier::barrier_all().expect("barrier before the overlap checks");
+        // SAFETY: `[at, + bytes)` lies inside the `dests` allocation, which
+        // no peer writes while these slices are live (the overlapping
+        // calls are rejected before any data is put; the adjacent call's
+        // puts land in `[dests, + total)` only).
+        let symmetric = |at: usize, bytes: usize| unsafe {
+            std::slice::from_raw_parts(dests_local.add(at), bytes)
+        };
+        for (at, what) in [(0, "in place"), (total - 4, "tail"), (total / 2, "middle")] {
+            assert!(
+                matches!(
+                    fcollect(dests, symmetric(at, len), 0, 0, n),
+                    Err(Error::Usage(_))
+                ),
+                "PE {me}: fcollect with a {what} overlapping source"
+            );
+        }
+        assert!(matches!(
+            collect(dests, symmetric(total - 4, len), 0, 0, n),
+            Err(Error::Usage(_))
+        ));
+        // Only member 0 contributes, and its source overlaps; the members
+        // with an empty `source` at the same address reject too.
+        let mine = if me == 0 { len } else { 0 };
+        assert!(
+            matches!(
+                collect(dests, symmetric(len - 4, mine), 0, 0, n),
+                Err(Error::Usage(_))
+            ),
+            "PE {me}: collect rejection is uniform"
+        );
+        // Exactly adjacent (`source` right past `dest`): accepted.
+        let pattern = dvm_pattern(7, me, len);
+        // SAFETY: inside the `dests` allocation, between barriers.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), dests_local.add(total), len) };
+        crate::barrier::barrier_all().expect("barrier before the adjacent call");
+        fcollect(dests, symmetric(total, len), 0, 0, n).expect("adjacent fcollect");
+        let expected: Vec<u8> = (0..n)
+            .flat_map(|k| dvm_pattern(7, k, len))
+            .chain(pattern.iter().copied())
+            .collect();
+        assert_eq!(
+            dvm_mismatches(&dvm_read(dests_local, total + len), &expected),
+            0,
+            "PE {me}: adjacent fcollect dest (and its untouched source)"
+        );
+        crate::barrier::barrier_all().expect("barrier before the last collect");
+        collect(dests, &pattern, 0, 0, n).expect("collect after the rejections");
+        assert_eq!(
+            dvm_mismatches(&dvm_read(dests_local, total), &expected[..total]),
+            0,
+            "PE {me}: collect after the rejections"
+        );
         eprintln!(
             "PE {me}/{n}: {checked} checked steps (3 collectives each) over {} sets",
             sets.len()
@@ -1817,8 +2186,19 @@ mod tests {
     fn linear_fcollect(dest: usize, source: &[u8], size: usize) -> Result<()> {
         crate::init::with_hot(|hot| {
             let team = Team::new(hot, 0, 0, size)?;
-            let at = SymAddr::heap(dest + team.index() * source.len());
-            team.put(team.index(), source, at)?;
+            let len = source.len();
+            let at = SymAddr::heap(dest + team.index() * len);
+            // The own block is a local copy, as in `fcollect`.
+            let base = team.local(SymAddr::heap(dest), size * len)?;
+            let own = Block {
+                addr: at,
+                local: base + team.index() * len,
+                len,
+            };
+            check_disjoint(source.as_ptr() as usize, len, base, size * len, "overlap")?;
+            // SAFETY: inside the bounds-checked `dest`, disjoint from
+            // `source` (checked); peers write only their own blocks.
+            unsafe { place_own(own, source) };
             for member in (0..size).filter(|&member| member != team.index()) {
                 team.put(member, source, at)?;
                 team.signal(member)?;

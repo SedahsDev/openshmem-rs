@@ -10,4 +10,3 @@
 #   Reasons name the missing routines and the slice that adds them.
 
 # --- routines libopenshmem does not export yet
-shmem_iput_example         link     shmem_short_iput (#78)

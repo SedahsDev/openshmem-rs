@@ -42,7 +42,9 @@ mod bcast_collect;
 mod coll;
 mod lock;
 mod memory;
+mod reductions;
 mod rma;
+mod strided;
 mod wait;
 
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.

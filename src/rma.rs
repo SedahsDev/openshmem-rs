@@ -79,6 +79,22 @@
 //! rather than keeping operand/reply-slot tracking machinery alive for
 //! two rare operations outside the GUPS hot path.
 //!
+//! ## Non-blocking-implicit RMA: `putmem_nbi` / `getmem_nbi` (#77)
+//!
+//! §shmem_put_nbi / §shmem_get_nbi, handle-less and flush-driven like the
+//! `atomic_*_post` family: the post returns no request and keeps none per
+//! operation; [`quiet`] (and the barriers and `finalize`, which run one)
+//! is the completion point — for a get, the point after which the bytes
+//! are in the destination. [`fence`] orders the puts (§shmem_put_nbi:
+//! "unless a call to `shmem_fence` is introduced between the two calls")
+//! and is not their completion point. Unlike the post AMOs these move
+//! caller memory without copying it, so the entry points are `unsafe`:
+//! the source must stay unmodified, and the destination untouched, until
+//! that completion point. The backends bound what may accumulate without
+//! a quiet ([`crate::transport::NBI_OUTSTANDING_BOUND`]: reaching it
+//! drains before the next post; only a failed drain is an error, and then
+//! that post did not happen).
+//!
 //! Self-targeted AMOs run on the bootstrap's self endpoint like any
 //! other (see "One atomic domain" above): with UCX 1.20 on a single
 //! host, `UCX_PROTO_INFO=y` shows them on the `self` transport's 4- and
@@ -1082,7 +1098,9 @@ impl PutmemRequest {
         }
     }
 
-    /// Poll once, driving one round of backend progress first.
+    /// Poll once. A request still in flight drives one round of backend
+    /// progress first; a request that is already complete (at post time
+    /// or on an earlier poll) returns at once, without a round.
     ///
     /// Returns `true` when the put has completed. Polling is safe to call
     /// after completion — from the owning thread (see the type-level
@@ -1157,7 +1175,9 @@ impl GetmemRequest {
         }
     }
 
-    /// Poll once, driving one round of backend progress first.
+    /// Poll once. A request still in flight drives one round of backend
+    /// progress first; a request that is already complete (at post time
+    /// or on an earlier poll) returns at once, without a round.
     ///
     /// Returns `true` when the get has completed and [`Self::wait`] can
     /// hand back the bytes. Polling is safe to call after completion —
@@ -1235,6 +1255,124 @@ pub fn getmem_nb(src_pe: usize, src: impl Into<SymAddr>, len: usize) -> Result<G
         let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
         let op = hot.transport.get_nb(&peer.ep, len, target)?;
         Ok(GetmemRequest::new(op, hot.transport.outstanding_requests()))
+    })
+}
+
+/// Bound a symmetric range by this PE's registered region size — the
+/// bound [`crate::addr::resolve`] applies to the C shim's pointers. The
+/// nbi entry points also take raw offsets from the Rust API, which must
+/// not reach past the user heap into the library's reserved block or past
+/// the data segment.
+fn check_in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> Result<()> {
+    let size = match target.segment() {
+        crate::addr::Segment::Heap => hot.heap_capacity,
+        crate::addr::Segment::Data => hot.data_size,
+    };
+    let offset =
+        usize::try_from(target.offset()).map_err(|_| Error::Usage("RMA offset is out of range"))?;
+    if offset.checked_add(len).is_none_or(|end| end > size) {
+        return Err(Error::Usage(
+            "RMA range lies outside the symmetric heap or data segment",
+        ));
+    }
+    Ok(())
+}
+
+/// Non-blocking-implicit put (§shmem_put_nbi): post a put of the `len`
+/// bytes at `source` into the symmetric address `dst` on PE `dst_pe` and
+/// return without waiting for it.
+///
+/// Handle-less, like the `atomic_*_post` family: no request is returned
+/// and none is kept per operation. The put is complete after the next
+/// [`quiet`] — or [`crate::barrier::barrier`] / `barrier_all`, which open
+/// with one, or `finalize`, whose completion barrier does. [`fence`]
+/// orders it before later puts (§shmem_put_nbi) but is not a completion
+/// point the caller may rely on (libfabric's fence happens to wait for
+/// completion, which is stronger). What the backends do (see
+/// [`crate::transport::NBI_OUTSTANDING_BOUND`] for the bound on what they
+/// let accumulate):
+///
+/// - **UCX:** `ucp_put_nbx` from `source` itself (no copy); a request UCX
+///   returns is released at once with `ucp_request_free` (the operation
+///   continues inside UCX), and `quiet`'s per-endpoint
+///   `ucp_ep_flush_nbx` completes it at the origin and the target.
+/// - **libfabric:** `fi_write` from `source` with a NULL context; `quiet`
+///   waits its completion out with every other transmit (origin
+///   completion — the backend's quiet contract, with the #59 caveat).
+///
+/// A zero `len` is a no-op after the PE and address checks.
+///
+/// # Errors
+///
+/// [`Error::Usage`] for a PE outside the job, a data-segment address on
+/// a PE running another executable, or a range outside the symmetric
+/// region; a transport error from the post, or from the bound drain that
+/// runs before it. Every `Err` means this operation was NOT posted:
+/// `source` was never handed to the transport and may be reused at once
+/// (operations posted by earlier calls are unaffected and still complete
+/// at the next completion point). A failure of the transfer itself is not attributed to this call: a
+/// released UCX request reports no status to anyone (only an error the
+/// completion point's flush itself returns is reported); on libfabric the
+/// completion point's drain-count wait reports that some transmit failed.
+///
+/// # Safety
+///
+/// `source` must be valid for `len` byte reads, and those bytes must stay
+/// valid and unmodified until the next completion point (above) returns:
+/// the transport may read them at any time until then (§shmem_put_nbi
+/// puts the reuse point at `shmem_quiet`).
+pub unsafe fn putmem_nbi(
+    dst_pe: usize,
+    source: *const u8,
+    len: usize,
+    dst: impl Into<SymAddr>,
+) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), len)?;
+        check_in_region(hot, target, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: forwarded caller contract; `len > 0`.
+        unsafe { hot.transport.put_nbi(&peer.ep, source, len, target) }
+    })
+}
+
+/// Non-blocking-implicit get (§shmem_get_nbi): post a get of `len` bytes
+/// from the symmetric address `src` on PE `src_pe` into `dest` and return
+/// without waiting for it.
+///
+/// Handle-less, as [`putmem_nbi`]. The data is in `dest` once the next
+/// completion point ([`quiet`], a barrier, `finalize`) has returned —
+/// §shmem_get_nbi: "the data has been delivered to the dest array on the
+/// local PE" at the completion of `shmem_quiet`. Before that, `dest`
+/// may hold old bytes, new bytes or a mix; nothing may rely on either.
+/// UCX posts `ucp_get_nbx` into `dest` and releases the request (the
+/// flush completes it); libfabric posts `fi_read` into `dest` with a NULL
+/// context (the CQ drain-count wait completes it).
+///
+/// # Errors
+///
+/// As [`putmem_nbi`].
+///
+/// # Safety
+///
+/// `dest` must be valid for `len` byte writes until the next completion
+/// point returns, and nothing else may read or write it until then.
+pub unsafe fn getmem_nbi(
+    src_pe: usize,
+    src: impl Into<SymAddr>,
+    dest: *mut u8,
+    len: usize,
+) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
+        check_in_region(hot, target, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: forwarded caller contract; `len > 0`.
+        unsafe { hot.transport.get_nbi(&peer.ep, dest, len, target) }
     })
 }
 
@@ -1453,7 +1591,9 @@ macro_rules! atomic_op_post {
         /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe). `Err` covers
         /// immediate rejection (unsupported operation, invalid key, ...)
         /// and the backend's local-completion status; remote errors
-        /// surface at the next `quiet`/`quiet_pe`.
+        /// surface at the next `quiet`/`quiet_pe`. One non-blocking
+        /// progress round follows the post (the crate-level progress
+        /// guarantee, #102); it is not a wait for this operation.
         ///
         /// **Do not call from a UCX callback.** The UCX arm re-enters
         /// `ucp_worker_progress` inside libucp, and UCX forbids driving a
@@ -1608,6 +1748,10 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// ordering is the honest mapping. It is not a completion operation:
 /// use [`quiet`] when remote data must be complete before proceeding.
 ///
+/// Every call drives at least one backend progress round (#102): UCX runs
+/// one non-blocking `ucp_worker_progress` round after `ucp_worker_fence`;
+/// libfabric's counter wait drains the CQ before its first check.
+///
 /// Snapshot read + the backend fence call. In the default build no lock
 /// is taken anywhere (the single-thread contract replaces the old
 /// worker mutex); with the `progress-thread` feature the backend's
@@ -1624,7 +1768,9 @@ pub fn fence() -> Result<()> {
 /// operation at the origin AND the target — the posted-AMO completion
 /// point; libfabric: the TX-CQ drain count waited out to the posted
 /// count — see the backend's docs for why it is a drain count and not
-/// the bound counter). In contrast, [`fence`] only orders RMA before and
+/// the bound counter). It is also the completion point of
+/// [`putmem_nbi`] / [`getmem_nbi`] (§shmem_quiet). In contrast,
+/// [`fence`] only orders RMA before and
 /// after the call. Use quiet before observing remote results or
 /// reusing data that was the source of a put. The endpoint list is
 /// resolved from the snapshot's dense peer table.
