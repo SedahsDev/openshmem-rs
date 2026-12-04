@@ -1098,7 +1098,9 @@ impl PutmemRequest {
         }
     }
 
-    /// Poll once, driving one round of backend progress first.
+    /// Poll once. A request still in flight drives one round of backend
+    /// progress first; a request that is already complete (at post time
+    /// or on an earlier poll) returns at once, without a round.
     ///
     /// Returns `true` when the put has completed. Polling is safe to call
     /// after completion — from the owning thread (see the type-level
@@ -1173,7 +1175,9 @@ impl GetmemRequest {
         }
     }
 
-    /// Poll once, driving one round of backend progress first.
+    /// Poll once. A request still in flight drives one round of backend
+    /// progress first; a request that is already complete (at post time
+    /// or on an earlier poll) returns at once, without a round.
     ///
     /// Returns `true` when the get has completed and [`Self::wait`] can
     /// hand back the bytes. Polling is safe to call after completion —
@@ -1587,7 +1591,9 @@ macro_rules! atomic_op_post {
         /// [`quiet`]/[`quiet_pe`](crate::rma::quiet_pe). `Err` covers
         /// immediate rejection (unsupported operation, invalid key, ...)
         /// and the backend's local-completion status; remote errors
-        /// surface at the next `quiet`/`quiet_pe`.
+        /// surface at the next `quiet`/`quiet_pe`. One non-blocking
+        /// progress round follows the post (the crate-level progress
+        /// guarantee, #102); it is not a wait for this operation.
         ///
         /// **Do not call from a UCX callback.** The UCX arm re-enters
         /// `ucp_worker_progress` inside libucp, and UCX forbids driving a
@@ -1741,6 +1747,10 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// defines `shmem_fence` on the default context, so this process-wide
 /// ordering is the honest mapping. It is not a completion operation:
 /// use [`quiet`] when remote data must be complete before proceeding.
+///
+/// Every call drives at least one backend progress round (#102): UCX runs
+/// one non-blocking `ucp_worker_progress` round after `ucp_worker_fence`;
+/// libfabric's counter wait drains the CQ before its first check.
 ///
 /// Snapshot read + the backend fence call. In the default build no lock
 /// is taken anywhere (the single-thread contract replaces the old
