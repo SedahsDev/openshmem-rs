@@ -32,12 +32,13 @@
 //!
 //! ## Symmetry
 //!
-//! Offsets into the segment denote the same variable on every PE only
-//! when every PE runs the same executable (see the [`crate::addr`] module
+//! Offsets into the segment denote the same variable on two PEs only
+//! when they run the same executable (see the [`crate::addr`] module
 //! docs): ASLR moves the load address, but by a page multiple, so the
 //! page-rounded base keeps every variable's offset identical. The
-//! bootstrap fails initialization when two PEs report different segment
-//! sizes.
+//! bootstrap connects a peer's segment only when the peer published this
+//! PE's [`crate::exeid::ExecutableId`], and fails initialization when two
+//! PEs of the same executable report different segment sizes.
 
 use std::ffi::{c_int, c_void};
 

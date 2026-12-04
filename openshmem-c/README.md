@@ -182,12 +182,18 @@ The audit fails on any of these:
     executable's segment is registered. A variable defined in a shared
     library (or on the stack, in thread-local storage, or in `malloc`
     memory) is not symmetric; passing one is a fatal error.
-  - **Same-executable assumption.** A variable has the same data-segment
-    offset on every PE only when every PE runs the same executable. If two
-    PEs register data segments of different sizes, `shmem_init` fails on
-    every PE. Two different executables whose segments happen to be the same
-    size cannot be told apart, so MPMD launches must not rely on static
-    data.
+  - **Same-executable rule (#76).** A variable has the same data-segment
+    offset on two PEs only when they run the same executable; 1.3 makes
+    static objects symmetric only "between processes running from the same
+    executable file" (§shmem_addr_accessible). `shmem_init` exchanges an
+    executable identity: the main program's GNU build ID, or, without one, a
+    hash of `/proc/self/exe`. In an MPMD job a PE running a different
+    executable is reachable for symmetric-heap data only:
+    `shmem_pe_accessible` returns 0 for it, `shmem_addr_accessible` returns
+    0 for a static object on it, and an RMA or AMO to a static object on it
+    is a fatal error. Byte-identical copies of one executable count as the
+    same executable. Two different files that share a build ID (for
+    example one edited by a tool that keeps the note) are not detected.
   - `const` objects live in read-only data and are not symmetric.
   - The segment is registered in place, never UCX-allocated. Under
     `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`, static data is therefore reachable
@@ -195,8 +201,16 @@ The audit fails on any of these:
     host.
 
   `tools/data_segment_checks.sh` (with `tests-c/data_segment_checks.c`)
-  demonstrates both failure contracts: an MPMD job whose executables differ
-  in segment size, and a put to a stack address.
+  checks these in MPMD jobs (same executable, different executables with
+  different and with equal segment sizes, and a three-context mix), plus
+  the two fatal contracts: a put to a static object on a different
+  executable, and a put to a stack address.
+- **`shmem_ptr`** returns `dest` itself for the calling PE (when `dest` is
+  symmetric) and NULL for every other PE: neither backend maps a peer's
+  symmetric memory into the process yet, and §shmem_ptr requires NULL
+  when load/store access is not available. `shmem_addr_accessible` and
+  `shmem_ptr` are queries: a non-symmetric address or an out-of-range PE
+  gives 0 / NULL, not an error.
 - **`shmem_barrier` / `shmem_barrier_all`** (and the implicit barrier of
   `shmem_malloc`/`shmem_free`/`shmem_realloc`/`shmem_align`) run the core's native active-set barrier
   (#75): quiet, then a dissemination barrier built from transport AMOs
@@ -206,6 +220,16 @@ The audit fails on any of these:
   alternation between consecutive or overlapping-set barriers. No barrier
   uses PMIx any more; PMIx remains for init, finalize and the
   `shmem_global_exit` event below.
+- **`shmem_broadcast32/64`, `shmem_collect32/64`, `shmem_fcollect32/64`**
+  run on the core's native collective framework (#80, `shmem::collective`):
+  a binomial tree for broadcast (the root's `dest` is not written) and a
+  Bruck-style allgather for the collects (`collect` first exchanges the
+  per-PE counts for the prefix-sum offsets), built from transport puts,
+  `fence` and AMO signals whose waits drive transport progress. `pSync` is
+  accepted but never read or written, so back-to-back calls need no
+  barrier or alternation (`dest` must still be ready on every PE, as the
+  specification requires). `source` is read only locally; `dest` must be
+  symmetric (checked).
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a
@@ -222,6 +246,36 @@ The audit fails on any of these:
   Whether a peer's ivar-sized put can be observed half-applied depends on
   the writer's transport: see the core `sync` module docs (§shmem_wait
   implementation notes).
+- **`shmem_set_lock` / `shmem_clear_lock` / `shmem_test_lock`** are an
+  FCFS MCS queue lock kept entirely inside the user's symmetric `long`
+  (bytes 0-3: the queue tail, used on PE 0 only; bytes 4-7: each PE's own
+  successor link and hand-over bit), updated only by transport AMOs —
+  see the core `lock` module docs for the encoding and the correctness
+  argument. The `long` must be zero on every PE before first use and be
+  touched only by the lock routines (§shmem_lock); every lock is homed on
+  PE 0. `shmem_clear_lock` quiets before it releases; waits drive progress.
+  FCFS order is the order in which PE 0's transport applies the arrival
+  AMOs. On transports without passive-target progress (UCX `tcp`,
+  libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
+  applies them only at its next call, so that order can differ from
+  wall-clock call order; the `progress-thread` build closes the gap on UCX.
+  Known gap on UCX (#102): a call whose own AMO UCX completes immediately
+  (e.g. PE 0's `shmem_test_lock` on a lock it homes) runs no progress round
+  today, so PE 0 spinning on `shmem_test_lock` can starve the other PEs'
+  lock calls (without `progress-thread`).
+  A transport error inside a lock routine terminates the job (the lock
+  state could not be repaired).
+- **AMOs** (`shmem_*_cswap/fadd/finc/add/inc/swap/fetch/set`, all 30
+  1.3 routines) always go through the transport, self-targeted ones
+  included: no CPU-atomic fast path on the local copy (#72). `int` is a
+  32-bit AMO, `long`/`long long` 64-bit; `float`/`double` swap/fetch/set
+  move the IEEE bit pattern unchanged (NaN payloads, `-0.0`).
+  `shmem_*_fetch` is an atomic fetch-add of 0. `shmem_*_add`/`_inc` may
+  return before the update is visible and are complete at `shmem_quiet` /
+  `shmem_barrier[_all]`; `shmem_*_set` is a strict swap that returns after
+  the backend's per-operation completion (the transports' posted-AMO
+  surfaces have no store opcode). `dest`
+  must be a naturally aligned symmetric object (heap or global/static).
 - **Threading.** 1.3 has no thread-support API. The core's
   SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
 

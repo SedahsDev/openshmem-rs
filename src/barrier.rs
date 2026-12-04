@@ -8,7 +8,9 @@
 //! any member returns, and no member returns until every member has
 //! entered. User `pSync` arrays are accepted by the C API and left
 //! untouched; the engine's own synchronization state lives in one
-//! internal symmetric block reserved at [`crate::init::init`].
+//! internal symmetric block reserved at [`crate::init::init`] (which
+//! also holds the native collective framework's state, see
+//! [`SyncState`] and [`crate::collective`]).
 //!
 //! ## Algorithm: dissemination over per-pair sequence counters
 //!
@@ -136,16 +138,21 @@ pub(crate) const YIELD_EVERY: u32 = 64;
 /// symmetric) and touched only by the PE's one application thread; it
 /// is atomic only so the immutable snapshot can hold it without a
 /// `RefCell`, so every access is `Relaxed`.
+///
+/// The reserved block is laid out as `[barrier counters | collective
+/// state]`: the barrier's `n_pes` slots first, then the native collective
+/// framework's own block ([`crate::collective::CollState`], #80), so the
+/// one reservation `init` makes covers every internal synchronization
+/// object and `init` needs no per-engine plumbing.
 pub(crate) struct SyncState {
     offset: usize,
     consumed: Box<[AtomicU64]>,
+    collective: crate::collective::CollState,
 }
 
 impl SyncState {
-    /// Bytes of the engine's counter block for a job of `n_pes` PEs (one
-    /// `u64` slot per PE): what `init` asks [`SymHeap::with_reserve`] to
-    /// register past the user-visible heap.
-    pub(crate) fn block_bytes(n_pes: usize) -> Result<usize> {
+    /// Bytes of the barrier's own counters (one `u64` slot per PE).
+    fn counter_bytes(n_pes: usize) -> Result<usize> {
         if n_pes == 0 {
             return Err(Error::Usage("job size must be nonzero"));
         }
@@ -154,7 +161,24 @@ impl SyncState {
             .ok_or(Error::Usage("barrier sync block size overflow"))
     }
 
-    /// Claim the engine's counter block — `n_pes` zeroed `u64` slots — in
+    /// Bytes of the whole internal block for a job of `n_pes` PEs — the
+    /// barrier's counters plus the collective framework's block: what
+    /// `init` asks [`SymHeap::with_reserve`] to register past the
+    /// user-visible heap.
+    pub(crate) fn block_bytes(n_pes: usize) -> Result<usize> {
+        Self::counter_bytes(n_pes)?
+            .checked_add(crate::collective::CollState::block_bytes(n_pes)?)
+            .ok_or(Error::Usage("barrier sync block size overflow"))
+    }
+
+    /// The native collective framework's state (#80), which lives in the
+    /// same reserved block.
+    pub(crate) fn collective(&self) -> &crate::collective::CollState {
+        &self.collective
+    }
+
+    /// Claim the internal block — the barrier's `n_pes` zeroed `u64`
+    /// slots followed by the collective framework's zeroed block — in
     /// the heap's internal reserved range.
     ///
     /// `init` creates the heap with [`SymHeap::with_reserve`]`(..,
@@ -186,7 +210,13 @@ impl SyncState {
         // follows), so this plain write has no concurrent accessor.
         unsafe { std::ptr::write_bytes(start as *mut u8, 0, bytes) };
         let consumed = (0..n_pes).map(|_| AtomicU64::new(0)).collect();
-        Ok(Self { offset, consumed })
+        let collective =
+            crate::collective::CollState::new(offset + Self::counter_bytes(n_pes)?, n_pes);
+        Ok(Self {
+            offset,
+            consumed,
+            collective,
+        })
     }
 
     /// The symmetric offset of PE `sender`'s counter slot (on any PE).
@@ -243,14 +273,19 @@ impl ActiveSet {
         })
     }
 
+    /// The number of members (`PE_size`, at least 1).
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
     /// The global PE number of member `index` (`index < size`).
-    fn member(&self, index: usize) -> usize {
+    pub(crate) fn member(&self, index: usize) -> usize {
         self.start + index * self.stride
     }
 
     /// The member index of global PE `pe`, or `None` when `pe` is not in
     /// the set.
-    fn index_of(&self, pe: usize) -> Option<usize> {
+    pub(crate) fn index_of(&self, pe: usize) -> Option<usize> {
         let offset = pe.checked_sub(self.start)?;
         if offset % self.stride != 0 {
             return None;
@@ -611,9 +646,10 @@ mod tests {
     /// stale token.
     ///
     /// What it does NOT prove: that the barrier's own `quiet` is what made
-    /// the data visible — on UCX `putmem` already completes at the target
-    /// inside the call and sm completes posted AMOs inline, so on this
-    /// host the values would be there anyway (a mutant with the `quiet`
+    /// the data visible — UCX only promises local completion for a
+    /// blocking `putmem`, but on this host's transports the data has in
+    /// practice landed by the time it returns, and sm completes posted
+    /// AMOs inline, so the values would be there anyway (a mutant with the `quiet`
     /// removed still passes at np3, with the default TLS and with
     /// `UCX_TLS=tcp,self`); the test pins the lower-bound contract
     /// (visible by the time the barrier returns).
