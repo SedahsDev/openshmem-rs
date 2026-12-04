@@ -71,7 +71,11 @@
 //! request that completed at post time (UCX inline completion) or on an
 //! earlier poll returns from `test`/`wait` at once, without one. A loop
 //! of nb posts that complete inline, each followed by `test`/`wait`,
-//! therefore never progresses the worker.
+//! therefore never progresses the worker. Nor are the handle-less
+//! [`rma::putmem_nbi`]/[`rma::getmem_nbi`] posts: a post runs no progress
+//! round of its own (only a bound drain that has to wait does, or, on
+//! libfabric, a post retrying `-FI_EAGAIN`); their completion point
+//! (`quiet`, a barrier) drives progress.
 //!
 //! ### Passive-target progress and the `progress-thread` feature
 //!

@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Non-blocking-implicit RMA (#77, §shmem_put_nbi / §shmem_get_nbi).**
+  New core `rma::putmem_nbi` / `rma::getmem_nbi` (`unsafe`: they move
+  caller memory in place) and the 28 C exports
+  `shmem_<TYPENAME>_{put,get}_nbi`, `shmem_{put,get}{8,16,32,64,128}_nbi`,
+  `shmem_{put,get}mem_nbi` (symbol audit +28), generated from the
+  #71 row tables. Handle-less and flush-driven like `atomic_*_post`: UCX
+  posts `ucp_put_nbx`/`ucp_get_nbx` on the caller's buffer and releases
+  any request at once (`ucp_request_free`); libfabric posts
+  `fi_write`/`fi_read` with a NULL context. `quiet` (so the barriers and
+  `finalize`) is the completion point. The only state is a bounded
+  count (`transport::NBI_OUTSTANDING_BOUND` = 1024): reaching it drains
+  (UCX worker flush / libfabric drain-count wait) before the next post,
+  so a failed drain returns with that post not made. Tests:
+  UCX + libfabric loopback unit tests for the bound and the completion
+  point, and the C DVM example `examples/nbi_rma.c` (puts to and gets
+  from every PE completed by quiet, by a barrier alone, a burst past the
+  bound); `tests-c/nbi_rate.c` measures the message rate. SOS `get_nbi`,
+  `put_nbi`, `rma_coverage` and `zero_comm` now pass.
 - **Reductions on the native collective framework (#82, §Reductions).**
   New core module `reduction`: one generic engine `reduce::<T>(op, ..)`
   over `ReduceOp` (`And`/`Or`/`Xor` for integers, `Max`/`Min`/`Sum`/`Prod`
@@ -46,8 +64,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each file against the sha256 of the inspected bytes in
   `tools/sos_tests.tsv`. The table also gives the reason for each of the
   25 excluded files. The results are compared with
-  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 56
-  tests pass at np 2/3/4 and 9 fail to link for routines that later
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 60
+  tests pass at np 2/3/4 and 5 fail to link for routines that later
   slices add. `shmemalign` is a flaky conformance failure:
   `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
   congruent modulo the alignment (#101).
