@@ -10,7 +10,10 @@
 //! the PE that contributes it, through its local address, so its symmetry
 //! is not checked; `dest` must be a symmetric data object covering the
 //! whole (strided) range the call writes (checked: anything else
-//! terminates the job).
+//! terminates the job). With `nelems == 0` any `dest` and `source`, NULL
+//! included, are accepted (1.3 Annex C, through `symmetric_address` and
+//! `source_bytes`); the call still sends and waits for one signal per
+//! ordered pair.
 //!
 //! A negative argument, a stride below 1 (rejected before `dest` or
 //! `source` is touched), a set that does not fit in the job, a caller
