@@ -230,6 +230,12 @@ The audit fails on any of these:
   barrier or alternation (`dest` must still be ready on every PE, as the
   specification requires). `source` is read only locally; `dest` must be
   symmetric (checked).
+- **`shmem_alltoall32/64`, `shmem_alltoalls32/64`** run on the same
+  framework (#81) as a direct exchange: block `j` goes straight into
+  member `j`'s `dest` with blocking puts (per element when `dst > 1`) and
+  one AMO signal per ordered pair per call; the own block is a local copy.
+  `pSync` is accepted but never used; `dest` must be symmetric over the
+  whole strided range (checked) and must not overlap `source` (checked).
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a

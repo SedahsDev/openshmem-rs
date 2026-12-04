@@ -63,10 +63,6 @@ shmem_short_put_nbi
 # --- #55 AMOs, wait, locks
 
 # --- #56 collectives
-shmem_alltoall32
-shmem_alltoall64
-shmem_alltoalls32
-shmem_alltoalls64
 shmem_complexd_prod_to_all
 shmem_complexd_sum_to_all
 shmem_complexf_prod_to_all

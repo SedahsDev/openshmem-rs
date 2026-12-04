@@ -1,7 +1,8 @@
 //! The native collective framework (#80) and the data-movement
 //! collectives built on it: [`broadcast`] (§shmem_broadcast), [`collect`]
-//! and [`fcollect`] (§shmem_collect), over any `(PE_start, logPE_stride,
-//! PE_size)` active set.
+//! and [`fcollect`] (§shmem_collect), [`alltoall`] (§shmem_alltoall) and
+//! [`alltoalls`] (§shmem_alltoalls, #81), over any `(PE_start,
+//! logPE_stride, PE_size)` active set.
 //!
 //! Everything here is transport puts and AMOs plus the progress-driving
 //! wait of [`crate::sync::progress_until`] — no PMIx, no UCC. (The
@@ -36,7 +37,7 @@
 //! when `wait` returns, everything the sender put to this PE before the
 //! signal is in this PE's memory.
 //!
-//! On top of the primitives the framework provides two schedules:
+//! On top of the primitives the framework provides three schedules:
 //!
 //! * [`binomial_parent`] / [`binomial_children`]: a binomial tree over
 //!   ranks relative to a root (relative rank `r` is `popcount(r)` hops
@@ -48,7 +49,12 @@
 //!   copy), coalesces adjacent blocks into one put, and is shared by
 //!   [`fcollect`] (fixed blocks in `dest`), [`collect`]'s count exchange
 //!   (one `u64` per member in the internal scratch) and its data phase
-//!   (prefix-sum offsets in `dest`).
+//!   (prefix-sum offsets in `dest`);
+//! * the direct exchange of [`alltoall`] / [`alltoalls`]: every block
+//!   has exactly one destination, so member `i` puts block `j` straight
+//!   into member `j`'s `dest` and signals it, for `j = i + 1, i + 2, ...`
+//!   (cyclically), then waits once for every other member — one signal
+//!   per ordered pair per call, no forwarding, no scratch.
 //!
 //! ### Why per-pair counters cannot confuse two calls
 //!
@@ -60,9 +66,10 @@
 //! taken from the specification instead of from deadlock:
 //!
 //! 1. **Matching counts per call.** Every schedule above is a pure
-//!    function of the arguments §shmem_broadcast/§shmem_collect require
-//!    to be equal on every member (`PE_root`, `PE_start`, `logPE_stride`,
-//!    `PE_size`) — never of the data or of `nelems` — so in every call the
+//!    function of the arguments §shmem_broadcast/§shmem_collect/
+//!    §shmem_alltoall/§shmem_alltoalls require to be equal on every
+//!    member (`PE_root`, `PE_start`, `logPE_stride`, `PE_size`) — never
+//!    of the data, of `nelems` or of the strides — so in every call the
 //!    number of signals `p` sends `q` equals the number of waits `q` runs
 //!    for `p`. (A block of zero bytes still gets its signal.)
 //! 2. **Same order of common calls.** §Collective Routines requires "all
@@ -112,8 +119,8 @@
 //!
 //! ## How to add a collective
 //!
-//! (The intended path for alltoall/alltoalls (#81) and the reductions
-//! (#82).)
+//! (The path alltoall/alltoalls (#81) took, and the intended path for
+//! the reductions (#82).)
 //!
 //! 1. Write a `pub fn` that enters [`crate::init::with_hot`] and builds a
 //!    [`Team::new`]: it validates the active set and the caller's
@@ -621,6 +628,266 @@ pub fn collect(
     })
 }
 
+/// The element layout of an [`alltoalls`] call (§shmem_alltoalls).
+///
+/// Every member exchanges `nelems` elements of `elem_bytes` bytes with
+/// every member. Member `i`'s block for member `j` is the elements
+/// `(j * nelems + e) * sst` (`e < nelems`) of its `source`; they land at
+/// elements `(i * nelems + e) * dst` of `dest` on member `j` — the
+/// specification's "`sst*j`th block sent from PE `i` to PE `j` is placed
+/// in the `dst*i`th block", with blocks of `nelems` elements and the
+/// strides scaled by the element size. `dst = sst = 1` is the contiguous
+/// layout of [`alltoall`]; elements between two strided ones are neither
+/// read nor written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlltoallLayout {
+    /// The element size in bytes (4 for `shmem_alltoalls32`, 8 for
+    /// `shmem_alltoalls64`); at least 1.
+    pub elem_bytes: usize,
+    /// The elements exchanged with each member (may be 0).
+    pub nelems: usize,
+    /// The stride between consecutive `dest` elements, in elements; at
+    /// least 1.
+    pub dst: usize,
+    /// The stride between consecutive `source` elements, in elements; at
+    /// least 1.
+    pub sst: usize,
+}
+
+impl AlltoallLayout {
+    /// §shmem_alltoalls: "Both strides, `dst` and `sst`, must be greater
+    /// than or equal to 1"; an element is at least one byte.
+    fn validate(&self) -> Result<()> {
+        if self.elem_bytes == 0 {
+            return Err(Error::Usage("alltoalls element size must be nonzero"));
+        }
+        if self.dst == 0 || self.sst == 0 {
+            return Err(Error::Usage("alltoalls strides must be at least 1"));
+        }
+        Ok(())
+    }
+
+    /// The bytes of `source` a call on an active set of `pe_size` members
+    /// reads: from its first byte to the last byte of the last strided
+    /// element (0 when `nelems == 0`). [`Error::Usage`] on overflow.
+    pub fn source_extent(&self, pe_size: usize) -> Result<usize> {
+        self.extent(self.sst, pe_size)
+    }
+
+    /// The bytes of `dest` a call on an active set of `pe_size` members
+    /// spans, as [`AlltoallLayout::source_extent`] with `dst`.
+    pub fn dest_extent(&self, pe_size: usize) -> Result<usize> {
+        self.extent(self.dst, pe_size)
+    }
+
+    /// The bytes `blocks` blocks span at element stride `stride`: from
+    /// the first byte of element 0 of block 0 to the last byte of the
+    /// last element of block `blocks - 1` (0 when nothing is exchanged).
+    fn extent(&self, stride: usize, blocks: usize) -> Result<usize> {
+        let elements = blocks
+            .checked_mul(self.nelems)
+            .ok_or(Error::Usage("alltoall element count overflow"))?;
+        if elements == 0 {
+            return Ok(0);
+        }
+        (elements - 1)
+            .checked_mul(stride)
+            .and_then(|last| last.checked_mul(self.elem_bytes))
+            .and_then(|last| last.checked_add(self.elem_bytes))
+            .ok_or(Error::Usage("alltoall buffer size overflow"))
+    }
+
+    /// The byte offset of element `e` of block `block` at element stride
+    /// `stride`. Callers pass `block < blocks` and `e < nelems` for a
+    /// layout whose [`AlltoallLayout::extent`] at that stride and block
+    /// count was computed without overflow, so this cannot overflow (it
+    /// is at most `extent - elem_bytes`).
+    fn offset(&self, stride: usize, block: usize, e: usize) -> usize {
+        (block * self.nelems + e) * stride * self.elem_bytes
+    }
+}
+
+/// Hand member `from`'s block for member `to` to `put` as
+/// `(bytes, dest byte offset)` pieces, `dest` offsets relative to the
+/// start of `dest` (see [`AlltoallLayout`]).
+///
+/// A contiguous `dest` block (`dst == 1`) is one piece: a sub-slice of
+/// `source` when `sst == 1`, otherwise the strided elements packed into
+/// `packed` (reused across calls). A strided `dest` block is one piece
+/// per element. Nothing is handed over when `nelems == 0`. `source` must
+/// cover [`AlltoallLayout::extent`] at `sst` for the active-set size, and
+/// `from`/`to` must be member indices of it (slicing panics otherwise).
+fn send_block(
+    layout: &AlltoallLayout,
+    source: &[u8],
+    from: usize,
+    to: usize,
+    packed: &mut Vec<u8>,
+    mut put: impl FnMut(&[u8], usize) -> Result<()>,
+) -> Result<()> {
+    let (width, nelems) = (layout.elem_bytes, layout.nelems);
+    if nelems == 0 {
+        return Ok(());
+    }
+    let element = |e: usize| {
+        let at = layout.offset(layout.sst, to, e);
+        &source[at..at + width]
+    };
+    if layout.dst == 1 {
+        let bytes: &[u8] = if layout.sst == 1 {
+            let at = layout.offset(1, to, 0);
+            &source[at..at + nelems * width]
+        } else {
+            packed.clear();
+            for e in 0..nelems {
+                packed.extend_from_slice(element(e));
+            }
+            packed
+        };
+        put(bytes, layout.offset(1, from, 0))
+    } else {
+        for e in 0..nelems {
+            put(element(e), layout.offset(layout.dst, from, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// The direct exchange behind [`alltoall`] and [`alltoalls`] (see the
+/// module docs' schedules).
+///
+/// Everything that can be rejected is checked before anything is posted:
+/// the layout, `source` covering every block it is read for, the whole
+/// strided `dest` range against its symmetric region ([`Team::local`]),
+/// and `source` not overlapping this PE's `dest` range (its own block is
+/// copied locally while `source` is borrowed). Then:
+///
+/// 1. this PE's own block goes into its own `dest` with a plain local
+///    copy — no peer writes that block, and program order makes it
+///    complete on return, which a self-endpoint put's local completion
+///    would not state on every backend;
+/// 2. for `distance = 1 .. size`, the block for member `index +
+///    distance` (cyclically) goes into that member's `dest` with blocking
+///    [`Team::put`]s, followed by one [`Team::signal`] — sent even when
+///    `nelems == 0`, so the pair counts depend only on the active set;
+/// 3. one [`Team::wait`] for every other member.
+///
+/// Every put is blocking, so `source` has been copied out when the
+/// signals are sent; the waits make every other member's block visible
+/// before this returns.
+fn exchange(team: &Team<'_>, dest: SymAddr, source: &[u8], layout: AlltoallLayout) -> Result<()> {
+    layout.validate()?;
+    let (size, index) = (team.size(), team.index());
+    let source_len = layout.source_extent(size)?;
+    if source.len() < source_len {
+        return Err(Error::Usage(
+            "alltoall source is shorter than PE_size blocks",
+        ));
+    }
+    let dest_len = layout.dest_extent(size)?;
+    let dest_local = team.local(dest, dest_len)?;
+    let source_start = source.as_ptr() as usize;
+    if dest_len > 0
+        && source_start < dest_local + dest_len
+        && dest_local < source_start + source_len
+    {
+        return Err(Error::Usage("alltoall source and dest overlap"));
+    }
+    let mut packed = Vec::new();
+    send_block(&layout, source, index, index, &mut packed, |bytes, at| {
+        // SAFETY: `[dest_local + at, + bytes.len())` lies inside this PE's
+        // `dest` range, which `Team::local` bounds-checked against its
+        // mapped symmetric region (`send_block` offsets stay below the
+        // extent checked there). That range does not overlap `source`
+        // (checked above), so `bytes` (a piece of `source`, or of the
+        // private `packed`) cannot alias it. Peers write only their own
+        // blocks of this PE's `dest`, which are disjoint from this one,
+        // and the user may not touch `dest` during the call.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (dest_local + at) as *mut u8, bytes.len())
+        };
+        Ok(())
+    })?;
+    for distance in 1..size {
+        let to = (index + distance) % size;
+        send_block(&layout, source, index, to, &mut packed, |bytes, at| {
+            team.put(to, bytes, advance(dest, at))
+        })?;
+        team.signal(to)?;
+    }
+    for distance in 1..size {
+        team.wait((index + size - distance) % size)?;
+    }
+    Ok(())
+}
+
+/// Exchange one fixed-size block between every pair of members of the
+/// active set `(pe_start, log_pe_stride, pe_size)` (§shmem_alltoall).
+///
+/// `source` holds `pe_size` equal blocks ordered by destination member
+/// index (its length must be a multiple of `pe_size`, and equal on every
+/// member); block `j` of member `i`'s `source` lands in block `i` of
+/// `dest` on member `j`, so `dest` must hold `source.len()` bytes. On
+/// return this PE's `dest` is completely updated and `source` has been
+/// copied out (it may be reused at once). `source` is read only locally
+/// and must not overlap this PE's `dest`. Back-to-back calls need no
+/// synchronization in between beyond the §shmem_alltoall precondition
+/// that every member's `dest` is ready to receive.
+///
+/// A set that does not fit, a caller outside it, a `source` length that
+/// is not a multiple of `pe_size`, a `dest` range outside its symmetric
+/// region, or overlapping `source` and `dest` is [`Error::Usage`], raised
+/// before anything is posted. A transport `Err` mid-call leaves the
+/// framework's pair state undefined; the C API treats every error as
+/// fatal to the job.
+pub fn alltoall(
+    dest: impl Into<SymAddr>,
+    source: &[u8],
+    pe_start: usize,
+    log_pe_stride: u32,
+    pe_size: usize,
+) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let team = Team::new(hot, pe_start, log_pe_stride, pe_size)?;
+        if source.len() % team.size() != 0 {
+            return Err(Error::Usage(
+                "alltoall source length is not a multiple of PE_size",
+            ));
+        }
+        let layout = AlltoallLayout {
+            elem_bytes: 1,
+            nelems: source.len() / team.size(),
+            dst: 1,
+            sst: 1,
+        };
+        exchange(&team, dest.into(), source, layout)
+    })
+}
+
+/// The strided [`alltoall`] (§shmem_alltoalls): `layout` gives the
+/// element size, the elements per member and the `dst`/`sst` strides
+/// (see [`AlltoallLayout`]; all equal on every member).
+///
+/// `source` must cover every strided element read from it (at least the
+/// [`AlltoallLayout`] extent at `sst`, `pe_size` blocks) and `dest` every
+/// element written to it (the extent at `dst`); elements between strided
+/// ones are left untouched. Guarantees and errors as [`alltoall`], plus a
+/// zero element size or a stride below 1 ([`Error::Usage`], before
+/// anything is posted).
+pub fn alltoalls(
+    dest: impl Into<SymAddr>,
+    source: &[u8],
+    layout: AlltoallLayout,
+    pe_start: usize,
+    log_pe_stride: u32,
+    pe_size: usize,
+) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let team = Team::new(hot, pe_start, log_pe_stride, pe_size)?;
+        exchange(&team, dest.into(), source, layout)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +1050,144 @@ mod tests {
             collect(0, &[0; 8], 0, 0, 1),
             Err(Error::NotInitialized)
         ));
+        assert!(matches!(
+            alltoall(0, &[0; 8], 0, 0, 1),
+            Err(Error::NotInitialized)
+        ));
+        let layout = AlltoallLayout {
+            elem_bytes: 4,
+            nelems: 2,
+            dst: 1,
+            sst: 1,
+        };
+        assert!(matches!(
+            alltoalls(0, &[0; 8], layout, 0, 0, 1),
+            Err(Error::NotInitialized)
+        ));
+    }
+
+    #[test]
+    fn alltoall_layout_validation_extent_and_offsets() {
+        let layout = |elem_bytes, nelems, dst, sst| AlltoallLayout {
+            elem_bytes,
+            nelems,
+            dst,
+            sst,
+        };
+        assert!(layout(4, 2, 1, 1).validate().is_ok());
+        for bad in [layout(0, 2, 1, 1), layout(4, 2, 0, 1), layout(4, 2, 1, 0)] {
+            assert!(matches!(bad.validate(), Err(Error::Usage(_))), "{bad:?}");
+        }
+        // Contiguous: n * nelems elements.
+        assert_eq!(layout(8, 2, 1, 1).extent(1, 3).unwrap(), 48);
+        // Stride 3: the last element of the last block is element
+        // (3 * 2 - 1) * 3 = 15, so 16 elements of 4 bytes are spanned.
+        assert_eq!(layout(4, 2, 3, 1).extent(3, 3).unwrap(), 64);
+        assert_eq!(layout(4, 2, 3, 1).offset(3, 2, 1), 60);
+        // Nothing exchanged spans nothing, whatever the stride.
+        assert_eq!(layout(4, 0, 7, 7).extent(7, 5).unwrap(), 0);
+        // Overflow is a usage error, not a wrap.
+        assert!(matches!(
+            layout(8, usize::MAX, 1, 1).extent(1, 2),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            layout(8, usize::MAX / 2, 2, 1).extent(2, 1),
+            Err(Error::Usage(_))
+        ));
+    }
+
+    /// The exchange's data placement, replayed in process for every
+    /// active-set size up to 9, element sizes 4 and 8, `nelems` 0..=3 and
+    /// both strides in 1..=3: every member hands every member (itself
+    /// included) its block through [`send_block`] — the function the real
+    /// exchange uses — into a simulated `dest` pre-filled with a
+    /// sentinel. Asserts, against the §shmem_alltoalls formula written
+    /// out independently here, that element `e` of block `j` (at element
+    /// `(j * nelems + e) * sst`) of member `i`'s `source` lands at element
+    /// `(i * nelems + e) * dst` of member `j`'s `dest`; that every other
+    /// `dest` byte inside the extent keeps the sentinel (strided gaps are
+    /// not written); that the extent is exactly what is needed (the last
+    /// written byte is its last byte); and that a contiguous `dest` block
+    /// costs one put per pair.
+    #[test]
+    fn alltoall_model_places_every_element_once() {
+        const SENTINEL: u8 = 0xEE;
+        for size in 1..=9usize {
+            for elem_bytes in [4usize, 8] {
+                for nelems in 0..=3usize {
+                    for dst in 1..=3usize {
+                        for sst in 1..=3usize {
+                            let layout = AlltoallLayout {
+                                elem_bytes,
+                                nelems,
+                                dst,
+                                sst,
+                            };
+                            let source_len = layout.extent(sst, size).unwrap();
+                            let dest_len = layout.extent(dst, size).unwrap();
+                            // Byte `b` of member `i`'s source.
+                            let byte = |i: usize, b: usize| (i * 131 + b * 7) as u8 | 1;
+                            let sources: Vec<Vec<u8>> = (0..size)
+                                .map(|i| (0..source_len).map(|b| byte(i, b)).collect())
+                                .collect();
+                            let mut dests = vec![vec![SENTINEL; dest_len]; size];
+                            let mut packed = Vec::new();
+                            for (from, source) in sources.iter().enumerate() {
+                                for (to, dest) in dests.iter_mut().enumerate() {
+                                    let mut puts = 0usize;
+                                    send_block(
+                                        &layout,
+                                        source,
+                                        from,
+                                        to,
+                                        &mut packed,
+                                        |bytes, at| {
+                                            puts += 1;
+                                            let piece = &mut dest[at..at + bytes.len()];
+                                            assert!(
+                                                piece.iter().all(|&b| b == SENTINEL),
+                                                "rewrite"
+                                            );
+                                            piece.copy_from_slice(bytes);
+                                            Ok(())
+                                        },
+                                    )
+                                    .unwrap();
+                                    let expected_puts = match (nelems, dst) {
+                                        (0, _) => 0,
+                                        (_, 1) => 1,
+                                        _ => nelems,
+                                    };
+                                    assert_eq!(puts, expected_puts);
+                                }
+                            }
+                            let case = format!("size {size} {layout:?}");
+                            for (j, dest) in dests.iter().enumerate() {
+                                let mut expected = vec![SENTINEL; dest_len];
+                                for i in 0..size {
+                                    for e in 0..nelems {
+                                        let to = (i * nelems + e) * dst * elem_bytes;
+                                        let from = (j * nelems + e) * sst * elem_bytes;
+                                        for b in 0..elem_bytes {
+                                            expected[to + b] = byte(i, from + b);
+                                        }
+                                    }
+                                }
+                                assert_eq!(
+                                    dvm_mismatches(dest, &expected),
+                                    0,
+                                    "{case}: member {j}"
+                                );
+                                if dest_len > 0 {
+                                    assert_ne!(dest[dest_len - 1], SENTINEL, "{case}: slack");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ── DVM tests: run ONE per prterun invocation, e.g.
@@ -990,6 +1395,246 @@ mod tests {
             sets.len()
         );
         crate::barrier::barrier_all().expect("final barrier");
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// The `dest` member `j` of the set must hold after an alltoall(s)
+    /// with `layout` at `step` (each member's `source` is
+    /// `dvm_pattern(step, its PE, source extent)`), followed by an 8-byte
+    /// sentinel guard; strided gaps keep the sentinel.
+    fn dvm_alltoall_expected(
+        layout: &AlltoallLayout,
+        set: &ActiveSet,
+        step: usize,
+        j: usize,
+        sentinel: u8,
+    ) -> Vec<u8> {
+        let size = set.size();
+        let w = layout.elem_bytes;
+        let source_len = layout.extent(layout.sst, size).unwrap();
+        let dest_len = layout.extent(layout.dst, size).unwrap();
+        let mut expected = vec![sentinel; dest_len + 8];
+        for i in 0..size {
+            let source = dvm_pattern(step, set.member(i), source_len);
+            for e in 0..layout.nelems {
+                let to = (i * layout.nelems + e) * layout.dst * w;
+                let from = (j * layout.nelems + e) * layout.sst * w;
+                expected[to..to + w].copy_from_slice(&source[from..from + w]);
+            }
+        }
+        expected
+    }
+
+    /// #81 acceptance #1/#2 at the core level, on every set of
+    /// [`dvm_matrix_sets`] (full, `PE_start != 0`, strided, size 1,
+    /// overlapping pairs, non-power-of-two sizes at np3) plus each PE's
+    /// own size-1 set: per set, [`alltoall`] with 0- and 12-byte blocks
+    /// and [`alltoalls`] with element sizes 4/8, `nelems` 0..=3 and
+    /// strides 1 and 3 on either side — back-to-back with no barrier
+    /// between calls, each into its own `dest` region pre-filled with a
+    /// sentinel. Right after each call returns the PE overwrites its
+    /// whole `source` (the copied-out guarantee lets it), then checks its
+    /// `dest` block by block against what every member's `source` held
+    /// (the "dest completely updated on return" contract), strided gaps
+    /// and an 8-byte tail guard included. After a `barrier_all` every PE
+    /// checks every `dest` region once more: a put that read `source`
+    /// after its call returned, or landed late, shows up there. Also
+    /// checks the usage errors raised before anything is posted.
+    ///
+    /// What it does NOT prove: UCX's `put_blocking` copies `source` into
+    /// an owned buffer before posting, so on UCX the source-reuse check
+    /// cannot fail even with a non-blocking put (it has teeth only on
+    /// backends that read the caller's buffer, i.e. libfabric); on
+    /// Beast's UCX sm every put is complete at the target inside the
+    /// call, so a missing fence before a signal is not observable here;
+    /// nothing beyond np4.
+    #[test]
+    #[ignore = "requires a PMIx DVM (np2/np3/np4)"]
+    fn dvm_alltoall_active_set_matrix() {
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap();
+        let mut sets = dvm_matrix_sets(n);
+        sets.push((me, 0, 1));
+        // (elem_bytes, nelems, dst, sst); `None` = the contiguous
+        // `alltoall` with a block of `nelems` bytes.
+        let cases: [(Option<usize>, usize, usize, usize); 8] = [
+            (None, 0, 1, 1),
+            (None, 12, 1, 1),
+            (Some(8), 2, 1, 1),
+            (Some(4), 3, 3, 1),
+            (Some(8), 2, 1, 3),
+            (Some(4), 1, 3, 3),
+            (Some(8), 3, 3, 3),
+            (Some(8), 0, 3, 3),
+        ];
+        let layout_of = |case: (Option<usize>, usize, usize, usize)| match case {
+            (None, block, _, _) => AlltoallLayout {
+                elem_bytes: 1,
+                nelems: block,
+                dst: 1,
+                sst: 1,
+            },
+            (Some(elem_bytes), nelems, dst, sst) => AlltoallLayout {
+                elem_bytes,
+                nelems,
+                dst,
+                sst,
+            },
+        };
+        const SENTINEL: u8 = 0xEE;
+        // The largest extent: 8-byte elements, nelems 3, stride 3.
+        let largest = layout_of((Some(8), 3, 3, 3)).extent(3, n).unwrap();
+        let region = largest + 16;
+        let regions = sets.len() * cases.len();
+        let (dests, dests_local) = dvm_alloc(regions * region);
+        let (_, source_local) = dvm_alloc(largest);
+        const ITERATIONS: usize = 8;
+        let mut checked = 0usize;
+        for iteration in 0..ITERATIONS {
+            dvm_fill(dests_local, regions * region, SENTINEL);
+            crate::barrier::barrier_all().expect("barrier before the calls");
+            let mut recheck = Vec::new();
+            for (slot, &(start, log, size)) in sets.iter().enumerate() {
+                let set = ActiveSet::new(start, log, size, n).unwrap();
+                let Some(index) = set.index_of(me) else {
+                    continue;
+                };
+                for (which, &case) in cases.iter().enumerate() {
+                    let step = (iteration * sets.len() + slot) * cases.len() + which;
+                    let layout = layout_of(case);
+                    let at = (slot * cases.len() + which) * region;
+                    let source_len = layout.extent(layout.sst, size).unwrap();
+                    let mine = dvm_pattern(step, me, source_len);
+                    // SAFETY: inside this PE's `largest`-byte source
+                    // allocation; no peer writes `source`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(mine.as_ptr(), source_local, source_len)
+                    };
+                    // SAFETY: the bytes just written.
+                    let source = unsafe { std::slice::from_raw_parts(source_local, source_len) };
+                    match case.0 {
+                        None => alltoall(dests + at, source, start, log, size).expect("alltoall"),
+                        Some(_) => alltoalls(dests + at, source, layout, start, log, size)
+                            .expect("alltoalls"),
+                    }
+                    // Reuse `source` at once (copied out on return).
+                    dvm_fill(source_local, largest, 0);
+                    let expected = dvm_alltoall_expected(&layout, &set, step, index, SENTINEL);
+                    let observed = dvm_read(unsafe { dests_local.add(at) }, expected.len());
+                    assert_eq!(
+                        dvm_mismatches(&observed, &expected),
+                        0,
+                        "step {step} set ({start},{log},{size}) {layout:?}: PE {me} dest on return"
+                    );
+                    recheck.push((at, expected, step, slot, layout));
+                    checked += 1;
+                }
+            }
+            crate::barrier::barrier_all().expect("barrier after the calls");
+            for (at, expected, step, slot, layout) in recheck {
+                let observed = dvm_read(unsafe { dests_local.add(at) }, expected.len());
+                assert_eq!(
+                    dvm_mismatches(&observed, &expected),
+                    0,
+                    "step {step} set {:?} {layout:?}: PE {me} dest changed after return",
+                    sets[slot]
+                );
+            }
+            crate::barrier::barrier_all().expect("barrier after the recheck");
+        }
+        // Usage errors are raised before anything is posted.
+        let contiguous = layout_of((Some(8), 1, 1, 1));
+        assert!(matches!(
+            alltoall(dests, &[0; 8], 0, 0, n + 1),
+            Err(Error::Usage(_))
+        ));
+        if n > 1 {
+            assert!(matches!(
+                alltoall(dests, &vec![0; n + 1], 0, 0, n),
+                Err(Error::Usage(_))
+            ));
+            let outside = if me == 0 { (1, 0, n - 1) } else { (0, 0, me) };
+            assert!(matches!(
+                alltoalls(dests, &[0; 8], contiguous, outside.0, outside.1, outside.2),
+                Err(Error::Usage(_))
+            ));
+        }
+        let zero_stride = AlltoallLayout {
+            dst: 0,
+            ..contiguous
+        };
+        assert!(matches!(
+            alltoalls(dests, &vec![0; 8 * n], zero_stride, 0, 0, n),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            alltoalls(dests, &vec![0; 8 * n - 1], contiguous, 0, 0, n),
+            Err(Error::Usage(_))
+        ));
+        // SAFETY: inside this PE's `dests` allocation; `source` and
+        // `dest` deliberately overlap, which must be rejected before the
+        // routine copies or posts anything.
+        let overlapping = unsafe { std::slice::from_raw_parts(dests_local, 8 * n) };
+        assert!(matches!(
+            alltoalls(dests, overlapping, contiguous, 0, 0, n),
+            Err(Error::Usage(_))
+        ));
+        eprintln!(
+            "PE {me}/{n}: {checked} checked alltoall(s) calls over {} sets",
+            sets.len()
+        );
+        crate::barrier::barrier_all().expect("final barrier");
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// Latency of [`alltoall`] over the whole job vs PE count (not an
+    /// assertion test; run with `--nocapture` at each np): 8-byte and
+    /// 4 KiB blocks, median of rounds of `CALLS` calls each followed by a
+    /// `barrier_all`, alongside the `barrier_all`-only loop so the
+    /// barrier's share can be subtracted. PE 0 prints. Numbers from a
+    /// shared host are indicative only.
+    #[test]
+    #[ignore = "requires a PMIx DVM; run with --nocapture"]
+    fn dvm_alltoall_latency() {
+        use std::time::Instant;
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().unwrap();
+        let n = crate::init::n_pes().unwrap();
+        const ROUNDS: usize = 7;
+        const CALLS: usize = 500;
+        let (dest, _) = dvm_alloc(4096 * n);
+        let median = |values: &mut Vec<f64>| {
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            values[values.len() / 2]
+        };
+        let time = |run: &dyn Fn() -> Result<()>| {
+            crate::barrier::barrier_all().unwrap();
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                run().unwrap();
+                crate::barrier::barrier_all().unwrap();
+            }
+            start.elapsed().as_nanos() as f64 / CALLS as f64 / 1_000.0
+        };
+        let mut barrier: Vec<f64> = (0..ROUNDS).map(|_| time(&|| Ok(()))).collect();
+        let barrier = median(&mut barrier);
+        for block in [8usize, 4096] {
+            let source = vec![0x5Au8; block * n];
+            let mut rounds: Vec<f64> = (0..ROUNDS)
+                .map(|_| time(&|| alltoall(dest, &source, 0, 0, n)))
+                .collect();
+            if me == 0 {
+                println!("np{n} alltoall {block} B/block us/call per round: {rounds:.2?}");
+                let value = median(&mut rounds);
+                println!(
+                    "np{n} alltoall {block} B/block MEDIAN {value:.2} us/call (barrier_all \
+                     included) | barrier_all alone {barrier:.2} us | difference {:.2} us",
+                    value - barrier
+                );
+            }
+        }
+        crate::barrier::barrier_all().unwrap();
         crate::init::finalize().expect("PMIx finalize");
     }
 

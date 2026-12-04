@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Native alltoall and alltoalls (#81, §shmem_alltoall,
+  §shmem_alltoalls).** `collective::alltoall` and
+  `collective::alltoalls` (with the public `AlltoallLayout`: element
+  size, `nelems`, `dst`/`sst` element strides) run on the #80 framework as
+  a direct exchange: each member copies its own block into its own `dest`
+  locally, puts block `j` straight into member `j`'s `dest` (one put per
+  pair when `dst == 1`, packing a strided `source`; one put per element
+  otherwise), signals it, and waits once per other member — one signal per
+  ordered pair per call, so `pSync` is never read and back-to-back calls
+  need no barrier. Usage errors (stride < 1, short `source`, `dest`
+  outside its region, `source` overlapping `dest`) are raised before
+  anything is posted. The C API exports `shmem_alltoall32/64` and
+  `shmem_alltoalls32/64` (symbol audit 122/226); the spec's alltoall and
+  alltoalls examples now pass.
 - **Native broadcast, collect and fcollect on a reusable collective
   framework (#80, §shmem_broadcast, §shmem_collect).** New core module
   `collective`: a `Team` (validated active set + member index) with three
