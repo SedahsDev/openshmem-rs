@@ -26,10 +26,12 @@ complete puts, gets, and AMOs that target it.
   build.** Examples are UCX `tcp` (RMA emulated over active messages) and
   libfabric `tcp;ofi_rxm` (manual progress). On these, a target makes
   progress only while it is inside a library call. Every blocking routine
-  (quiet, barrier, waits) drives progress while it waits, and every RMA
-  and AMO call runs at least one progress round even when the transport
-  completes it at once (a self-targeted fetch or cswap, #102; a
-  zero-length put or get is a no-op and runs none), so programs
+  (quiet, barrier, waits) drives progress while it waits, and every
+  blocking put/get and every AMO call runs at least one progress round
+  even when the transport completes it at once (a self-targeted fetch
+  or cswap, #102; a zero-length put or get is a no-op and runs none;
+  an `_nbi` post need not run one, its completion point does), so
+  programs
   that synchronize through the library work, spin loops on such calls
   included. A target that computes without
   calling the library, however, stalls a peer's `shmem_quiet` until its
