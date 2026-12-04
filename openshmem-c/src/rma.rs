@@ -88,10 +88,12 @@ mod longdouble_abi;
 mod nbi;
 
 /// C `long double` as 16 opaque bytes with its alignment (see the module
-/// docs). Only ever handled through pointers or copied as bytes.
+/// docs). Only ever handled through pointers or copied as bytes (the
+/// reductions' C combine helper reads and writes it as `long double`,
+/// reductions/extended.rs).
 #[repr(C, align(16))]
-#[derive(Clone, Copy)]
-pub(crate) struct LongDouble([u8; 16]);
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LongDouble(pub(crate) [u8; 16]);
 
 // The C TYPENAME types map onto these Rust types by size (LP64 Linux, the
 // only data model the library builds for; `longdouble_abi` refuses other

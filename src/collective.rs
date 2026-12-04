@@ -1122,8 +1122,9 @@ mod tests {
         assert_eq!(state.scratch_offset(4), 136);
         assert_eq!(state.reduce_offset(0), 144);
         assert_eq!(state.reduce_offset(4), 144 + 4 * REDUCE_SLOT_BYTES);
-        // Every reduction element width divides a slot.
-        assert!([2, 4, 8].iter().all(|w| REDUCE_SLOT_BYTES % w == 0));
+        // Every reduction element width divides a slot (16: openshmem-c's
+        // `long double` and `double _Complex`).
+        assert!([2, 4, 8, 16].iter().all(|w| REDUCE_SLOT_BYTES % w == 0));
         // The barrier's block precedes the collective block and the total
         // is what `init` reserves.
         assert_eq!(

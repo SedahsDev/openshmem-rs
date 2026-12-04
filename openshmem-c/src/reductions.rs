@@ -2,7 +2,8 @@
 //! core's native reduction engine (`shmem::reduction`, #82): `and`, `or`,
 //! `xor` over `short`/`int`/`long`/`long long`, and `max`, `min`, `sum`,
 //! `prod` over those and `float`/`double`. The long double and complex
-//! variants are #84.
+//! variants (#84) are in the child module `reductions/extended.rs`, on the
+//! same wrapper.
 //!
 //! `pWrk` and `pSync` are accepted and never read or written: the engine
 //! keeps its scratch and sequence state in the framework's internal
@@ -15,6 +16,11 @@
 //! terminate the job. Every member gets a bit-identical `dest`, with the
 //! combine order and the real `max`/`min`, integer-overflow behavior the
 //! core module documents.
+//!
+//! With `nreduce == 0` any `dest` and `source` are accepted, NULL included
+//! (1.3 Annex C, through `symmetric_address`): the active set is still
+//! validated, nothing is read or written, and — as the core engine
+//! documents — nothing is posted on any member.
 //!
 //! A negative argument, a set that does not fit in the job, a caller
 //! outside the set (undefined behavior in §Collective Routines), a `dest`
@@ -143,3 +149,6 @@ reduction!(shmem_double_max_to_all, c_double, "double", Max);
 reduction!(shmem_double_min_to_all, c_double, "double", Min);
 reduction!(shmem_double_sum_to_all, c_double, "double", Sum);
 reduction!(shmem_double_prod_to_all, c_double, "double", Prod);
+
+// After `reduction!`: the child module invokes it (textual macro scope).
+mod extended;
