@@ -16,11 +16,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each file against the sha256 of the inspected bytes in
   `tools/sos_tests.tsv`. The table also gives the reason for each of the
   25 excluded files. The results are compared with
-  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 7
-  tests pass at np 2/3/4 and 58 fail to link for routines that later
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 38
+  tests pass at np 2/3/4 and 24 fail to link for routines that later
   slices add. `shmemalign` is a flaky conformance failure:
   `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
-  congruent modulo the alignment (#101).
+  congruent modulo the alignment (#101). `set_fetch` hangs, and
+  `test_lock` and `test_lock_cswap` hang on most np 3/4 launches, on UCX
+  without `progress-thread`: a PE spinning on a self-targeted AMO that
+  the transport completes immediately never drives worker progress, so
+  its peers' operations into it stall (#102).
 - **Native broadcast, collect and fcollect on a reusable collective
   framework (#80, §shmem_broadcast, §shmem_collect).** New core module
   `collective`: a `Team` (validated active set + member index) with three

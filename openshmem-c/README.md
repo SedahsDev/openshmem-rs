@@ -445,11 +445,12 @@ Tag v1.4.0 and later target 1.4.
   launch passes. Trust a flaky STALE only at the default np set
   (`2 3 4`): a single-np run can pass every launch by chance. Run and
   flaky entries are conformance bugs, not missing routines, and each
-  names its issue (`shmemalign`: #101). A stage mismatch is only a NOTE,
-  and a `link` entry that still fails to link for other symbols is not
-  even that, so read the `LDFAIL` line when a slice lands. A malformed
-  table row or list entry (duplicate name, unknown stage, missing
-  reason) stops the run with exit 2.
+  names its issue (`shmemalign`: #101; `set_fetch`, `test_lock` and
+  `test_lock_cswap`, which hang on UCX without `progress-thread`: #102).
+  A stage mismatch is only a NOTE, and a `link` entry that still fails
+  to link for other symbols is not even that, so read the `LDFAIL` line
+  when a slice lands. A malformed table row or list entry (duplicate
+  name, unknown stage, missing reason) stops the run with exit 2.
 - **Environment.** `OUT` sets the work directory (default
   `${TMPDIR:-/tmp}/oshmem-c-sos-tests`). `SOS_TARBALL` uses an
   already-downloaded archive, which is verified the same way.
