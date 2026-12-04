@@ -12,8 +12,10 @@
 //!
 //! A negative argument, a set that does not fit in the job, a caller
 //! outside the set (undefined behavior in §Collective Routines), a
-//! `PE_root` outside `[0, PE_size)`, or a `dest` range outside its
-//! symmetric region terminates the job.
+//! `PE_root` outside `[0, PE_size)`, a `dest` range outside its
+//! symmetric region, or (collect/fcollect) a `source` that overlaps this
+//! PE's `dest` range (§shmem_collect gives overlapping arrays no
+//! meaning) terminates the job.
 
 use std::ffi::{c_int, c_long, c_void};
 
@@ -175,10 +177,11 @@ macro_rules! concat_routine {
         ///
         /// # Safety
         ///
-        /// `source` must be valid for `nelems` element reads; `dest` must
-        /// be the address of a symmetric data object large enough for the
-        /// whole concatenation (checked) that no other access touches
-        /// during the call.
+        /// `source` must be valid for `nelems` element reads and must not
+        /// overlap this PE's `dest` range (checked); `dest` must be the
+        /// address of a symmetric data object large enough for the whole
+        /// concatenation (checked) that no other access touches during
+        /// the call.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(
             dest: *mut c_void,

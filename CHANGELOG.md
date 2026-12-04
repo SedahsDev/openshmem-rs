@@ -16,8 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   plus a binomial-tree schedule and a Bruck-style `allgather` over the
   barrier's dissemination schedule. `broadcast` leaves the root's `dest`
   untouched; `collect` exchanges per-PE counts through a per-global-PE
-  scratch slot and places blocks at their exclusive prefix sums. The
-  framework's counters and scratch live in the internal block
+  scratch slot and places blocks at their exclusive prefix sums. A PE's
+  own block (and its own count) is a local copy, never a self-put, and a
+  `source` overlapping `dest` (no meaning in §shmem_collect) is a usage
+  error. The framework's counters and scratch live in the internal block
   `SyncState` already reserves past the user heap (separate from the
   barrier's counters), so `pSync` is never read and back-to-back calls
   need no barrier. The C API exports `shmem_broadcast32/64`,
