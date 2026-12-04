@@ -471,6 +471,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Zero-length calls with NULL buffers (#108, 1.3 Annex C: "len is 0,
+  pointer is NULL: supported").** `addr::resolve` accepts a zero-length
+  range at any address: inside a symmetric region it resolves as before,
+  anywhere else (NULL, stack, private memory) to the empty address one
+  past the end of the user heap, which the collective framework's bounds
+  check accepts for zero bytes and rejects for any other length. The C
+  collectives therefore no longer terminate the job on `(NULL, NULL, 0)`;
+  NULL with a non-zero count is still fatal. SOS `nop_collectives` passes
+  (its expected-fail entry is deleted); new `examples/zero_length.c` and
+  `tools/zero_length_usage_check.sh`.
 - **Blocking RMA/AMO calls that complete immediately, and `fence`, now
   drive progress (#102, §Execution Model, progress of OpenSHMEM
   operations).** On UCX a `Completion::Immediate` (blocking put/get,

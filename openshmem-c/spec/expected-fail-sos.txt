@@ -23,7 +23,6 @@
 
 # --- conformance bugs (not a missing routine), each filed as an issue
 shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the PEs' ASLR-placed heap bases are not congruent modulo 2^k, seen for 2^23 with 64 MiB free (#101; §shmem_malloc: shmem_align allocates a block with the requested alignment)
-nop_collectives        run    the zero-length collectives with NULL buffers are fatal: shmem_broadcast32(NULL, NULL, 0, ...) stops the job with "address range is not a symmetric data object" (so do collect, fcollect, the reductions and alltoall/alltoalls with nelems 0) (#108; 1.3 Annex C, Undefined Behavior: "len is 0, pointer is NULL: supported")
 
 # --- routines libopenshmem does not export yet
 to_all                 link   shmem_longdouble_max_to_all +3 more (#84)

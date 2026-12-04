@@ -27,6 +27,24 @@
 //!
 //! [`resolve`] reports such an address as [`Error::Usage`].
 //!
+//! ## Zero-length ranges (1.3 Annex C)
+//!
+//! Annex C, "Use of NULL pointers with non-zero len specified": "len is 0,
+//! pointer is NULL: supported" and "len is 0, pointer is not NULL:
+//! supported". So [`resolve`] accepts a zero-length range at ANY address.
+//! Inside a region it resolves as usual (a `shmem_collect` member that
+//! contributes zero elements still receives into its `dest`); anywhere
+//! else — NULL, the stack, private memory — it resolves to the **empty
+//! address**, one past the end of the user-visible symmetric heap
+//! (`SymAddr::heap(capacity)`), where no user byte lies. The collective
+//! framework's bounds check against the user heap capacity accepts that
+//! address for zero bytes and rejects it for any non-zero length, so a
+//! zero-length `dest` whose call later turns out to need bytes (a
+//! `shmem_collect` whose exchanged total is non-zero) is a usage error
+//! raised before anything is written. A non-zero length at an address
+//! outside both regions, NULL included, stays [`Error::Usage`] (Annex C:
+//! "len is not 0, pointer is NULL: undefined behavior").
+//!
 //! ## Same-executable symmetry (#76)
 //!
 //! The data-segment offset of a global variable is the same on two PEs
@@ -132,7 +150,10 @@ impl From<usize> for SymAddr {
 /// data); the executable's data segment second. A range that lies in
 /// neither region — or straddles a region boundary — is not a symmetric
 /// object and is reported as [`Error::Usage`] (see the module docs for
-/// what is excluded and why).
+/// what is excluded and why), except a zero-length one: `len == 0` is
+/// valid at any address, NULL included (1.3 Annex C), and resolves to the
+/// empty address past the user heap when `addr` is outside both regions
+/// (module docs, "Zero-length ranges").
 ///
 /// Snapshot read, no lock. Returns [`Error::NotInitialized`] before
 /// [`crate::init::init`] and after [`crate::init::finalize`].
@@ -268,7 +289,9 @@ impl Region {
     }
 }
 
-/// The resolver's pure core: heap first, data segment second.
+/// The resolver's pure core: heap first, data segment second, then the
+/// zero-length rule (1.3 Annex C; module docs): an empty range outside
+/// both regions is the empty address one past the end of `heap`.
 #[inline(always)]
 fn locate(addr: usize, len: usize, heap: Region, data: Region) -> Option<SymAddr> {
     if let Some(offset) = heap.offset_of(addr, len) {
@@ -277,7 +300,10 @@ fn locate(addr: usize, len: usize, heap: Region, data: Region) -> Option<SymAddr
             offset,
         });
     }
-    data.offset_of(addr, len).map(SymAddr::data)
+    if let Some(offset) = data.offset_of(addr, len) {
+        return Some(SymAddr::data(offset));
+    }
+    (len == 0).then_some(SymAddr::heap(heap.size))
 }
 
 #[cfg(test)]
@@ -334,9 +360,30 @@ mod tests {
     #[test]
     fn an_empty_data_segment_contains_nothing() {
         let empty = Region { base: 0, size: 0 };
-        assert_eq!(locate(0, 0, HEAP, empty), None);
+        assert_eq!(locate(0, 1, HEAP, empty), None);
         assert_eq!(locate(0x40_0000, 8, HEAP, empty), None);
         assert_eq!(locate(0x10_0000, 8, HEAP, empty), Some(SymAddr::heap(0)));
+    }
+
+    /// 1.3 Annex C: "len is 0, pointer is NULL: supported" and "len is 0,
+    /// pointer is not NULL: supported". A zero-length range inside a
+    /// region keeps its real address (heap end-of-region included: the
+    /// one-past-the-end address IS the empty address); anywhere else —
+    /// NULL, between or past the regions, the top of the address space —
+    /// it is the empty address `heap(HEAP.size)`; a non-zero length there
+    /// is still rejected ("len is not 0, pointer is NULL: undefined").
+    #[test]
+    fn zero_length_ranges_resolve_at_any_address() {
+        let end = SymAddr::heap(HEAP.size);
+        assert_eq!(locate(0x10_0010, 0, HEAP, DATA), Some(SymAddr::heap(0x10)));
+        assert_eq!(locate(0x40_0010, 0, HEAP, DATA), Some(SymAddr::data(0x10)));
+        assert_eq!(locate(0x10_1000, 0, HEAP, DATA), Some(end));
+        for outside in [0, 0x20_0000, 0x40_2000, usize::MAX] {
+            assert_eq!(locate(outside, 0, HEAP, DATA), Some(end), "{outside:#x}");
+            assert_eq!(locate(outside, 1, HEAP, DATA), None, "{outside:#x}");
+        }
+        let no_data = Region { base: 0, size: 0 };
+        assert_eq!(locate(0, 0, HEAP, no_data), Some(end));
     }
 
     #[test]

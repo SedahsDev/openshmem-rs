@@ -9,6 +9,10 @@
 //! harmless. `source` is read only on the PE that contributes it, through
 //! its local address, so its symmetry is not checked; `dest` must be a
 //! symmetric data object (checked: anything else terminates the job).
+//! A zero-length call accepts any `dest` and `source`, NULL included (1.3
+//! Annex C, through `symmetric_address` and `source_bytes`): no data
+//! moves, but the call is still a full collective — the active-set
+//! arguments are validated and the framework's signal schedule runs.
 //!
 //! A negative argument, a set that does not fit in the job, a caller
 //! outside the set (undefined behavior in §Collective Routines), a
@@ -117,7 +121,9 @@ fn concatenate(
         }
         Concat::Variable => {
             // The total is known only after the count exchange; the core
-            // bounds-checks it against `dest`'s region then.
+            // bounds-checks it against `dest`'s region then. A `dest`
+            // outside both regions (NULL, Annex C) resolves to the empty
+            // address, which that check rejects for any non-zero total.
             let target = symmetric_address(routine, dest, 0);
             shmem::collective::collect(target, bytes, start, log_stride, size)
         }
