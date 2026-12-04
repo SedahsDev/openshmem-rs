@@ -6,8 +6,8 @@
 //! Everything here is transport puts and AMOs plus the progress-driving
 //! wait of [`crate::sync::progress_until`] — no PMIx, no UCC. (The
 //! UCC-backed `coll` module of the `collectives` feature is a
-//! separate path.) User `pSync` arrays (and, for the reductions to come,
-//! `pWrk`) are accepted by the C API and never read or written; the framework's own state lives
+//! separate path.) User `pSync` arrays (and the reductions' `pWrk`,
+//! [`crate::reduction`]) are accepted by the C API and never read or written; the framework's own state lives
 //! in the internal symmetric block [`crate::barrier::SyncState`] reserves
 //! at [`crate::init::init`], past the user-visible heap.
 //!
@@ -166,17 +166,26 @@ use crate::transport::{AmoPostOp, AmoWidth, Backend, Transport};
 /// Bytes per counter or scratch slot.
 const SLOT_BYTES: usize = std::mem::size_of::<u64>();
 
+/// Bytes per reduction scratch slot ([`crate::reduction`], #82): the
+/// largest partial result one member sends its tree parent in one chunk.
+/// A multiple of every reduction element width, so a chunk always holds
+/// whole elements.
+pub(crate) const REDUCE_SLOT_BYTES: usize = 1024;
+
 /// The framework's per-PE state, held by [`crate::barrier::SyncState`]
 /// in the hot snapshot.
 ///
 /// Its symmetric block (same heap offset on every PE, zeroed by
 /// `SyncState::reserve` before the handshake publishes the heap) is laid
-/// out as `[signal counters: n_pes u64 | scratch: n_pes u64]`:
+/// out as `[signal counters: n_pes u64 | scratch: n_pes u64 | reduction
+/// scratch: n_pes x REDUCE_SLOT_BYTES]`:
 ///
 /// * signal slot `s` on PE `j` counts every collective signal PE `s` has
 ///   sent PE `j` (cumulative, never reset);
 /// * scratch slot `s` on PE `j` holds PE `s`'s contribution to the
-///   current count exchange ([`collect`]).
+///   current count exchange ([`collect`]);
+/// * reduction slot `s` on PE `j` holds the partial result PE `s` sent
+///   its tree parent `j` for the current chunk ([`crate::reduction`]).
 ///
 /// `consumed[s]` counts the signals this PE has consumed from PE `s`; it
 /// is process-local and touched only by the PE's one application thread
@@ -185,15 +194,16 @@ const SLOT_BYTES: usize = std::mem::size_of::<u64>();
 pub(crate) struct CollState {
     signals: usize,
     scratch: usize,
+    reduce: usize,
     consumed: Box<[AtomicU64]>,
 }
 
 impl CollState {
     /// Bytes of the framework's block for a job of `n_pes` PEs: one
-    /// signal slot and one scratch slot per PE.
+    /// signal slot, one scratch slot and one reduction slot per PE.
     pub(crate) fn block_bytes(n_pes: usize) -> Result<usize> {
         n_pes
-            .checked_mul(2 * SLOT_BYTES)
+            .checked_mul(2 * SLOT_BYTES + REDUCE_SLOT_BYTES)
             .ok_or(Error::Usage("collective sync block size overflow"))
     }
 
@@ -203,6 +213,7 @@ impl CollState {
         Self {
             signals: offset,
             scratch: offset + n_pes * SLOT_BYTES,
+            reduce: offset + 2 * n_pes * SLOT_BYTES,
             consumed: (0..n_pes).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -215,6 +226,11 @@ impl CollState {
     /// The heap offset of PE `pe`'s scratch slot (on any PE).
     fn scratch_offset(&self, pe: usize) -> usize {
         self.scratch + pe * SLOT_BYTES
+    }
+
+    /// The heap offset of PE `pe`'s reduction slot (on any PE).
+    fn reduce_offset(&self, pe: usize) -> usize {
+        self.reduce + pe * REDUCE_SLOT_BYTES
     }
 
     /// This PE's local `u64` slot at heap offset `offset` inside the
@@ -369,6 +385,19 @@ impl<'h> Team<'h> {
             addr: SymAddr::heap(offset),
             local: self.hot.heap_base as usize + offset,
             len: SLOT_BYTES,
+        }
+    }
+
+    /// The reduction slot for global PE `pe` as a block
+    /// ([`REDUCE_SLOT_BYTES`], in the internal reserved block): where PE
+    /// `pe` puts its partial result on its tree parent, and where the
+    /// parent reads it ([`crate::reduction`]).
+    pub(crate) fn reduce_block(&self, pe: usize) -> Block {
+        let offset = self.state().reduce_offset(pe);
+        Block {
+            addr: SymAddr::heap(offset),
+            local: self.hot.heap_base as usize + offset,
+            len: REDUCE_SLOT_BYTES,
         }
     }
 
@@ -781,7 +810,10 @@ mod tests {
 
     #[test]
     fn coll_state_layout_is_signals_then_scratch() {
-        assert_eq!(CollState::block_bytes(5).unwrap(), 80);
+        assert_eq!(
+            CollState::block_bytes(5).unwrap(),
+            80 + 5 * REDUCE_SLOT_BYTES
+        );
         assert!(matches!(
             CollState::block_bytes(usize::MAX),
             Err(Error::Usage(_))
@@ -791,11 +823,15 @@ mod tests {
         assert_eq!(state.signal_offset(4), 96);
         assert_eq!(state.scratch_offset(0), 104);
         assert_eq!(state.scratch_offset(4), 136);
+        assert_eq!(state.reduce_offset(0), 144);
+        assert_eq!(state.reduce_offset(4), 144 + 4 * REDUCE_SLOT_BYTES);
+        // Every reduction element width divides a slot.
+        assert!([2, 4, 8].iter().all(|w| REDUCE_SLOT_BYTES % w == 0));
         // The barrier's block precedes the collective block and the total
         // is what `init` reserves.
         assert_eq!(
             crate::barrier::SyncState::block_bytes(5).unwrap(),
-            5 * 8 + 80
+            5 * 8 + 80 + 5 * REDUCE_SLOT_BYTES
         );
     }
 

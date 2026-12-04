@@ -41,6 +41,7 @@ mod bcast_collect;
 mod coll;
 mod lock;
 mod memory;
+mod reductions;
 mod rma;
 mod strided;
 mod wait;

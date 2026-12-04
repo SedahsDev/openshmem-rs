@@ -189,6 +189,7 @@ pub mod init;
 pub mod lock;
 #[cfg(feature = "progress-thread")]
 mod progress;
+pub mod reduction;
 pub mod rma;
 pub mod symheap;
 pub mod sync;

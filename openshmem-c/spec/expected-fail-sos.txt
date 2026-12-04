@@ -27,17 +27,14 @@ shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the
 # --- routines libopenshmem does not export yet
 alltoall               link   shmem_alltoall32 (#81)
 alltoalls              link   shmem_alltoalls32 (#81)
-big_reduction          link   shmem_long_max_to_all (#82)
 get_nbi                link   shmem_long_get_nbi (#77)
-max_reduction          link   shmem_long_max_to_all (#82)
-nop_collectives        link   shmem_alltoall32 +3 more (#81); shmem_int_and_to_all +6 more (#82)
+nop_collectives        link   shmem_alltoall32 +3 more (#81)
 put_nbi                link   shmem_long_put_nbi (#77)
-# reduce_active_set sets max_psync twice and never min_psync: harmless (SHMEM_SYNC_VALUE is 0, the array is in BSS); noted for #82
-reduce_active_set      link   shmem_long_max_to_all, shmem_long_min_to_all (#82)
 rma_coverage           link   shmem_char_get_nbi +15 more (#77)
-self_collectives       link   shmem_alltoall32 +3 more (#81); shmem_int_and_to_all +6 more (#82)
-to_all                 link   shmem_double_max_to_all +35 more (#82); shmem_longdouble_max_to_all +3 more (#84)
+self_collectives       link   shmem_alltoall32 +3 more (#81)
+to_all                 link   shmem_longdouble_max_to_all +3 more (#84)
 zero_comm              link   shmem_getmem_nbi, shmem_putmem_nbi (#77)
 
 # --- notes on tests that pass (no entry)
+# reduce_active_set sets max_psync twice and never min_psync: harmless (SHMEM_SYNC_VALUE is 0, the array is in BSS)
 # ns never reads the swapped value: its pass shows only that shmem_long_swap returns, not swap conformance (#73)
