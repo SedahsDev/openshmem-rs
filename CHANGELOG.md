@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a drifted alias.
 - **`long double` and complex reductions (#84, §Reductions).** The C API
   exports `shmem_longdouble_{max,min,sum,prod}_to_all` and
-  `shmem_complex{f,d}_{sum,prod}_to_all` (symbol audit 220/226, all 44
+  `shmem_complex{f,d}_{sum,prod}_to_all` (symbol audit +8, all 44
   reductions) on the #82 engine. The core's `ReduceElement` is now a
   public `unsafe trait` with `supports(op)` and `combine` (breaking: it
   was sealed), so openshmem-c implements it for #71's `LongDouble` and

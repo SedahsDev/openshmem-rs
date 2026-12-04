@@ -2,14 +2,18 @@
 
 `libopenshmem.so` / `libopenshmem.a` + `shmem.h` / `shmemx.h` + `oshcc` /
 `oshrun`. The C library sits on top of the `openshmem` Rust crate in this
-repository. Every routine translates its C arguments and calls the crate, so
-the Rust and C surfaces share one implementation.
+repository. Every routine with communication semantics translates its C
+arguments and calls the crate, so the Rust and C surfaces share one
+implementation (the exceptions: the deprecated cache-management no-ops,
+and the C combine helper of the `long double` / complex reductions).
 
 **Target:** OpenSHMEM **1.3**, **C language conformance**. No Fortran
 bindings are provided, and the specification's *Language Bindings and
 Conformance* section allows a C-only claim when it is documented.
-Progress is tracked in #51. Until `spec/expected-missing.txt` is empty, the
-library implements only part of 1.3 (see the symbol audit below).
+Progress is tracked in #51. `spec/expected-missing.txt` is empty: the
+library exports every 1.3 C routine (see the symbol audit below).
+Exporting is not conformance: see the progress caveat below and the
+expected-fail lists (`spec/expected-fail-*.txt`).
 
 ## Conformance and progress (read this)
 
@@ -156,7 +160,7 @@ headers and asserts that the check fails.
 
 ```sh
 python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
-# 19/226 implemented (v1.3)
+# 226/226 implemented (v1.3)
 ```
 
 The audit fails on any of these:

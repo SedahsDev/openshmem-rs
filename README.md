@@ -32,7 +32,7 @@ errors.
 The `openshmem-c` workspace member builds `libopenshmem.{so,a}` with a
 spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers. The
 target is OpenSHMEM 1.3 C-language conformance (no Fortran). Progress is
-tracked in #51, and the symbol audit currently reports 19/226 routines.
+tracked in #51, and the symbol audit currently reports 226/226 routines.
 See [`openshmem-c/README.md`](openshmem-c/README.md).
 
 **Progress.** Without hardware one-sided offload (e.g. UCX `tcp`), the
