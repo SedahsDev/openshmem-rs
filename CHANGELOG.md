@@ -18,10 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   otherwise), signals it, and waits once per other member — one signal per
   ordered pair per call, so `pSync` is never read and back-to-back calls
   need no barrier. Usage errors (stride < 1, short `source`, `dest`
-  outside its region, `source` overlapping `dest`) are raised before
-  anything is posted. The C API exports `shmem_alltoall32/64` and
-  `shmem_alltoalls32/64` (symbol audit 122/226); the spec's alltoall and
-  alltoalls examples now pass.
+  outside its region, any byte of the `source` slice overlapping `dest`)
+  are raised before anything is posted. The C API exports
+  `shmem_alltoall32/64` and `shmem_alltoalls32/64` (symbol audit
+  122/226); the spec's alltoall and alltoalls examples now pass.
 - **Native broadcast, collect and fcollect on a reusable collective
   framework (#80, §shmem_broadcast, §shmem_collect).** New core module
   `collective`: a `Team` (validated active set + member index) with three

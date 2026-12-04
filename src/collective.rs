@@ -19,8 +19,11 @@
 //! three primitives:
 //!
 //! * [`Team::put`]: a blocking transport put of local bytes to a member's
-//!   symmetric address (the calling PE included: its own block goes into
-//!   its own `dest` through the self endpoint, like any other put);
+//!   symmetric address. [`broadcast`], [`collect`] and [`fcollect`] also
+//!   put the calling PE's own block into its own `dest` through the self
+//!   endpoint; [`alltoall`] / [`alltoalls`] never put to the calling PE
+//!   (their own block is a plain local copy, see the direct exchange
+//!   below);
 //! * [`Team::signal`]: `fence`, then a 64-bit posted transport AMO add of
 //!   1 into the receiver's counter slot **for the sender's global PE**
 //!   (never a CPU atomic — locked decision #72; never to the sender
@@ -753,14 +756,67 @@ fn send_block(
     }
 }
 
+/// Reject a `source` that does not cover the strided extent `layout`
+/// reads on an active set of `size` members, or whose WHOLE borrow
+/// (`source.len()` bytes, which [`alltoalls`] allows to exceed that
+/// extent) overlaps this PE's `dest` range `[dest_local, + dest_len)`
+/// (local addresses). [`exchange`] holds `source` as a shared borrow
+/// while its own block is copied into `dest` and peers put into the rest
+/// of `dest`, so any overlap with the borrow — not just with the bytes
+/// read — would be a write through a shared reference; both are
+/// [`Error::Usage`]. Empty ranges never overlap.
+fn check_source(
+    layout: &AlltoallLayout,
+    size: usize,
+    source: &[u8],
+    dest_local: usize,
+    dest_len: usize,
+) -> Result<()> {
+    if source.len() < layout.source_extent(size)? {
+        return Err(Error::Usage(
+            "alltoall source is shorter than PE_size blocks",
+        ));
+    }
+    check_disjoint(
+        source.as_ptr() as usize,
+        source.len(),
+        dest_local,
+        dest_len,
+        "alltoall source and dest overlap",
+    )
+}
+
+/// Reject a source range `[source, + source_len)` (local addresses) that
+/// overlaps this PE's `dest` range `[dest_local, + dest_len)` as
+/// [`Error::Usage`] (`what`). Empty ranges never overlap; an end past
+/// `usize::MAX` saturates (it still overlaps anything after its start).
+pub(crate) fn check_disjoint(
+    source: usize,
+    source_len: usize,
+    dest_local: usize,
+    dest_len: usize,
+    what: &'static str,
+) -> Result<()> {
+    let ends_after = |start: usize, len: usize, other: usize| start.saturating_add(len) > other;
+    if source_len > 0
+        && dest_len > 0
+        && ends_after(dest_local, dest_len, source)
+        && ends_after(source, source_len, dest_local)
+    {
+        return Err(Error::Usage(what));
+    }
+    Ok(())
+}
+
 /// The direct exchange behind [`alltoall`] and [`alltoalls`] (see the
 /// module docs' schedules).
 ///
 /// Everything that can be rejected is checked before anything is posted:
-/// the layout, `source` covering every block it is read for, the whole
-/// strided `dest` range against its symmetric region ([`Team::local`]),
-/// and `source` not overlapping this PE's `dest` range (its own block is
-/// copied locally while `source` is borrowed). Then:
+/// the layout, the whole strided `dest` range against its symmetric
+/// region ([`Team::local`]), and ([`check_source`]) `source` covering
+/// every block it is read for and the whole `source` borrow not
+/// overlapping this PE's `dest` range (its own block is copied locally,
+/// and peers put into the rest, while `source` is borrowed). Then:
 ///
 /// 1. this PE's own block goes into its own `dest` with a plain local
 ///    copy — no peer writes that block, and program order makes it
@@ -778,31 +834,23 @@ fn send_block(
 fn exchange(team: &Team<'_>, dest: SymAddr, source: &[u8], layout: AlltoallLayout) -> Result<()> {
     layout.validate()?;
     let (size, index) = (team.size(), team.index());
-    let source_len = layout.source_extent(size)?;
-    if source.len() < source_len {
-        return Err(Error::Usage(
-            "alltoall source is shorter than PE_size blocks",
-        ));
-    }
     let dest_len = layout.dest_extent(size)?;
     let dest_local = team.local(dest, dest_len)?;
-    let source_start = source.as_ptr() as usize;
-    if dest_len > 0
-        && source_start < dest_local + dest_len
-        && dest_local < source_start + source_len
-    {
-        return Err(Error::Usage("alltoall source and dest overlap"));
-    }
+    check_source(&layout, size, source, dest_local, dest_len)?;
     let mut packed = Vec::new();
     send_block(&layout, source, index, index, &mut packed, |bytes, at| {
         // SAFETY: `[dest_local + at, + bytes.len())` lies inside this PE's
         // `dest` range, which `Team::local` bounds-checked against its
         // mapped symmetric region (`send_block` offsets stay below the
-        // extent checked there). That range does not overlap `source`
-        // (checked above), so `bytes` (a piece of `source`, or of the
-        // private `packed`) cannot alias it. Peers write only their own
-        // blocks of this PE's `dest`, which are disjoint from this one,
-        // and the user may not touch `dest` during the call.
+        // extent checked there). `check_source` checked that range against
+        // the WHOLE `source` borrow (`source.len()` bytes, not just the
+        // strided extent read from it), so neither this copy nor a peer's
+        // put into another block of this PE's `dest` writes memory that
+        // `source` (a shared borrow) covers, and `bytes` (a piece of
+        // `source`, or of the private `packed`) cannot alias the target.
+        // Peers write only their own blocks of this PE's `dest`, which are
+        // disjoint from this one, and the user may not touch `dest` during
+        // the call.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), (dest_local + at) as *mut u8, bytes.len())
         };
@@ -832,7 +880,10 @@ fn exchange(team: &Team<'_>, dest: SymAddr, source: &[u8], layout: AlltoallLayou
 /// copied out (it may be reused at once). `source` is read only locally
 /// and must not overlap this PE's `dest`. Back-to-back calls need no
 /// synchronization in between beyond the §shmem_alltoall precondition
-/// that every member's `dest` is ready to receive.
+/// that every member's `dest` is ready to receive. A data-segment
+/// (static) `dest` assumes every member runs the same executable
+/// (§shmem_addr_accessible); unlike [`crate::rma`], this is not
+/// diagnosed for an MPMD job, as for [`broadcast`].
 ///
 /// A set that does not fit, a caller outside it, a `source` length that
 /// is not a multiple of `pe_size`, a `dest` range outside its symmetric
@@ -871,9 +922,11 @@ pub fn alltoall(
 /// `source` must cover every strided element read from it (at least the
 /// [`AlltoallLayout`] extent at `sst`, `pe_size` blocks) and `dest` every
 /// element written to it (the extent at `dst`); elements between strided
-/// ones are left untouched. Guarantees and errors as [`alltoall`], plus a
-/// zero element size or a stride below 1 ([`Error::Usage`], before
-/// anything is posted).
+/// ones are left untouched. `source` may be longer than that extent, but
+/// then the WHOLE slice, not only the bytes read, must not overlap this
+/// PE's `dest` range (the call holds the borrow while `dest` is written).
+/// Guarantees and errors as [`alltoall`], plus a zero element size or a
+/// stride below 1 ([`Error::Usage`], before anything is posted).
 pub fn alltoalls(
     dest: impl Into<SymAddr>,
     source: &[u8],
@@ -1095,6 +1148,85 @@ mod tests {
             layout(8, usize::MAX / 2, 2, 1).extent(2, 1),
             Err(Error::Usage(_))
         ));
+    }
+
+    /// The pre-posting `source` check of [`exchange`] covers the WHOLE
+    /// `source` borrow, not only the strided extent read from it (the
+    /// #103 review's blocking item: a slice longer than the extent whose
+    /// tail alone overlaps `dest` passed, and the own-block copy and
+    /// peers' puts then wrote memory a live `&[u8]` covered). Asserts:
+    /// a tail-only overlap (8 bytes, and 1 byte) is the overlap
+    /// [`Error::Usage`] while the same bytes cut to the extent pass; a
+    /// `dest` inside a strided gap of `source` overlaps; touching ranges
+    /// and an empty `dest` do not; a short `source` is its own usage
+    /// error; a saturating end still overlaps. [`exchange`] returns that
+    /// error before its first copy or put (`?` on [`check_source`]); the
+    /// DVM matrix checks `dest` keeps its fill.
+    #[test]
+    fn alltoall_check_source_covers_the_whole_borrow() {
+        const OVERLAP: Error = Error::Usage("alltoall source and dest overlap");
+        let contiguous = AlltoallLayout {
+            elem_bytes: 8,
+            nelems: 1,
+            dst: 1,
+            sst: 1,
+        };
+        let size = 3;
+        let extent = contiguous.source_extent(size).unwrap();
+        assert_eq!(extent, 24);
+        let buf = vec![0u8; 4 * extent];
+        let base = buf.as_ptr() as usize;
+        let dest = base + extent;
+        // The bytes read end exactly where `dest` starts: only the tail
+        // beyond the extent overlaps it.
+        for tail in [8, 1] {
+            assert_eq!(
+                check_source(&contiguous, size, &buf[..extent + tail], dest, extent),
+                Err(OVERLAP),
+                "tail {tail}"
+            );
+        }
+        assert_eq!(
+            check_source(&contiguous, size, &buf[..extent], dest, extent),
+            Ok(())
+        );
+        // `dest` right before `source`, touching: disjoint.
+        assert_eq!(
+            check_source(&contiguous, size, &buf[extent..2 * extent], base, extent),
+            Ok(())
+        );
+        // An empty `dest` (nothing exchanged) never overlaps.
+        let empty = AlltoallLayout {
+            nelems: 0,
+            ..contiguous
+        };
+        assert_eq!(check_source(&empty, size, &buf, base, 0), Ok(()));
+        // A short `source` is rejected as such.
+        assert_eq!(
+            check_source(&contiguous, size, &buf[..extent - 1], dest, extent),
+            Err(Error::Usage(
+                "alltoall source is shorter than PE_size blocks"
+            ))
+        );
+        // Strided `source` (sst 3, 4-byte elements, 2 members): reads
+        // bytes [0, 4) and [12, 16); a `dest` in the gap [4, 12) still
+        // overlaps the borrow.
+        let strided = AlltoallLayout {
+            elem_bytes: 4,
+            nelems: 1,
+            dst: 1,
+            sst: 3,
+        };
+        assert_eq!(strided.source_extent(2).unwrap(), 16);
+        assert_eq!(
+            check_source(&strided, 2, &buf[..16], base + 4, 8),
+            Err(OVERLAP)
+        );
+        // An end past `usize::MAX` saturates instead of wrapping.
+        assert_eq!(
+            check_disjoint(usize::MAX - 4, 8, usize::MAX - 2, 1, "x"),
+            Err(Error::Usage("x"))
+        );
     }
 
     /// The exchange's data placement, replayed in process for every
@@ -1580,6 +1712,31 @@ mod tests {
             alltoalls(dests, overlapping, contiguous, 0, 0, n),
             Err(Error::Usage(_))
         ));
+        // The whole `source` borrow counts, not only the extent read
+        // (#103 review): `source` is 8 bytes longer than the contiguous
+        // extent `8 * n`, the bytes read end where `dest` starts, and only
+        // the tail overlaps `dest`. Every member rejects identically,
+        // before copying or posting anything, so `dest` keeps its fill
+        // (a copied own block or a peer's put would show).
+        let extent = 8 * n;
+        dvm_fill(dests_local, 2 * extent + 16, SENTINEL);
+        // SAFETY: inside this PE's `dests` allocation (far larger).
+        unsafe { dvm_fill(dests_local.add(8), extent, 0x5A) };
+        crate::barrier::barrier_all().expect("barrier before the tail-overlap call");
+        // SAFETY: bytes [8, extent + 16) of the `dests` allocation.
+        let long_source = unsafe { std::slice::from_raw_parts(dests_local.add(8), extent + 8) };
+        assert_eq!(
+            alltoalls(dests + extent + 8, long_source, contiguous, 0, 0, n),
+            Err(Error::Usage("alltoall source and dest overlap"))
+        );
+        crate::barrier::barrier_all().expect("barrier after the tail-overlap call");
+        // SAFETY: the `dest` range of that call, inside the allocation.
+        let untouched = dvm_read(unsafe { dests_local.add(extent + 8) }, extent);
+        assert_eq!(
+            dvm_mismatches(&untouched, &vec![SENTINEL; extent]),
+            0,
+            "PE {me}: a rejected tail-overlap call wrote dest"
+        );
         eprintln!(
             "PE {me}/{n}: {checked} checked alltoall(s) calls over {} sets",
             sets.len()

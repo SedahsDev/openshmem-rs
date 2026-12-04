@@ -12,10 +12,11 @@
 //! whole (strided) range the call writes (checked: anything else
 //! terminates the job).
 //!
-//! A negative argument, a stride below 1, a set that does not fit in the
-//! job, a caller outside the set (undefined behavior in §Collective
-//! Routines), a `dest` range outside its symmetric region, or a `source`
-//! range that overlaps this PE's `dest` range terminates the job.
+//! A negative argument, a stride below 1 (rejected before `dest` or
+//! `source` is touched), a set that does not fit in the job, a caller
+//! outside the set (undefined behavior in §Collective Routines), a `dest`
+//! range outside its symmetric region, or a `source` range that overlaps
+//! this PE's `dest` range terminates the job.
 
 use std::ffi::{c_int, c_long, c_void};
 
@@ -23,7 +24,7 @@ use shmem::collective::AlltoallLayout;
 use shmem::error::Error;
 
 use crate::bcast_collect::{active_set, byte_count, source_bytes};
-use crate::{check, fatal, symmetric_address};
+use crate::{check, symmetric_address};
 
 fn alltoall(
     routine: &str,
@@ -45,16 +46,17 @@ fn alltoall(
     );
 }
 
-/// A `ptrdiff_t` stride as the core's `usize` (§shmem_alltoalls: at least
-/// 1; zero is rejected by the core, a negative stride here).
-fn stride(routine: &str, stride: isize) -> usize {
-    match usize::try_from(stride) {
-        Ok(stride) => stride,
-        Err(_) => fatal(
-            routine,
-            Error::Usage("alltoalls strides must be at least 1"),
-        ),
-    }
+/// A `ptrdiff_t` stride as the core's `usize`. §shmem_alltoalls: "Both
+/// strides, `dst` and `sst`, must be greater than or equal to 1"; zero
+/// and negative strides are rejected HERE, before the extents are
+/// computed and before `dest` or `source` is touched (a zero stride
+/// would otherwise give a one-element extent that `symmetric_address`
+/// and `source_bytes` act on before the core rejects the layout).
+fn stride(stride: isize) -> Result<usize, Error> {
+    usize::try_from(stride)
+        .ok()
+        .filter(|&stride| stride >= 1)
+        .ok_or(Error::Usage("alltoalls strides must be at least 1"))
 }
 
 fn alltoalls(
@@ -70,8 +72,8 @@ fn alltoalls(
     let layout = AlltoallLayout {
         elem_bytes: width,
         nelems,
-        dst: stride(routine, dst),
-        sst: stride(routine, sst),
+        dst: check(routine, stride(dst)),
+        sst: check(routine, stride(sst)),
     };
     let dest_len = check(routine, layout.dest_extent(size));
     let source_len = check(routine, layout.source_extent(size));
@@ -181,3 +183,25 @@ alltoall_routine!(shmem_alltoall32, 4, "32");
 alltoall_routine!(shmem_alltoall64, 8, "64");
 alltoalls_routine!(shmem_alltoalls32, 4, "32");
 alltoalls_routine!(shmem_alltoalls64, 8, "64");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §shmem_alltoalls strides: 1 and up pass through; 0 and negative
+    /// strides are usage errors from the shim itself (before any pointer
+    /// is touched), not deferred to the core's layout check.
+    #[test]
+    fn stride_rejects_zero_and_negative() {
+        assert_eq!(stride(1), Ok(1));
+        assert_eq!(stride(3), Ok(3));
+        assert_eq!(stride(isize::MAX), Ok(isize::MAX as usize));
+        for bad in [0, -1, isize::MIN] {
+            assert_eq!(
+                stride(bad),
+                Err(Error::Usage("alltoalls strides must be at least 1")),
+                "{bad}"
+            );
+        }
+    }
+}
