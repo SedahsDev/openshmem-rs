@@ -3,10 +3,15 @@
 //! This crate builds `libopenshmem.so` / `libopenshmem.a`: `extern "C"`
 //! entry points with the exact names and signatures `include/shmem.h`
 //! declares (generated from the v1.3 specification's own synopses, see
-//! `tools/gen_header.py`). Every routine is a thin translation onto the
-//! `openshmem` core crate — C pointers and ints in, core calls out — so the
-//! semantics live in ONE place (the Rust core) and the two surfaces cannot
-//! drift.
+//! `tools/gen_header.py`). Every routine with communication semantics is a
+//! thin translation onto the `openshmem` core crate — C pointers and ints
+//! in, core calls out — so those semantics live in ONE place (the Rust
+//! core) and the two surfaces cannot drift. Two exceptions are local by
+//! design: the deprecated cache-management routines (`cache.rs`) are no-ops
+//! that never call the core (1.3 §Cache Management notes allow it), and the
+//! `long double` / complex reductions run on the core engine but combine
+//! elements in a small C helper (`reductions/combine.c`), because Rust has
+//! no type for that arithmetic.
 //!
 //! ## Conformance scope
 //!
@@ -39,6 +44,7 @@ mod access;
 mod alltoall;
 mod amo;
 mod bcast_collect;
+mod cache;
 mod coll;
 mod lock;
 mod memory;

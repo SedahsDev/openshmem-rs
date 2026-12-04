@@ -2,14 +2,18 @@
 
 `libopenshmem.so` / `libopenshmem.a` + `shmem.h` / `shmemx.h` + `oshcc` /
 `oshrun`. The C library sits on top of the `openshmem` Rust crate in this
-repository. Every routine translates its C arguments and calls the crate, so
-the Rust and C surfaces share one implementation.
+repository. Every routine with communication semantics translates its C
+arguments and calls the crate, so the Rust and C surfaces share one
+implementation (the exceptions: the deprecated cache-management no-ops,
+and the C combine helper of the `long double` / complex reductions).
 
 **Target:** OpenSHMEM **1.3**, **C language conformance**. No Fortran
 bindings are provided, and the specification's *Language Bindings and
 Conformance* section allows a C-only claim when it is documented.
-Progress is tracked in #51. Until `spec/expected-missing.txt` is empty, the
-library implements only part of 1.3 (see the symbol audit below).
+Progress is tracked in #51. `spec/expected-missing.txt` is empty: the
+library exports every 1.3 C routine (see the symbol audit below).
+Exporting is not conformance: see the progress caveat below and the
+expected-fail lists (`spec/expected-fail-*.txt`).
 
 ## Conformance and progress (read this)
 
@@ -145,15 +149,18 @@ what a translation unit sees after `#include <shmem.h>`, minus a
 an extra system header, or a missing spec name. `shmemx.h` may add only
 `shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
 translation units: it calls every C11 generic with every type in its
-selection table, and checks a program that declares its own `complex` /
-`I`. Both tools take `--self-test`, which seeds leaks into a copy of the
+selection table, checks a program that declares its own `complex` /
+`I`, and checks at compile time that each of the 16 deprecated `_SHMEM_*`
+aliases (the v1.2 set) is defined and equals its 1.3 name. The vendor
+string's bytes are compared only in C++11 (constexpr); C modes compare its
+length. Both tools take `--self-test`, which seeds leaks into a copy of the
 headers and asserts that the check fails.
 
 ## Symbol audit
 
 ```sh
 python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
-# 19/226 implemented (v1.3)
+# 226/226 implemented (v1.3)
 ```
 
 The audit fails on any of these:
