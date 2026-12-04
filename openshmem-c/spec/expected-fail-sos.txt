@@ -14,16 +14,15 @@
 #   flaky = the run fails on some launches only (the cause is named in the
 #   reason); sos_tests.sh launches it FLAKY_RUNS (default 5) times per np and
 #   reports it STALE only when every launch passes. Trust a flaky STALE only at
-#   the default np set (2 3 4): a single-np run can pass every launch by chance.
+#   the default np set (2 3 4) against the default build (no progress-thread):
+#   a single-np run can pass every launch by chance, and a progress-thread
+#   library hides progress bugs that only the default build hits.
 #   Reasons name the missing routines (the link log lists all of them) and the
 #   slice that adds them; run/flaky reasons name the issue filed for the bug.
 #   A duplicate name, an unknown stage or a missing reason stops the run.
 
 # --- conformance bugs (not a missing routine), each filed as an issue
 shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the PEs' ASLR-placed heap bases are not congruent modulo 2^k, seen for 2^23 with 64 MiB free (#101; §shmem_malloc: shmem_align allocates a block with the requested alignment)
-set_fetch              run    hangs (rc 124) at np 2/3/4 on UCX without progress-thread: PE 1 spins on a self-targeted shmem_int_fetch that the transport completes immediately, with no worker progress round, so PE 0's shmem_int_set into PE 1 never completes (#102; §Execution Model, progress of OpenSHMEM operations)
-test_lock              flaky  hangs (rc 124) on most np3/np4 launches on UCX without progress-thread: PE 0 spinning on shmem_test_lock of the lock it homes (a self-targeted cswap, completed immediately with no progress round) starves the other PEs' lock AMOs (#102)
-test_lock_cswap        flaky  hangs (rc 124) on most np3/np4 launches on UCX without progress-thread: PE 0 spinning on shmem_long_cswap of its own lock word (completed immediately, no progress round) starves the other PEs' cswaps (#102)
 
 # --- routines libopenshmem does not export yet
 alltoall               link   shmem_alltoall32 (#81)
