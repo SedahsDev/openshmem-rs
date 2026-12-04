@@ -154,7 +154,9 @@ pub(crate) struct HotContext {
     /// The registered heap capacity in bytes (immutable geometry).
     pub(crate) heap_capacity: usize,
     /// The native barrier engine's state (#75): the offset of its
-    /// reserved symmetric counter block and this PE's consumed counts.
+    /// reserved symmetric counter block and this PE's consumed counts,
+    /// plus the native collective framework's state (#80) in the same
+    /// reserved block.
     pub(crate) barrier: crate::barrier::SyncState,
     /// This PE's data-segment base and size (immutable geometry; size 0 =
     /// no data segment) — the resolver's second region
@@ -361,9 +363,10 @@ pub fn init() -> Result<()> {
             return Err(error);
         }
     };
-    // The heap registers the native barrier engine's counter block (#75)
-    // past the user-visible capacity, so the user still gets exactly the
-    // requested `SMA_SYMMETRIC_SIZE` bytes (#68).
+    // The heap registers the internal sync block (barrier counters, #75,
+    // plus the collective framework's block, #80) past the user-visible
+    // capacity, so the user still gets exactly the requested
+    // `SMA_SYMMETRIC_SIZE` bytes (#68).
     let barrier_bytes = match crate::barrier::SyncState::block_bytes(size) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -400,8 +403,10 @@ pub fn init() -> Result<()> {
             ));
         }
     }
-    // The native barrier engine's counter block (#75): the heap's reserved
-    // range right past its capacity — the same offset on every PE, never
+    // The internal sync block — the native barrier engine's counters (#75)
+    // followed by the native collective framework's signal counters and
+    // scratch (#80, `collective::CollState`): the heap's reserved range
+    // right past its capacity — the same offset on every PE, never
     // handed out by the allocator — zeroed here, before the handshake
     // publishes the heap, so no peer can reach it first (see
     // `barrier::SyncState::reserve`).
