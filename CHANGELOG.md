@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`long double` and complex reductions (#84, §Reductions).** The C API
+  exports `shmem_longdouble_{max,min,sum,prod}_to_all` and
+  `shmem_complex{f,d}_{sum,prod}_to_all` (symbol audit 220/226, all 44
+  reductions) on the #82 engine. The core's `ReduceElement` is now a
+  public `unsafe trait` with `supports(op)` and `combine` (breaking: it
+  was sealed), so openshmem-c implements it for #71's `LongDouble` and
+  `[f32; 2]` / `[f64; 2]` complex newtypes whose combine calls a small C
+  helper (`openshmem-c/src/reductions/combine.c`, built by the new
+  `build.rs` with the `cc` crate): the platform's own `long double`
+  (x87 80-bit on x86_64, binary128 on aarch64) and C's `_Complex`
+  arithmetic, complex `prod` with C11 Annex G recovery. Tests: the C DVM
+  example `examples/reductions_ext.c` and the launcher-less
+  `tools/reduce_combine_check.sh` (new CI step; also run on aarch64).
+  SOS `to_all` now passes.
 - **Native alltoall and alltoalls (#81, §shmem_alltoall,
   §shmem_alltoalls).** `collective::alltoall` and
   `collective::alltoalls` (with the public `AlltoallLayout`: element

@@ -25,7 +25,6 @@
 shmemalign             flaky  shmem_align(2^k) returns NULL on every PE when the PEs' ASLR-placed heap bases are not congruent modulo 2^k, seen for 2^23 with 64 MiB free (#101; §shmem_malloc: shmem_align allocates a block with the requested alignment)
 
 # --- routines libopenshmem does not export yet
-to_all                 link   shmem_longdouble_max_to_all +3 more (#84)
 
 # --- notes on tests that pass (no entry)
 # reduce_active_set sets max_psync twice and never min_psync: harmless (SHMEM_SYNC_VALUE is 0, the array is in BSS)

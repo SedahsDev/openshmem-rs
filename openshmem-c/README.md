@@ -242,21 +242,37 @@ The audit fails on any of these:
   one AMO signal per ordered pair per call; the own block is a local copy.
   `pSync` is accepted but never used; `dest` must be symmetric over the
   whole strided range (checked) and must not overlap `source` (checked).
+- **`long double` and complex reductions** (`shmem_longdouble_*_to_all`,
+  `shmem_complex{f,d}_{sum,prod}_to_all`, #84) run on the same engine as
+  the other reductions: every parent combines its subtree (each child's
+  partial folded into its own accumulator), and the root's accumulator is
+  the result, copied to every member, so every member gets bit-identical
+  bytes; only the combine step is C
+  (`src/reductions/combine.c`, built by `build.rs`), so the arithmetic is
+  the platform's own `long double` (x87 80-bit on x86_64, binary128 on
+  aarch64) and C's `_Complex` `+` / `*`. Complex `prod` is C11's multiply
+  with the Annex G infinity recovery (§Reductions defines none of its
+  own); `long double` `max`/`min` keep the left (lower members') value on
+  ties and on a right NaN, as for `float`/`double`. On x86_64 the six
+  padding bytes of each result are the root's.
+  `tools/reduce_combine_check.sh` checks the helper against a C reference
+  without a launcher (CI on x86_64; by hand on aarch64).
 - **Zero-length calls (1.3 Annex C).** "len is 0, pointer is NULL:
   supported", and so is a zero length with any other pointer. Every
-  pointer-addressed routine translates its symmetric argument through the
-  one resolver (`openshmem::addr::resolve`), which accepts a zero-length
-  range at any address: the collectives (`shmem_broadcast*`,
+  routine that translates a symmetric argument for communication does so
+  through the one resolver (`openshmem::addr::resolve`), which accepts a
+  zero-length range at any address: the collectives (`shmem_broadcast*`,
   `shmem_[f]collect*`, `shmem_*_to_all`, `shmem_alltoall[s]*`) accept
   `(NULL, NULL, 0)` and still run as collectives (active-set arguments
   checked; broadcast, collect, fcollect and alltoall[s] keep their signal
-  schedule, a zero-count reduction posts nothing), and the RMA routines
-  return before translating a zero count. A NULL or other non-symmetric
-  pointer with a non-zero count is still a fatal usage error, and so is a
-  `shmem_collect` whose zero-length `dest` is NULL when the exchanged total
-  is not zero. `examples/zero_length.c` (run by `dvm_smoke.sh`) and
-  `tools/zero_length_usage_check.sh` (with `tests-c/zero_length_usage.c`)
-  check both sides.
+  schedule, a zero-count reduction posts nothing). The RMA routines
+  (blocking, `_nbi` and strided) return on a zero count before they
+  translate any pointer, so they never reach the resolver. A NULL or other
+  non-symmetric pointer with a non-zero count is still a fatal usage
+  error, and so is a `shmem_collect` whose zero-length `dest` is NULL when
+  the exchanged total is not zero. `examples/zero_length.c` (run by
+  `dvm_smoke.sh`) and `tools/zero_length_usage_check.sh` (with
+  `tests-c/zero_length_usage.c`) check both sides.
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a

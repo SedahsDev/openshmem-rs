@@ -5,8 +5,11 @@
  * On the whole job and on a sub-set and a strided set (np >= 3 / np >= 2),
  * every member calls every C collective that has a data buffer —
  * shmem_broadcast32/64, shmem_fcollect32/64, shmem_collect32/64, the seven
- * shmem_int_*_to_all, one sum per other reduction type, shmem_alltoall32/64
- * and shmem_alltoalls32/64 (dst = sst = 1, as SOS nop_collectives) — with
+ * shmem_int_*_to_all, one sum per other integer/real reduction type, the
+ * eight long double and complex reductions (shmem_longdouble_{max,min,sum,
+ * prod}_to_all, shmem_complex{f,d}_{sum,prod}_to_all, #84),
+ * shmem_alltoall32/64 and shmem_alltoalls32/64 (dst = sst = 1, as SOS
+ * nop_collectives) — with
  * zero elements, three times:
  *   1. dest = source = NULL (the SOS nop_collectives shape);
  *   2. dest = source = a stack array (non-NULL, not symmetric);
@@ -36,7 +39,7 @@
 #include <string.h>
 
 #define MAXPES 64
-#define SLOTS 96
+#define SLOTS 128
 #define SENTINEL 0x5A5A5A5A5A5A5A5Aull
 #define ZBYTES (8 * MAXPES)
 
@@ -48,6 +51,9 @@ static long wrk_long[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
 static long long wrk_longlong[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
 static float wrk_float[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
 static double wrk_double[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
+static long double wrk_longdouble[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
+static float _Complex wrk_complexf[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
+static double _Complex wrk_complexd[SHMEM_REDUCE_MIN_WRKDATA_SIZE];
 
 static int me, npes, errors;
 
@@ -98,6 +104,14 @@ static void zero_calls(struct set s, void *dest, const void *source) {
     shmem_longlong_sum_to_all(dest, source, 0, st, lg, sz, wrk_longlong, next_psync());
     shmem_float_sum_to_all(dest, source, 0, st, lg, sz, wrk_float, next_psync());
     shmem_double_sum_to_all(dest, source, 0, st, lg, sz, wrk_double, next_psync());
+    shmem_longdouble_max_to_all(dest, source, 0, st, lg, sz, wrk_longdouble, next_psync());
+    shmem_longdouble_min_to_all(dest, source, 0, st, lg, sz, wrk_longdouble, next_psync());
+    shmem_longdouble_sum_to_all(dest, source, 0, st, lg, sz, wrk_longdouble, next_psync());
+    shmem_longdouble_prod_to_all(dest, source, 0, st, lg, sz, wrk_longdouble, next_psync());
+    shmem_complexf_sum_to_all(dest, source, 0, st, lg, sz, wrk_complexf, next_psync());
+    shmem_complexf_prod_to_all(dest, source, 0, st, lg, sz, wrk_complexf, next_psync());
+    shmem_complexd_sum_to_all(dest, source, 0, st, lg, sz, wrk_complexd, next_psync());
+    shmem_complexd_prod_to_all(dest, source, 0, st, lg, sz, wrk_complexd, next_psync());
     shmem_alltoall32(dest, source, 0, st, lg, sz, next_psync());
     shmem_alltoall64(dest, source, 0, st, lg, sz, next_psync());
     shmem_alltoalls32(dest, source, 1, 1, 0, st, lg, sz, next_psync());

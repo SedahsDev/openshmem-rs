@@ -4,9 +4,13 @@
 //! on the native collective framework of [`crate::collective`].
 //!
 //! [`reduce`] is one generic engine over `op x type`: the element type is
-//! a [`ReduceElement`] (`i16`, `i32`, `i64`, `f32`, `f64` — C `short`,
-//! `int`, `long`/`long long`, `float`, `double`), the operation a
-//! [`ReduceOp`]. The long double and complex variants are #84.
+//! a [`ReduceElement`], the operation a [`ReduceOp`]. This crate
+//! implements the element trait for `i16`, `i32`, `i64`, `f32`, `f64` (C
+//! `short`, `int`, `long`/`long long`, `float`, `double`). The trait is
+//! public and `unsafe` so the C library can add C `long double` and the
+//! complex types (#84), whose arithmetic has no Rust type: it implements
+//! the combine step in C, and the engine below moves those elements as
+//! opaque bytes like any other.
 //!
 //! ## Algorithm: reduce up a tree, broadcast the root's result down it
 //!
@@ -126,31 +130,42 @@ impl ReduceOp {
     }
 }
 
-mod sealed {
-    use super::ReduceOp;
+/// An element type the reductions accept, with its element-wise
+/// combine. This crate implements it for `i16`, `i32`, `i64` (every
+/// operation) and `f32`, `f64` (`max`, `min`, `sum`, `prod`): C `short`,
+/// `int`, `long` / `long long`, `float`, `double`. The C library
+/// implements it for C `long double` and `float _Complex` /
+/// `double _Complex` (#84).
+///
+/// # Safety
+///
+/// `Self` must have no padding bytes and no invalid bit patterns:
+/// [`reduce`] copies elements as raw bytes — out of `source` and `dest`,
+/// between PEs through the transport, and into elements it then hands to
+/// [`combine`](Self::combine).
+pub unsafe trait ReduceElement: Copy + Default + 'static {
+    /// Whether §Reductions defines `op` for this type (the type table of
+    /// §Reductions: e.g. no bitwise operations on real or complex types,
+    /// only `sum` and `prod` on complex ones). [`reduce`] refuses any
+    /// other `op` before anything is posted.
+    fn supports(op: ReduceOp) -> bool;
 
-    /// The element-wise combine; sealed so only the crate's element types
-    /// implement [`super::ReduceElement`] and nobody outside can call it.
-    pub trait Sealed: Copy + Default + 'static {
-        /// Whether the bitwise operations apply.
-        const INTEGER: bool;
-        /// `acc[i] = acc[i] op other[i]` (`acc` is the left operand).
-        /// Never called with a bitwise `op` on a real type
-        /// ([`super::reduce`] refuses it first).
-        fn combine(op: ReduceOp, acc: &mut [Self], other: &[Self]);
-    }
+    /// `acc[k] = acc[k] op other[k]` for every `k` (`acc` is the left
+    /// operand: the lower members' partial, see the module docs). Called
+    /// only with an `op` that [`supports`](Self::supports) accepts and
+    /// with `acc.len() == other.len()`. It runs in the middle of a
+    /// collective call, so it must not call this crate's communication
+    /// routines.
+    fn combine(op: ReduceOp, acc: &mut [Self], other: &[Self]);
 }
-
-/// An element type the reductions accept: `i16`, `i32`, `i64`, `f32`,
-/// `f64` (C `short`, `int`, `long` / `long long`, `float`, `double`).
-/// Sealed. Each is a plain number with no padding and no invalid bit
-/// patterns, which [`reduce`]'s byte copies rely on.
-pub trait ReduceElement: sealed::Sealed {}
 
 macro_rules! integer_element {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {
-            const INTEGER: bool = true;
+        // SAFETY: a primitive integer: no padding, every bit pattern valid.
+        unsafe impl ReduceElement for $t {
+            fn supports(_: ReduceOp) -> bool {
+                true
+            }
             fn combine(op: ReduceOp, acc: &mut [Self], other: &[Self]) {
                 let pairs = acc.iter_mut().zip(other);
                 match op {
@@ -164,14 +179,16 @@ macro_rules! integer_element {
                 }
             }
         }
-        impl ReduceElement for $t {}
     )*};
 }
 
 macro_rules! real_element {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {
-            const INTEGER: bool = false;
+        // SAFETY: a primitive float: no padding, every bit pattern valid.
+        unsafe impl ReduceElement for $t {
+            fn supports(op: ReduceOp) -> bool {
+                !op.is_bitwise()
+            }
             fn combine(op: ReduceOp, acc: &mut [Self], other: &[Self]) {
                 let pairs = acc.iter_mut().zip(other);
                 match op {
@@ -194,7 +211,6 @@ macro_rules! real_element {
                 }
             }
         }
-        impl ReduceElement for $t {}
     )*};
 }
 
@@ -224,10 +240,10 @@ pub(crate) fn tree_children(i: usize, size: usize) -> impl DoubleEndedIterator<I
     children.into_iter()
 }
 
-/// The bytes of `values` (a plain number type: no padding).
+/// The bytes of `values` (an element type: no padding).
 fn as_bytes<T: ReduceElement>(values: &[T]) -> &[u8] {
-    // SAFETY: `T` is one of the sealed primitive number types, which have
-    // no padding bytes, so every byte of the slice is initialized; the
+    // SAFETY: `ReduceElement` requires a type without padding bytes, so
+    // every byte of the slice is initialized; the
     // byte slice covers exactly the elements' memory and borrows it.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
 }
@@ -262,8 +278,9 @@ unsafe fn load<T: ReduceElement>(from: usize, out: &mut [T]) {
 /// every bit on every member, see the module docs for the combine order
 /// — and `source` is reusable; other members may still be running.
 ///
-/// Errors before anything is posted: a bitwise `op` on a real type, a
-/// `source` whose length is not `nreduce`, a set that does not fit, a
+/// Errors before anything is posted: an `op` the element type does not
+/// [support](ReduceElement::supports) (e.g. a bitwise `op` on a real
+/// type), a `source` whose length is not `nreduce`, a set that does not fit, a
 /// caller outside the set, a `dest` range outside its symmetric region,
 /// or an overlapping `source` — all [`Error::Usage`]. A transport `Err`
 /// mid-call leaves the framework's pair state undefined; the C API treats
@@ -277,9 +294,9 @@ pub fn reduce<T: ReduceElement>(
     log_pe_stride: u32,
     pe_size: usize,
 ) -> Result<()> {
-    if op.is_bitwise() && !T::INTEGER {
+    if !T::supports(op) {
         return Err(Error::Usage(
-            "bitwise reductions are defined for integer types only",
+            "§Reductions does not define this operation for this element type",
         ));
     }
     if source.is_some_and(|source| source.len() != nreduce) {
@@ -371,7 +388,6 @@ pub fn reduce<T: ReduceElement>(
 
 #[cfg(test)]
 mod tests {
-    use super::sealed::Sealed;
     use super::*;
     use crate::barrier::ActiveSet;
 
@@ -497,12 +513,49 @@ mod tests {
         assert_eq!(a, [1.5]);
     }
 
+    /// An element type implemented the way a downstream crate does it
+    /// (the C library's long double and complex types, #84): only `sum`.
+    #[derive(Clone, Copy, Default)]
+    struct SumOnly(u32);
+
+    // SAFETY: a `u32` newtype: no padding, every bit pattern valid.
+    unsafe impl ReduceElement for SumOnly {
+        fn supports(op: ReduceOp) -> bool {
+            op == ReduceOp::Sum
+        }
+        fn combine(_: ReduceOp, acc: &mut [Self], other: &[Self]) {
+            acc.iter_mut()
+                .zip(other)
+                .for_each(|(a, b)| a.0 = a.0.wrapping_add(b.0));
+        }
+    }
+
+    #[test]
+    fn supported_operations() {
+        for op in [ReduceOp::And, ReduceOp::Or, ReduceOp::Xor] {
+            assert!(i16::supports(op) && i32::supports(op) && i64::supports(op));
+            assert!(!f32::supports(op) && !f64::supports(op));
+        }
+        for op in [ReduceOp::Max, ReduceOp::Min, ReduceOp::Sum, ReduceOp::Prod] {
+            assert!(i64::supports(op) && f32::supports(op) && f64::supports(op));
+        }
+    }
+
     #[test]
     fn usage_errors_precede_initialization() {
         // Rejected before the hot snapshot is consulted.
         assert!(matches!(
             reduce::<f64>(ReduceOp::Xor, 0, None, 1, 0, 0, 1),
             Err(Error::Usage(_))
+        ));
+        // An operation a downstream element type does not support.
+        assert!(matches!(
+            reduce::<SumOnly>(ReduceOp::Max, 0, None, 1, 0, 0, 1),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            reduce::<SumOnly>(ReduceOp::Sum, 0, None, 1, 0, 0, 1),
+            Err(Error::NotInitialized)
         ));
         assert!(matches!(
             reduce(ReduceOp::Sum, 0, Some(&[1i32, 2][..]), 3, 0, 0, 1),
