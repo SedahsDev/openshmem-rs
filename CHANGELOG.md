@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **C API: strided RMA (#78, §shmem_iput, §shmem_iget).**
+  `shmem_<TYPENAME>_iput` / `_iget` for the eight 1.3 TYPENAMEs and
+  `shmem_iput/iget{8,16,32,64,128}` (26 routines; the C11 `shmem_iput` /
+  `shmem_iget` generics now resolve). They are generated from one table in the
+  new `openshmem-c/src/strided.rs`, and a unit test checks that table against
+  the spec inventory. A stride below 1 is a fatal usage error. The symmetric
+  extent `((nelems - 1) * stride + 1) * sizeof(TYPE)` is computed with checked
+  arithmetic and resolved through `symmetric_address` before the first
+  transfer. `dst == sst == 1` reuses the contiguous put/get shim. Other strides
+  run one blocking core `putmem` / `getmem_into` per element. New DVM example
+  `examples/strided_rma.c` covers every routine, strides {1,2,7}², nelems
+  0/1/1000, self and remote, heap and static, and stride-1 equivalence to
+  put/get. New `tools/strided_usage_check.sh` covers the fatal cases.
+  `shmem_iput_example` now passes, and so do the SOS unit tests `ipgm`,
+  `iput-iget`, the nine `iput*` tests and `strided_put`.
 - **Sandia OpenSHMEM 1.3-era unit tests as a local conformance gate
   (#83).** `openshmem-c/tools/sos_tests.sh` downloads the SOS `v1.3.5`
   tag archive (commit 8dd35dc) and checks its pinned sha256 and commit
@@ -16,8 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each file against the sha256 of the inspected bytes in
   `tools/sos_tests.tsv`. The table also gives the reason for each of the
   25 excluded files. The results are compared with
-  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 41
-  tests pass at np 2/3/4 and 24 fail to link for routines that later
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 53
+  tests pass at np 2/3/4 and 12 fail to link for routines that later
   slices add. `shmemalign` is a flaky conformance failure:
   `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
   congruent modulo the alignment (#101).
