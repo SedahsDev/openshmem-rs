@@ -17,6 +17,11 @@
 //! combine order and the real `max`/`min`, integer-overflow behavior the
 //! core module documents.
 //!
+//! With `nreduce == 0` any `dest` and `source` are accepted, NULL included
+//! (1.3 Annex C, through `symmetric_address`): the active set is still
+//! validated, nothing is read or written, and — as the core engine
+//! documents — nothing is posted on any member.
+//!
 //! A negative argument, a set that does not fit in the job, a caller
 //! outside the set (undefined behavior in §Collective Routines), a `dest`
 //! range outside its symmetric region, or a misaligned `source`

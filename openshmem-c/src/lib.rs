@@ -106,6 +106,13 @@ fn check<T>(routine: &str, result: shmem::error::Result<T>) -> T {
 /// range check), then the executable's data segment — global and static
 /// variables, §Memory Model. Objects in shared libraries are not symmetric
 /// (§Memory Model: they "must not be defined in a DSO").
+///
+/// A zero-length range (`len == 0`) is valid at any address, NULL
+/// included (1.3 Annex C: "len is 0, pointer is NULL: supported"; the
+/// core resolver's "Zero-length ranges" docs): every routine that
+/// translates through here — the collectives' `dest` above all — accepts
+/// `(NULL, 0)` with no per-routine code, and a NULL (or otherwise
+/// non-symmetric) pointer with `len > 0` still terminates the job.
 #[inline]
 fn symmetric_address(routine: &str, addr: *const c_void, len: usize) -> shmem::addr::SymAddr {
     check(routine, shmem::addr::resolve(addr as usize, len))

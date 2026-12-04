@@ -255,6 +255,21 @@ The audit fails on any of these:
   padding bytes of each result are the root's.
   `tools/reduce_combine_check.sh` checks the helper against a C reference
   without a launcher (CI on x86_64; by hand on aarch64).
+- **Zero-length calls (1.3 Annex C).** "len is 0, pointer is NULL:
+  supported", and so is a zero length with any other pointer. Every
+  pointer-addressed routine translates its symmetric argument through the
+  one resolver (`openshmem::addr::resolve`), which accepts a zero-length
+  range at any address: the collectives (`shmem_broadcast*`,
+  `shmem_[f]collect*`, `shmem_*_to_all`, `shmem_alltoall[s]*`) accept
+  `(NULL, NULL, 0)` and still run as collectives (active-set arguments
+  checked; broadcast, collect, fcollect and alltoall[s] keep their signal
+  schedule, a zero-count reduction posts nothing), and the RMA routines
+  return before translating a zero count. A NULL or other non-symmetric
+  pointer with a non-zero count is still a fatal usage error, and so is a
+  `shmem_collect` whose zero-length `dest` is NULL when the exchanged total
+  is not zero. `examples/zero_length.c` (run by `dvm_smoke.sh`) and
+  `tools/zero_length_usage_check.sh` (with `tests-c/zero_length_usage.c`)
+  check both sides.
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a
@@ -483,7 +498,7 @@ Tag v1.4.0 and later target 1.4.
   `progress-thread` library hides progress bugs that only the default
   build hits. Run and
   flaky entries are conformance bugs, not missing routines, and each
-  names its issue (`shmemalign`: #101; `nop_collectives`: #108).
+  names its issue (`shmemalign`: #101).
   A stage mismatch is only a NOTE, and a `link` entry that still fails
   to link for other symbols is not even that, so read the `LDFAIL` line
   when a slice lands. A malformed table row or list entry (duplicate
