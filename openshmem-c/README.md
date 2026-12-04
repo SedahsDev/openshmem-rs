@@ -26,8 +26,12 @@ complete puts, gets, and AMOs that target it.
   build.** Examples are UCX `tcp` (RMA emulated over active messages) and
   libfabric `tcp;ofi_rxm` (manual progress). On these, a target makes
   progress only while it is inside a library call. Every blocking routine
-  (quiet, barrier, waits) drives progress while it waits, so programs that
-  synchronize through the library work. A target that computes without
+  (quiet, barrier, waits) drives progress while it waits, and every RMA
+  and AMO call runs at least one progress round even when the transport
+  completes it at once (a self-targeted fetch or cswap, #102; a
+  zero-length put or get is a no-op and runs none), so programs
+  that synchronize through the library work, spin loops on such calls
+  included. A target that computes without
   calling the library, however, stalls a peer's `shmem_quiet` until its
   next call, and it never sees data that arrives while it spins on a plain
   load.
@@ -220,6 +224,16 @@ The audit fails on any of these:
   alternation between consecutive or overlapping-set barriers. No barrier
   uses PMIx any more; PMIx remains for init, finalize and the
   `shmem_global_exit` event below.
+- **`shmem_broadcast32/64`, `shmem_collect32/64`, `shmem_fcollect32/64`**
+  run on the core's native collective framework (#80, `shmem::collective`):
+  a binomial tree for broadcast (the root's `dest` is not written) and a
+  Bruck-style allgather for the collects (`collect` first exchanges the
+  per-PE counts for the prefix-sum offsets), built from transport puts,
+  `fence` and AMO signals whose waits drive transport progress. `pSync` is
+  accepted but never read or written, so back-to-back calls need no
+  barrier or alternation (`dest` must still be ready on every PE, as the
+  specification requires). `source` is read only locally; `dest` must be
+  symmetric (checked).
 - **`shmem_finalize`** is collective: it completes this PE's pending
   communication (a progress-aware barrier runs while every PE's worker
   still serves its peers), then closes endpoints, waits on a
@@ -249,10 +263,6 @@ The audit fails on any of these:
   libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
   applies them only at its next call, so that order can differ from
   wall-clock call order; the `progress-thread` build closes the gap on UCX.
-  Known gap on UCX (#102): a call whose own AMO UCX completes immediately
-  (e.g. PE 0's `shmem_test_lock` on a lock it homes) runs no progress round
-  today, so PE 0 spinning on `shmem_test_lock` can starve the other PEs'
-  lock calls (without `progress-thread`).
   A transport error inside a lock routine terminates the job (the lock
   state could not be repaired).
 - **Strided RMA** (`shmem_*_iput` / `shmem_*_iget`, `shmem_iput*` /
@@ -404,3 +414,61 @@ DVM). It runs the 26 C programs in the specification's `example_code/`
 For the libfabric leg, point `OSHMEM_LIBDIR` at the libfabric build and
 put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then
 `unset OSHMEM_LIBDIR` again.
+
+## Sandia OpenSHMEM (SOS) unit-test run
+
+```sh
+export LD_LIBRARY_PATH=$HOME/projects/prrte/scratch/install/lib:$HOME/.local/ucx/lib
+export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
+openshmem-c/tools/sos_tests.sh 2 3 4
+```
+
+`tools/sos_tests.sh` is the second local conformance gate (#83, feeding
+#58). It builds the C tests in `test/unit/` of Sandia OpenSHMEM tag
+`v1.3.5` (commit 8dd35dc), unmodified, with `oshcc`. That tag is the
+newest release of the SOS 1.3.x series, which targets OpenSHMEM 1.3.
+Tag v1.4.0 and later target 1.4.
+
+- **Pinned and inspected.** The GitHub tag archive is downloaded once
+  into `SOS_CACHE` (default `~/.cache/openshmem-rs/sos-v1.3.5`). Its
+  sha256, and the commit id `git archive` embedded in it, are checked on
+  every run (`git` must be on `PATH`, or the run stops). Nothing in the
+  archive is executed: SOS's `autogen.sh`/`configure`/`make` never run.
+  Only the `test/unit/` files are extracted. `tools/sos_tests.tsv` must
+  list exactly those files, each with the sha256 of the inspected bytes,
+  or nothing is built.
+- **Selection.** The 66 in-scope rows are the C tests that use only the
+  1.3 API. Each row gives a PE-count rule (`2+`, or exactly `2` for the
+  two tests that test nothing at other counts), a timeout, the expected
+  job status, and an optional failure pattern. The pattern is for tests
+  that print an error but still return 0, such as `set_lock`'s
+  `bad lock_cnt`. The 25 `out` rows give the reason each file is out of
+  scope: C++ or Fortran, a `shmemx_*` extension, a 1.4+ feature, or
+  asymmetric `shmem_malloc` sizes. They are verified but never built.
+- **A pass** means the test compiled and linked, and every launch
+  matched the expected status with no hang. The launch must also print no
+  teardown noise, no `openshmem:` diagnostics and no failure-pattern
+  match. The default C dialect must be C11 or later, or the
+  `c11_test_*` programs compile to empty `main`s, so an older dialect
+  stops the run.
+- **`spec/expected-fail-sos.txt`** follows the discipline of
+  `expected-fail-examples.txt`. An unlisted failure fails the run, and so
+  does a listed test that passes. A stage of `flaky` marks a failure
+  that only some launches hit. Such a test is launched `FLAKY_RUNS`
+  (default 5) times per np, and its entry goes stale only when every
+  launch passes. Trust a flaky STALE only at the default np set
+  (`2 3 4`) against the default build (no `progress-thread`): a
+  single-np run can pass every launch by chance, and a
+  `progress-thread` library hides progress bugs that only the default
+  build hits. Run and
+  flaky entries are conformance bugs, not missing routines, and each
+  names its issue (`shmemalign`: #101).
+  A stage mismatch is only a NOTE, and a `link` entry that still fails
+  to link for other symbols is not even that, so read the `LDFAIL` line
+  when a slice lands. A malformed table row or list entry (duplicate
+  name, unknown stage, missing reason) stops the run with exit 2.
+- **Environment.** `OUT` sets the work directory (default
+  `${TMPDIR:-/tmp}/oshmem-c-sos-tests`). `SOS_TARBALL` uses an
+  already-downloaded archive, which is verified the same way.
+  `EXPECTED_FAIL` points at an alternative list. `ONLY="t1 t2"` runs a
+  subset. The libfabric leg works as for the spec examples.

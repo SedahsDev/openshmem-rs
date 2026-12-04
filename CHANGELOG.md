@@ -21,7 +21,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `examples/strided_rma.c` covers every routine, strides {1,2,7}², nelems
   0/1/1000, self and remote, heap and static, and stride-1 equivalence to
   put/get. New `tools/strided_usage_check.sh` covers the fatal cases.
-  `shmem_iput_example` now passes.
+  `shmem_iput_example` now passes, and so do the SOS unit tests `ipgm`,
+  `iput-iget`, the nine `iput*` tests and `strided_put`.
+- **Sandia OpenSHMEM 1.3-era unit tests as a local conformance gate
+  (#83).** `openshmem-c/tools/sos_tests.sh` downloads the SOS `v1.3.5`
+  tag archive (commit 8dd35dc) and checks its pinned sha256 and commit
+  on every run. It never runs SOS's build system. It builds the 66
+  `test/unit/` C tests that use only the 1.3 API with `oshcc`, verifying
+  each file against the sha256 of the inspected bytes in
+  `tools/sos_tests.tsv`. The table also gives the reason for each of the
+  25 excluded files. The results are compared with
+  `spec/expected-fail-sos.txt` (stale entries fail the run). Today 53
+  tests pass at np 2/3/4 and 12 fail to link for routines that later
+  slices add. `shmemalign` is a flaky conformance failure:
+  `shmem_align` returns NULL when the PEs' ASLR-placed heap bases are not
+  congruent modulo the alignment (#101).
+- **Native broadcast, collect and fcollect on a reusable collective
+  framework (#80, §shmem_broadcast, §shmem_collect).** New core module
+  `collective`: a `Team` (validated active set + member index) with three
+  primitives — blocking `put`, `signal` (fence, then a posted transport AMO
+  add into a per-pair cumulative counter) and a progress-driving `wait` —
+  plus a binomial-tree schedule and a Bruck-style `allgather` over the
+  barrier's dissemination schedule. `broadcast` leaves the root's `dest`
+  untouched; `collect` exchanges per-PE counts through a per-global-PE
+  scratch slot and places blocks at their exclusive prefix sums. A PE's
+  own block (and its own count) is a local copy, never a self-put, and a
+  `source` overlapping `dest` (no meaning in §shmem_collect) is a usage
+  error. The framework's counters and scratch live in the internal block
+  `SyncState` already reserves past the user heap (separate from the
+  barrier's counters), so `pSync` is never read and back-to-back calls
+  need no barrier. The C API exports `shmem_broadcast32/64`,
+  `shmem_collect32/64` and `shmem_fcollect32/64`; the spec's broadcast and
+  collect examples now pass. The module docs include a "how to add a
+  collective" section for alltoall (#81) and the reductions (#82).
 - **FCFS distributed locks (#79, §shmem_lock).** New core module `lock`:
   `lock::set_lock` / `clear_lock` / `test_lock` on a symmetric 8-byte
   object, and the C exports `shmem_set_lock`, `shmem_clear_lock`,
@@ -384,3 +416,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`HotContext`, `HOT`, `with_hot`, ...), now allowed at crate level via
   `rustdoc::private_intra_doc_links`, and one redundant explicit doc link
   was collapsed.
+
+### Fixed
+
+- **Blocking RMA/AMO calls that complete immediately, and `fence`, now
+  drive progress (#102, §Execution Model, progress of OpenSHMEM
+  operations).** On UCX a `Completion::Immediate` (blocking put/get,
+  strict and fetching AMOs, cswap), an inline endpoint flush
+  (`quiet`/`quiet_pe`), `ucp_atomic_post` (posted AMOs) and
+  `ucp_worker_fence` (`fence`) returned without a `ucp_worker_progress`
+  round, so a PE spinning on a self-targeted fetch or cswap never applied
+  its peers' AMOs: SOS `set_fetch` hung at every np,
+  `test_lock`/`test_lock_cswap` on most np3/np4 launches (default build).
+  Each such call now runs one non-blocking progress round before
+  returning (once per `quiet`, not per endpoint); libfabric
+  posted AMOs now run one CQ drain round after the post (its blocking
+  ops and `fence` already drained before their first check). New unit test
+  `transport::ucx::tests::immediately_completing_ops_still_progress_the_worker`
+  and C example `examples/progress_self_amo.c` (run by `dvm_smoke.sh`); the
+  #102 caveats in the `lock` docs and the C README are gone, and SOS
+  `set_fetch`, `test_lock` and `test_lock_cswap` now pass (their
+  `spec/expected-fail-sos.txt` entries are deleted).

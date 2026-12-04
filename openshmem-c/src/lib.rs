@@ -37,6 +37,7 @@ use shmem::error::Error;
 
 mod access;
 mod amo;
+mod bcast_collect;
 mod coll;
 mod lock;
 mod memory;

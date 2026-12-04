@@ -27,7 +27,7 @@ use ucx_sys::worker::RemoteWorkerAddress;
 // co-own): the lock-free `ThreadMode::Single` `StWorker` by default; under
 // the opt-in `progress-thread` feature (#61) the Serialized-mode,
 // mutex-backed `LockedWorker` so the dedicated progress thread can share
-// the worker. Both expose the same `with`/`fence`/`create_ep`/`clone`
+// the worker. Both expose the same `with`/`create_ep`/`clone`
 // surface, so no call site below changes.
 #[cfg(feature = "progress-thread")]
 use self::locked::LockedWorker as WorkerHandle;
@@ -106,11 +106,6 @@ mod locked {
             F: FnOnce(&Worker) -> T,
         {
             self.inner.with_worker(operation)
-        }
-
-        /// Worker-wide UCX fence, under the lock.
-        pub(crate) fn fence(&self) -> Result<(), Status> {
-            self.inner.fence()
         }
 
         /// Create an endpoint, under the lock.
@@ -291,6 +286,11 @@ impl UcxTransport {
     /// `with_worker` closure. The loop is unbounded, like the previous
     /// `wait_request` retry wrapper: RMA completion is guaranteed once the
     /// peer endpoint is healthy.
+    ///
+    /// Every call drives at least one `ucp_worker_progress` round (#102):
+    /// the pending arm's loop progresses before each poll, and an inline
+    /// (`Completion::Immediate`) completion runs one round before
+    /// returning — see [`progress_after_immediate`].
     fn drive_owned<D>(
         &self,
         post: impl for<'w> FnOnce(
@@ -302,7 +302,10 @@ impl UcxTransport {
     ) -> Result<D> {
         self.worker.with(|worker| {
             let mut request = match post(worker).map_err(Error::from)? {
-                Completion::Immediate(data) => return Ok(data),
+                Completion::Immediate(data) => {
+                    progress_after_immediate(worker);
+                    return Ok(data);
+                }
                 Completion::Pending(request) => request,
             };
             loop {
@@ -317,12 +320,34 @@ impl UcxTransport {
     }
 }
 
-/// Drive a pending UCX AMO completion request to completion.
+/// The progress round a blocking operation runs when UCX completed it
+/// inline (#102).
+///
+/// A `Completion::Immediate` (or a flush with nothing outstanding) never
+/// enters a completion loop, so without this round a PE looping on such
+/// calls — a self-targeted AMO on the loopback endpoint (#72), a
+/// self-targeted put/get — never progresses its worker, and a peer's
+/// operation that needs this PE's progress (UCX software-emulated AMOs,
+/// AM-based RMA on `tcp`) starves (§Execution Model, progress of
+/// OpenSHMEM operations). One non-blocking `ucp_worker_progress` round:
+/// it returns when there is nothing to do and never spins. It runs on
+/// the `Worker` the caller's `with` closure already holds, so under the
+/// `progress-thread` feature it takes no extra lock: the operation's own
+/// per-call lock acquisition covers it.
+#[inline]
+fn progress_after_immediate(worker: &ucx_sys::worker::Worker) {
+    worker.progress();
+}
+
+/// Drive a UCX AMO completion to completion: the pending arm's loop
+/// progresses before each poll; an inline completion runs one progress
+/// round ([`progress_after_immediate`], #102).
 fn complete_amo(
     worker: &ucx_sys::worker::Worker,
     completion: ucx_sys::rma::AmoCompletion<'_>,
 ) -> Result<()> {
     let Completion::Pending(mut request) = completion else {
+        progress_after_immediate(worker);
         return Ok(());
     };
     loop {
@@ -335,14 +360,18 @@ fn complete_amo(
     }
 }
 
-/// Drive a pending UCX fetch-AMO completion request, returning the
-/// pre-operation value.
+/// Drive a UCX fetch-AMO completion, returning the pre-operation value;
+/// an inline completion runs one progress round first
+/// ([`progress_after_immediate`], #102).
 fn complete_fetch<T: ucx_sys::rma::AmoWord>(
     worker: &ucx_sys::worker::Worker,
     completion: ucx_sys::rma::FetchAmoCompletion<'_, T>,
 ) -> Result<T> {
     let mut request = match completion {
-        Completion::Immediate(old) => return Ok(old),
+        Completion::Immediate(old) => {
+            progress_after_immediate(worker);
+            return Ok(old);
+        }
         Completion::Pending(request) => request,
     };
     loop {
@@ -602,11 +631,17 @@ impl Transport for UcxTransport {
     /// Complete all outstanding RMA operations on every connected PE:
     /// each endpoint flush waits until prior RMA has completed remotely
     /// (origin AND target — the documented UCX flush contract, which is
-    /// also the completion point for posted AMOs).
+    /// also the completion point for posted AMOs). At least one progress
+    /// round runs per call: when every flush completed inline, one
+    /// [`progress_after_immediate`] round (#102).
     fn quiet(&self, eps: &[&Self::Ep]) -> Result<()> {
         self.worker.with(|worker| {
+            let mut progressed = false;
             for peer in eps {
-                flush_endpoint(&peer.endpoint, worker)?;
+                progressed |= flush_endpoint(&peer.endpoint, worker)?;
+            }
+            if !progressed {
+                progress_after_immediate(worker);
             }
             Ok(())
         })
@@ -614,18 +649,32 @@ impl Transport for UcxTransport {
 
     /// Complete outstanding RMA operations for one PE: the per-endpoint
     /// flush waits only on that endpoint's outstanding set, so it
-    /// cannot block on work destined for another PE.
+    /// cannot block on work destined for another PE. As [`Self::quiet`],
+    /// an inline flush runs one progress round (#102).
     fn quiet_ep(&self, peer: &Self::Ep) -> Result<()> {
         self.worker.with(|worker| {
-            flush_endpoint(&peer.endpoint, worker)?;
+            if !flush_endpoint(&peer.endpoint, worker)? {
+                progress_after_immediate(worker);
+            }
             Ok(())
         })
     }
 
     /// Order UCX operations issued before this call before operations
-    /// issued afterward (worker-scoped `ucp_worker_fence`).
+    /// issued afterward (worker-scoped `ucp_worker_fence`), then run one
+    /// [`progress_after_immediate`] round (#102). `ucp_worker_fence` is
+    /// an ordering call, not a completion wait (`ucp.h`: it "does not
+    /// guarantee completion of the operations on the call return"), and
+    /// is not documented to progress the worker, so without the round a
+    /// PE looping on fence could starve peers that need its progress.
+    /// Fence and round run in one `with` closure: one lock acquisition
+    /// under `progress-thread`, as before.
     fn fence(&self) -> Result<()> {
-        self.worker.fence().map_err(Error::from)
+        self.worker.with(|worker| {
+            worker.fence().map_err(Error::from)?;
+            progress_after_immediate(worker);
+            Ok(())
+        })
     }
 
     /// Strict AMO: post the request and drive it to completion inside
@@ -687,6 +736,17 @@ impl Transport for UcxTransport {
     /// (ucx-rs's `amo_*_post`): operand by value, local completion inside
     /// libucp, no request handle; remote completion is `quiet`/`quiet_ep`'s
     /// endpoint flush.
+    ///
+    /// One progress round follows every successful post (#102). On
+    /// libucp's default protocol path `ucp_atomic_post` never progresses
+    /// the worker: `ucp_atomic_op_nbx` (`src/ucp/rma/amo_send.c`) frees a
+    /// request whose operand it packed and returns `UCS_OK`, so
+    /// `ucp_rma_wait` (`src/ucp/rma/rma.inl`) has nothing to wait on even
+    /// while the operation is in flight; an inline completion returns
+    /// `UCS_OK` too. Only a pending request whose operand was not packed
+    /// (the `goto out` path) is progressed to completion inside libucp.
+    /// The wrapper cannot tell these cases apart, so the round runs
+    /// unconditionally, after such a post's own rounds too.
     fn amo_post(
         &self,
         peer: &Self::Ep,
@@ -727,7 +787,9 @@ impl Transport for UcxTransport {
                     peer.endpoint.amo_or64_post(worker, operand, addr, rkey)
                 }
             }
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+            progress_after_immediate(worker);
+            Ok(())
         })
     }
 
@@ -1160,8 +1222,10 @@ pub struct UcxPutOp {
 }
 
 impl PutOpHandle for UcxPutOp {
-    /// Poll once, driving one round of worker progress first (the
-    /// progress guarantee: a poll loop can never starve the transport).
+    /// Poll once, driving one round of worker progress first while the
+    /// request is in flight (the progress guarantee: a poll loop can never
+    /// starve the transport). A put UCX completed at post time, or a
+    /// completed poll, leaves no request and returns without a round.
     fn poll(&mut self) -> Result<bool> {
         let Some(request) = self.request.take() else {
             return Ok(true);
@@ -1228,8 +1292,10 @@ pub struct UcxGetOp {
 }
 
 impl crate::transport::GetOpHandle for UcxGetOp {
-    /// Poll once, driving one round of worker progress first; the
-    /// completing poll hands the filled buffer back.
+    /// Poll once, driving one round of worker progress first while the
+    /// request is in flight (none when UCX completed the get at post time
+    /// or an earlier poll completed it); the completing poll hands the
+    /// filled buffer back.
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
         let Some(request) = self.request.take() else {
             // Inline completion at post time, or a completed poll: the
@@ -1292,14 +1358,19 @@ impl crate::transport::GetOpHandle for UcxGetOp {
 /// thread (no lock exists under the Single-mode worker; the flush is
 /// what `quiet_ep` completes posted AMOs with — the flush contract
 /// covers all outstanding operations at origin and target).
-fn flush_endpoint(endpoint: &ep::Ep, worker: &ucx_sys::worker::Worker) -> Result<()> {
+///
+/// `Ok(true)` when the flush went through the wait loop (at least one
+/// progress round ran), `Ok(false)` when it completed inline with no
+/// round; `quiet`/`quiet_ep` then run one themselves (#102), once per
+/// call rather than once per endpoint.
+fn flush_endpoint(endpoint: &ep::Ep, worker: &ucx_sys::worker::Worker) -> Result<bool> {
     let params = RequestParamBuilder::new().build();
     match endpoint.flush(worker, &params).map_err(Error::from)? {
-        Completion::Immediate(()) => Ok(()), // flushed inline
+        Completion::Immediate(()) => Ok(false), // flushed inline
         Completion::Pending(mut request) => loop {
             worker.progress();
             match request.try_complete() {
-                Ok(Ok(())) => return Ok(()),
+                Ok(Ok(())) => return Ok(true),
                 Ok(Err(failed)) => return Err(Error::from(failed.status)),
                 Err(still) => request = still,
             }
@@ -1879,6 +1950,195 @@ mod tests {
         });
         assert_eq!(old, 7);
         assert_eq!(target[0], 9);
+    }
+
+    /// Progress a pending (or inline-completed) AMO request of worker A
+    /// to completion while ALSO progressing transport B's worker — the
+    /// two-worker test's drain, bounded so a regression fails instead of
+    /// hanging.
+    fn drive_both(
+        worker_a: &ucx_sys::worker::Worker,
+        b: &UcxTransport,
+        completion: ucx_sys::rma::AmoCompletion<'_>,
+    ) {
+        let Completion::Pending(mut request) = completion else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            worker_a.progress();
+            b.with_worker(|worker_b| worker_b.progress());
+            match request.try_complete() {
+                Ok(Ok(())) => return,
+                Ok(Err(status)) => panic!("A's AMO completed in error: {status:?}"),
+                Err(still) => request = still,
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "A's AMO did not complete with both workers progressing"
+            );
+        }
+    }
+
+    /// #102, in process: every blocking operation this backend completes
+    /// INLINE still runs one worker progress round, so a PE whose only
+    /// library calls are such operations keeps applying a peer's AMO
+    /// that needs its progress.
+    ///
+    /// Two transports (two UCX contexts/workers) in one process: B owns a
+    /// registered target and its self endpoint — the endpoint a
+    /// self-targeted SHMEM operation uses (#72) — and A has an endpoint to
+    /// B. Per case, A posts a 64-bit add into B's word 0 and progresses
+    /// only its OWN worker; B then makes exactly ONE call of the backend
+    /// method under test on its self endpoint (RMA/AMO on other words),
+    /// and the test asserts A's add is already in B's word: B's call
+    /// applied it.
+    /// Only then are both workers driven so A's request completes. Cases:
+    /// `amo`, `amo_post`, `amo_fetch`, `amo_cswap`, `put_blocking`,
+    /// `get_blocking`, `quiet`, `quiet_ep`, and `fence` (an ordering call
+    /// with no completion to wait for: its round is unconditional).
+    ///
+    /// Precondition: A's add must NOT land before B progresses (observed
+    /// on Beast, UCX 1.20.1 default `UCX_TLS`: the add lands only inside
+    /// one of B's `ucp_worker_progress` rounds). A lane that applies it
+    /// without B's progress makes the test vacuous; it then reports SKIP
+    /// and asserts nothing. What it does NOT prove: that the B call's
+    /// own operation completed inline (on a pending completion the
+    /// existing wait loop progresses anyway, and the assertion holds for
+    /// that reason), anything about the fence's ordering guarantee, or
+    /// anything across processes (the C
+    /// `progress_self_amo` DVM example covers that).
+    #[test]
+    fn immediately_completing_ops_still_progress_the_worker() {
+        let lb = loopback(UcxTransport::new(2).expect("UCX transport B"));
+        let a = UcxTransport::new(2).expect("UCX transport A");
+        assert_eq!(lb.target.as_ptr() as usize % 8, 0, "AMO target alignment");
+        let packed = ucx_sys::memh::pack_rkey(lb.transport.context(), &lb.memh)
+            .expect("pack B's rkey")
+            .as_bytes()
+            .to_vec();
+        let b_address = RemoteWorkerAddress::new(lb.transport.packed_address.clone());
+        let endpoint = a
+            .worker
+            .create_ep(ep::ParamsBuilder::new().address(&b_address).build())
+            .expect("A -> B endpoint");
+        let rkey = ucx_sys::rma::RemoteKey::unpack(&endpoint, &packed).expect("B's rkey on A");
+        let word = lb.target.as_ptr() as u64;
+        // B's word 0 as UCX wrote it (volatile: written behind Rust's back).
+        let read_word = || {
+            let bytes: [u8; 8] = std::array::from_fn(|i| {
+                // SAFETY: bytes 0..8 of the live 4 KiB target.
+                unsafe { std::ptr::read_volatile(lb.target.as_ptr().add(i)) }
+            });
+            u64::from_ne_bytes(bytes)
+        };
+        let params = RequestParamBuilder::new().build();
+        // Wire A <-> B up with both workers progressing: a FETCHING add
+        // completes only once B's reply is back at A, so the connection is
+        // fully established afterwards (a non-fetching post can complete
+        // locally while A still queues it behind the wireup).
+        a.with_worker(|worker_a| {
+            let mut request = match endpoint
+                .amo_fadd64(worker_a, 0, word, &rkey)
+                .expect("warm-up post")
+            {
+                Completion::Immediate(_) => return,
+                Completion::Pending(request) => request,
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                worker_a.progress();
+                lb.transport.with_worker(|worker_b| worker_b.progress());
+                match request.try_complete() {
+                    Ok(Ok(_)) => return,
+                    Ok(Err(status)) => panic!("warm-up fetch-add failed: {status:?}"),
+                    Err(still) => request = still,
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "warm-up fetch-add hung"
+                );
+            }
+        });
+
+        type Case = (
+            &'static str,
+            fn(&UcxTransport, &UcxPeerEndpoint) -> Result<()>,
+        );
+        let cases: [Case; 9] = [
+            ("amo", |t, p| {
+                t.amo(p, AmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
+            }),
+            ("amo_post", |t, p| {
+                t.amo_post(p, AmoPostOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
+            }),
+            ("amo_fetch", |t, p| {
+                t.amo_fetch(p, FetchAmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
+                    .map(|_| ())
+            }),
+            ("amo_cswap", |t, p| {
+                t.amo_cswap(p, AmoWidth::W64, 0, 0, SymAddr::heap(8))
+                    .map(|_| ())
+            }),
+            ("put_blocking", |t, p| {
+                t.put_blocking(p, &[0; 8], SymAddr::heap(16))
+            }),
+            ("get_blocking", |t, p| {
+                t.get_blocking(p, &mut [0; 8], SymAddr::heap(16))
+            }),
+            ("quiet", |t, p| t.quiet(&[p])),
+            ("quiet_ep", |t, p| t.quiet_ep(p)),
+            ("fence", |t, _p| t.fence()),
+        ];
+        let mut expected = read_word();
+        for (i, (name, op)) in cases.iter().enumerate() {
+            let add = 1_u64 << i;
+            let (before, after) = a.with_worker(|worker_a| {
+                let posted = endpoint
+                    .amo_add64(worker_a, add, word, &rkey, &params)
+                    .expect("A's add");
+                // A's own rounds push the add out of A (they cannot apply
+                // it: that needs B's progress, which the precondition
+                // below checks).
+                for _ in 0..16 {
+                    worker_a.progress();
+                }
+                let before = read_word();
+                op(&lb.transport, &lb.peer).unwrap_or_else(|e| panic!("B's {name}: {e:?}"));
+                let after = read_word();
+                drive_both(worker_a, &lb.transport, posted);
+                (before, after)
+            });
+            if before != expected {
+                assert_eq!(i, 0, "{name}: A's add landed before B progressed");
+                eprintln!(
+                    "SKIP immediately_completing_ops_still_progress_the_worker: A's AMO \
+                     landed without B's progress (non-emulated AMO lane); nothing to prove"
+                );
+                break;
+            }
+            expected += add;
+            assert_eq!(
+                after, expected,
+                "{name}: B's single call did not apply A's pending add (no progress round)"
+            );
+            assert_eq!(read_word(), expected, "{name}: word after both drained");
+        }
+        drop(rkey);
+        a.with_worker(
+            |worker_a| match endpoint.close(worker_a, ep::CloseMode::Flush) {
+                Ok(Completion::Immediate(())) => {}
+                Ok(Completion::Pending(mut request)) => loop {
+                    worker_a.progress();
+                    lb.transport.with_worker(|worker_b| worker_b.progress());
+                    match request.try_complete() {
+                        Ok(_) => break,
+                        Err(still) => request = still,
+                    }
+                },
+                Err(error) => panic!("A -> B endpoint close: {:?}", error.status),
+            },
+        );
     }
 
     /// The get-side twin of the in-flight drop test: abandoning an
