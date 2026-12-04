@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Non-blocking-implicit RMA (#77, §shmem_put_nbi / §shmem_get_nbi).**
+  New core `rma::putmem_nbi` / `rma::getmem_nbi` (`unsafe`: they move
+  caller memory in place) and the 28 C exports
+  `shmem_<TYPENAME>_{put,get}_nbi`, `shmem_{put,get}{8,16,32,64,128}_nbi`,
+  `shmem_{put,get}mem_nbi` (symbol audit 112 → 140), generated from the
+  #71 row tables. Handle-less and flush-driven like `atomic_*_post`: UCX
+  posts `ucp_put_nbx`/`ucp_get_nbx` on the caller's buffer and releases
+  any request at once (`ucp_request_free`); libfabric posts
+  `fi_write`/`fi_read` with a NULL context. `quiet` (so the barriers and
+  `finalize`) is the completion point. The only state is a bounded
+  count (`transport::NBI_OUTSTANDING_BOUND` = 1024): reaching it drains
+  (UCX worker flush / libfabric drain-count wait), never errors. Tests:
+  UCX + libfabric loopback unit tests for the bound and the completion
+  point, and the C DVM example `examples/nbi_rma.c` (puts to and gets
+  from every PE completed by quiet, by a barrier alone, a burst past the
+  bound); `tests-c/nbi_rate.c` measures the message rate.
 - **FCFS distributed locks (#79, §shmem_lock).** New core module `lock`:
   `lock::set_lock` / `clear_lock` / `test_lock` on a symmetric 8-byte
   object, and the C exports `shmem_set_lock`, `shmem_clear_lock`,

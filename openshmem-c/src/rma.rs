@@ -85,6 +85,7 @@ use shmem::error::Error;
 use crate::{check, fatal, pe_index, symmetric_address};
 
 mod longdouble_abi;
+mod nbi;
 
 /// C `long double` as 16 opaque bytes with its alignment (see the module
 /// docs). Only ever handled through pointers or copied as bytes.

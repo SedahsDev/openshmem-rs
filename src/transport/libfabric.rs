@@ -638,6 +638,22 @@ impl FiTransport {
         }
     }
 
+    /// The nbi bound ([`crate::transport::NBI_OUTSTANDING_BOUND`]): once
+    /// the transmits posted but not yet drained from the CQs reach it,
+    /// wait them all out ([`Self::wait_posted`], `quiet`'s own mechanism)
+    /// before the next nbi post. The count includes every transmit, nbi or
+    /// not; only the nbi posts check it.
+    fn drain_nbi_at_bound(&self) -> Result<()> {
+        let outstanding = self
+            .posted
+            .get()
+            .saturating_sub(self.shared.completed.get());
+        if outstanding >= crate::transport::NBI_OUTSTANDING_BOUND as u64 {
+            self.wait_posted()?;
+        }
+        Ok(())
+    }
+
     /// The 32/64-bit element type the AMO families post: the unsigned
     /// element whose bit pattern IS the SHMEM operand (bitwise ops are
     /// identical on either reading, and SUM on the two's-complement
@@ -1128,6 +1144,72 @@ impl Transport for FiTransport {
             buffer: Some(buffer),
             completed: false,
         })
+    }
+
+    /// Handle-less put: `fi_write` straight from the caller's buffer with
+    /// a NULL context — the `amo_post` discipline: the completion is
+    /// counted by the CQ drain and nothing else is kept — after the bound
+    /// check ([`FiTransport::drain_nbi_at_bound`]).
+    unsafe fn put_nbi(
+        &self,
+        peer: &Self::Ep,
+        source: *const u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()> {
+        let (key, remote) = Self::remote(peer, target)?;
+        self.drain_nbi_at_bound()?;
+        // SAFETY: caller contract — `source` is valid for `len` reads and
+        // stays valid and unmodified until the next completion point,
+        // which waits this write's CQ entry out (the provider may read the
+        // buffer until then). The slice is only the post's view.
+        let data = unsafe { std::slice::from_raw_parts(source, len) };
+        // SAFETY: the owning thread posts (single-thread contract); the
+        // buffer outlives the op (above); `remote`/`key` address the
+        // peer's registered region, bounds-checked by the caller.
+        unsafe {
+            self.post_counted(
+                |_| {
+                    self.ep
+                        .write(data, peer.fi_addr, remote, key, std::ptr::null_mut())
+                },
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// Handle-less get: `fi_read` straight into the caller's buffer with
+    /// a NULL context, as [`Self::put_nbi`]. The read's completion (on
+    /// either CQ, see [`FiInner::rx_cq`]) is what the next `quiet`'s
+    /// drain-count wait covers; the bytes are in `dest` after it.
+    unsafe fn get_nbi(
+        &self,
+        peer: &Self::Ep,
+        dest: *mut u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()> {
+        let (key, remote) = Self::remote(peer, target)?;
+        self.drain_nbi_at_bound()?;
+        // SAFETY: caller contract — `dest` is valid for `len` writes and
+        // untouched by anything else until the next completion point.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(dest, len) };
+        // SAFETY: as `put_nbi`, with `buffer` the region the provider
+        // fills until the counted completion.
+        unsafe {
+            self.post_counted(
+                |_| {
+                    self.ep.read(
+                        &mut *buffer,
+                        peer.fi_addr,
+                        remote,
+                        key,
+                        std::ptr::null_mut(),
+                    )
+                },
+                std::ptr::null_mut(),
+            )
+        }
     }
 
     /// Complete every outstanding operation: wait the CQ drain count
@@ -1926,5 +2008,72 @@ mod tests {
             Ok(_) => panic!("Allocate mode must be refused"),
         };
         assert!(matches!(error, Error::Usage(_)));
+    }
+
+    /// The nbi path (#77) over the loopback peer: a burst of
+    /// `NBI_OUTSTANDING_BOUND + 64` handle-less puts never leaves more
+    /// than the bound outstanding after any post (the drain before a post
+    /// keeps `posted - completed` at or under it), `quiet` then completes
+    /// all of them (every value checked through the heap's local copy),
+    /// and a burst of handle-less gets is in its destinations after the
+    /// next `quiet`. What it does NOT show: that the bound was ever
+    /// reached — on the in-process loopback the provider may complete
+    /// writes as fast as they are posted; the assertion is the invariant,
+    /// not that the drain ran.
+    #[test]
+    fn loopback_nbi_bursts_stay_bounded_and_complete_at_quiet() {
+        let lb = loopback(128 * 1024);
+        let count = crate::transport::NBI_OUTSTANDING_BOUND + 64;
+        let values: Vec<u64> = (0..count as u64).map(|i| i * 3 + 1).collect();
+        for (i, value) in values.iter().enumerate() {
+            // SAFETY: `values` lives, unmodified, past the quiet below.
+            unsafe {
+                lb.transport.put_nbi(
+                    &lb.peer,
+                    std::ptr::from_ref(value).cast(),
+                    8,
+                    SymAddr::heap(i * 8),
+                )
+            }
+            .expect("post nbi put");
+            let outstanding = lb.transport.posted.get() - lb.transport.shared.completed.get();
+            assert!(
+                outstanding <= crate::transport::NBI_OUTSTANDING_BOUND as u64,
+                "{outstanding} transmits outstanding after nbi put {i}"
+            );
+        }
+        lb.transport
+            .quiet(&[&lb.peer])
+            .expect("quiet completes the puts");
+        let window = lb.heap.local_base() as usize;
+        for (i, value) in values.iter().enumerate() {
+            // SAFETY: slot i lies inside the 128 KiB heap; the volatile
+            // read observes the provider's write.
+            let landed = unsafe { std::ptr::read_volatile((window + i * 8) as *const u64) };
+            assert_eq!(landed, *value, "slot {i} after quiet");
+        }
+        let mut back = vec![0_u64; count];
+        for (i, slot) in back.iter_mut().enumerate() {
+            // SAFETY: `back` is not touched until after the quiet below.
+            unsafe {
+                lb.transport.get_nbi(
+                    &lb.peer,
+                    std::ptr::from_mut(slot).cast(),
+                    8,
+                    SymAddr::heap(i * 8),
+                )
+            }
+            .expect("post nbi get");
+        }
+        lb.transport
+            .quiet(&[&lb.peer])
+            .expect("quiet completes the gets");
+        let back: Vec<u64> = back
+            .iter()
+            // SAFETY: a live element; the volatile read observes the
+            // provider's fill.
+            .map(|slot| unsafe { std::ptr::read_volatile(slot) })
+            .collect();
+        assert!(back == values, "nbi gets did not read the values back");
     }
 }
