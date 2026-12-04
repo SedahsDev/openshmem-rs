@@ -17,6 +17,23 @@ int main(void) {
         shmem_global_exit(1);
     }
     *p = me;
+    /* §Cache Management (deprecated since 1.3): no-ops here. They must
+     * link through shmem.h's prototypes, return, and leave both a
+     * symmetric and a private object unchanged. */
+    int local = 2 * me + 1;
+    shmem_set_cache_inv();
+    shmem_set_cache_line_inv(p);
+    shmem_set_cache_line_inv(&local);
+    shmem_clear_cache_line_inv(p);
+    shmem_clear_cache_line_inv(&local);
+    shmem_clear_cache_inv();
+    shmem_udcflush();
+    shmem_udcflush_line(p);
+    shmem_udcflush_line(&local);
+    if (*p != me || local != 2 * me + 1) {
+        fprintf(stderr, "deprecated: PE %d: a cache routine changed its object\n", me);
+        shmem_global_exit(1);
+    }
     shmem_barrier_all();
     shfree(p);
     shmem_free(NULL); /* NULL: no action (still a collective barrier) */

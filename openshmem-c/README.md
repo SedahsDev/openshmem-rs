@@ -145,8 +145,11 @@ what a translation unit sees after `#include <shmem.h>`, minus a
 an extra system header, or a missing spec name. `shmemx.h` may add only
 `shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
 translation units: it calls every C11 generic with every type in its
-selection table, and checks a program that declares its own `complex` /
-`I`. Both tools take `--self-test`, which seeds leaks into a copy of the
+selection table, checks a program that declares its own `complex` /
+`I`, and checks at compile time that each of the 16 deprecated `_SHMEM_*`
+aliases (the v1.2 set) is defined and equals its 1.3 name. The vendor
+string's bytes are compared only in C++11 (constexpr); C modes compare its
+length. Both tools take `--self-test`, which seeds leaks into a copy of the
 headers and asserts that the check fails.
 
 ## Symbol audit

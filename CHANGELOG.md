@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Deprecated cache-management no-ops (#109, 1.3 §Cache Management).**
+  The C API exports `shmem_set_cache_inv`, `shmem_set_cache_line_inv`,
+  `shmem_clear_cache_inv`, `shmem_clear_cache_line_inv`,
+  `shmem_udcflush` and `shmem_udcflush_line` as no-ops (symbol audit +6;
+  `examples/deprecated.c` calls each). `tools/header_matrix.py` now checks
+  at compile time that the 16 deprecated `_SHMEM_*` aliases are defined
+  and equal their 1.3 names, with self-test mutations for a missing and
+  a drifted alias.
 - **Native alltoall and alltoalls (#81, §shmem_alltoall,
   §shmem_alltoalls).** `collective::alltoall` and
   `collective::alltoalls` (with the public `AlltoallLayout`: element

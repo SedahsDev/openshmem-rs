@@ -18,7 +18,11 @@ Translation units (-fsyntax-only; nothing is linked or run):
     #errors if the helper macros `_OSHRS_COMPLEX{F,D}` survive, if C sees
     <complex.h>'s `complex`/`I`, or if a generic is defined in the wrong
     mode; uses every spec constant (and its deprecated `_SHMEM_*`
-    spelling); calls the four complex reductions with `float _Complex`
+    spelling); checks at compile time that each deprecated `_SHMEM_*`
+    alias 1.3 keeps (REQUIRED_DEPRECATED_ALIASES) is defined and equals
+    its 1.3 name (numeric: preprocessor `#if`; the vendor string: equal
+    `sizeof` in every mode, byte-for-byte equal via a constexpr compare in
+    C++11 only, since C has no constant-expression string compare); calls the four complex reductions with `float _Complex`
     (C) / `std::complex` (C++) arguments; in C11/C17 calls every C11
     generic with every type of its selection table, so a broken
     `_Generic` association is a compile error.
@@ -59,6 +63,20 @@ MODES = [
     ("c++11", "c++", "c++11", False),
 ]
 COMPLEX = [("complexf", "float"), ("complexd", "double")]
+# The deprecated `_SHMEM_*` constants 1.3 still provides (§Library
+# Constants: "All constants that start with _SHMEM_* are deprecated and
+# provided for backwards compatibility"; Annex: "_SHMEM_* constants",
+# deprecated since 1.3, supported). 1.3 no longer lists them, so the set is
+# the one v1.2 defined: library_constants.tex and the shmem_wait.tex
+# comparison constants. Listed here independently of gen_header.py, so a
+# generator that drops one fails the matrix.
+REQUIRED_DEPRECATED_ALIASES = [
+    "SHMEM_BARRIER_SYNC_SIZE", "SHMEM_BCAST_SYNC_SIZE", "SHMEM_COLLECT_SYNC_SIZE",
+    "SHMEM_MAJOR_VERSION", "SHMEM_MAX_NAME_LEN", "SHMEM_MINOR_VERSION",
+    "SHMEM_REDUCE_MIN_WRKDATA_SIZE", "SHMEM_REDUCE_SYNC_SIZE", "SHMEM_SYNC_VALUE",
+    "SHMEM_VENDOR_STRING",
+    "SHMEM_CMP_EQ", "SHMEM_CMP_NE", "SHMEM_CMP_GT", "SHMEM_CMP_LE", "SHMEM_CMP_LT", "SHMEM_CMP_GE",
+]
 
 
 def api():
@@ -68,7 +86,7 @@ def api():
 def constants_probe():
     strings = {k for k, v in gen_header.CONSTANTS if v.startswith('"')}
     names = [k for k, _ in gen_header.CONSTANTS] + gen_header.CMP
-    names += ["_" + k for k in gen_header.DEPRECATED_ALIASES]
+    names += ["_" + k for k in REQUIRED_DEPRECATED_ALIASES]
     nums = [n for n in names if n.lstrip("_") not in strings]
     strs = [n for n in names if n.lstrip("_") in strings]
     w = ["long oshrs_probe_constants(void);", "long oshrs_probe_constants(void) {"]
@@ -76,6 +94,28 @@ def constants_probe():
     w += ["    (void)s_%s;" % n for n in strs]
     w.append("    return 0L\n%s;" % "\n".join("        + (long)(%s)" % n for n in nums))
     w.append("}")
+    return "\n".join(w)
+
+
+def aliases_probe(lang):
+    """Each required `_SHMEM_*` alias is defined and equals its 1.3 name."""
+    strings = {k for k, v in gen_header.CONSTANTS if v.startswith('"')}
+    w = []
+    if lang == "c++":
+        w += ["static constexpr bool oshrs_streq(const char *a, const char *b) {",
+              "    return *a == *b && (*a == '\\0' || oshrs_streq(a + 1, b + 1));",
+              "}"]
+    for k in REQUIRED_DEPRECATED_ALIASES:
+        w += ["#ifndef _%s" % k, '#error "deprecated alias _%s missing"' % k]
+        if k in strings:
+            w.append("#endif")
+            w.append("typedef char oshrs_alias__%s[sizeof(_%s) == sizeof(%s) ? 1 : -1];" % (k, k, k))
+            if lang == "c++":
+                w.append('static_assert(oshrs_streq(_%s, %s), "deprecated alias _%s differs from %s");'
+                         % (k, k, k, k))
+        else:
+            w += ["#elif !(_%s == %s)" % (k, k), '#error "deprecated alias _%s differs from %s"' % (k, k),
+                  "#endif"]
     return "\n".join(w)
 
 
@@ -134,7 +174,7 @@ def header_tu(lang, want_generics, generics):
             w += ["#ifndef %s" % g["name"], '#error "C11 generic %s missing"' % g["name"], "#endif"]
         else:
             w += ["#ifdef %s" % g["name"], '#error "C11 generic %s defined in a non-C11 mode"' % g["name"], "#endif"]
-    w += ["", constants_probe(), ""]
+    w += ["", constants_probe(), "", aliases_probe(lang), ""]
     if lang == "c++":
         w.append(complex_probe(lang, lambda b: "std::complex<%s>" % b))
     else:
@@ -212,6 +252,15 @@ MUTATIONS = [
     ("broken generic table", "    long long: shmem_longlong_put)(dest, source, nelems, pe)",
      "    long long: shmem_long_put)(dest, source, nelems, pe)", {"c11", "c17"}, "shmem_long_put"),
     ("<stdint.h> not included", "#include <stdint.h>\n", "", {"c99", "c11", "c17", "c++11"}, "int8_t"),
+    ("_SHMEM_ alias missing", "#define _SHMEM_BCAST_SYNC_SIZE SHMEM_BCAST_SYNC_SIZE\n", "",
+     {"c99", "c11", "c17", "c++11"}, "_SHMEM_BCAST_SYNC_SIZE missing"),
+    ("_SHMEM_ alias drift", "#define _SHMEM_CMP_GE SHMEM_CMP_GE\n", "#define _SHMEM_CMP_GE SHMEM_CMP_LT\n",
+     {"c99", "c11", "c17", "c++11"}, "_SHMEM_CMP_GE differs from SHMEM_CMP_GE"),
+    ("_SHMEM_ string length", "#define _SHMEM_VENDOR_STRING SHMEM_VENDOR_STRING\n",
+     "#define _SHMEM_VENDOR_STRING \"openshmem\"\n", {"c99", "c11", "c17", "c++11"}, "_SHMEM_VENDOR_STRING"),
+    # Same length: only the C++11 constexpr compare can see it (see the docstring).
+    ("_SHMEM_ string bytes", "#define _SHMEM_VENDOR_STRING SHMEM_VENDOR_STRING\n",
+     "#define _SHMEM_VENDOR_STRING \"openshmem-rx\"\n", {"c++11"}, "_SHMEM_VENDOR_STRING differs"),
 ]
 
 

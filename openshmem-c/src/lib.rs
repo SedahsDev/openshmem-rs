@@ -39,6 +39,7 @@ mod access;
 mod alltoall;
 mod amo;
 mod bcast_collect;
+mod cache;
 mod coll;
 mod lock;
 mod memory;

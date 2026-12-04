@@ -19,9 +19,3 @@ shmem_longdouble_prod_to_all
 shmem_longdouble_sum_to_all
 
 # --- #57 remaining surface
-shmem_clear_cache_inv
-shmem_clear_cache_line_inv
-shmem_set_cache_inv
-shmem_set_cache_line_inv
-shmem_udcflush
-shmem_udcflush_line
