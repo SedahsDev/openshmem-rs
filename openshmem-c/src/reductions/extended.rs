@@ -3,8 +3,10 @@
 //! `complexd` with `sum`/`prod`): `shmem_longdouble_{max,min,sum,prod}_to_all`
 //! and `shmem_complex{f,d}_{sum,prod}_to_all`, through the same wrapper
 //! (`super::reduce`) and core engine (`shmem::reduction::reduce`) as the
-//! other 36 reductions — chunks, combine tree, root-only compute and
-//! broadcast down, so every member gets a bit-identical `dest`.
+//! other 36 reductions — chunks, a combine tree in which every parent folds
+//! each child's partial into its own accumulator, and the root's
+//! accumulator (the result) broadcast down, so every member gets a
+//! bit-identical `dest`.
 //!
 //! The element types are byte-layout stand-ins that never cross
 //! `extern "C"` by value: [`LongDouble`] (#71's 16 opaque bytes, align 16)
