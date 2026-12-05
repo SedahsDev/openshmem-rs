@@ -3,13 +3,20 @@
  * determinism contract: every PE runs one identical allocation sequence,
  * records each result as an offset (or -1 for NULL), and at the end reads
  * every peer's record and requires it to equal its own. Contents kept by
- * realloc are verified REMOTELY (shmem_getmem from the next PE). */
+ * realloc are verified REMOTELY (shmem_getmem from the next PE).
+ *
+ * shmem_align limit (#101): libopenshmem places every PE's heap base at a
+ * multiple of the heap's base alignment A = the heap size rounded up to a
+ * power of two, clamped to [16 B, 1 GiB], so every power-of-two alignment
+ * up to A succeeds (given room) and every larger one returns NULL on every
+ * PE, whatever addresses ASLR gave the heaps. */
 #include <shmem.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define NREC 32
+#define NREC 64
 #define MAX_FILL 4096
 #define FILL_CHUNK ((size_t) 4 << 20)
 
@@ -18,6 +25,40 @@ static int me, npes;
 static void die(const char *what) {
     fprintf(stderr, "realloc_align: PE %d: %s\n", me, what);
     shmem_global_exit(1);
+}
+
+/* The heap size libopenshmem uses: SMA_SYMMETRIC_SIZE, else
+ * SHMEM_SYMMETRIC_SIZE, else 64 MiB; bytes with an optional K/M/G suffix
+ * (the library rejects malformed values at init, so none reach here). */
+static size_t heap_size(void) {
+    const char *value = getenv("SMA_SYMMETRIC_SIZE");
+    if (value == NULL) {
+        value = getenv("SHMEM_SYMMETRIC_SIZE");
+    }
+    if (value == NULL) {
+        return (size_t) 64 << 20;
+    }
+    char *end;
+    size_t size = (size_t) strtoull(value, &end, 10);
+    switch (*end) {
+    case 'k': case 'K': size <<= 10; break;
+    case 'm': case 'M': size <<= 20; break;
+    case 'g': case 'G': size <<= 30; break;
+    default: break;
+    }
+    return size;
+}
+
+/* The documented base alignment for that heap size: the capacity (the
+ * size rounded up to 16 bytes, at least 16) rounded up to a power of two,
+ * clamped to [16, 1 GiB]. */
+static size_t base_alignment(void) {
+    size_t capacity = (heap_size() + 15) & ~(size_t) 15;
+    size_t a = 16;
+    while (a < capacity && a < ((size_t) 1 << 30)) {
+        a <<= 1;
+    }
+    return a;
 }
 
 static unsigned char pattern(int pe, int tag, size_t i) {
@@ -52,15 +93,47 @@ int main(void) {
     npes = shmem_n_pes();
     const int peer = (me + 1) % npes;
 
+    /* 0. On the fresh heap every power-of-two alignment up to the base
+     * alignment A succeeds, at the heap's first byte (first fit on an empty
+     * heap whose base is A-aligned), and 2A returns NULL: the
+     * documented limit, identical on every PE (the record below compares
+     * it) and on every launch. */
+    const size_t limit = base_alignment();
+    unsigned char *first = NULL;
+    long fresh = 0;
+    for (size_t a = 1; a <= limit; a <<= 1) {
+        unsigned char *p = (unsigned char *) shmem_align(a, 64);
+        if (p == NULL) {
+            fprintf(stderr, "realloc_align: PE %d: shmem_align(%zu) on the fresh heap returned NULL\n",
+                    me, a);
+            shmem_global_exit(1);
+        }
+        if ((uintptr_t) p % a != 0 || (first != NULL && p != first)) {
+            die("shmem_align on the fresh heap was misaligned or not at the heap start");
+        }
+        first = p;
+        fresh++;
+        shmem_free(p);
+    }
+    void *above = shmem_align(2 * limit, 64);
+    if (above != NULL) {
+        die("shmem_align(2 * base alignment) did not return NULL");
+    }
+
     /* The record lives in the symmetric heap so peers can read it; offsets
      * are relative to it. */
     long *rec = (long *) shmem_malloc(NREC * sizeof(long));
     if (rec == NULL) {
         die("shmem_malloc(record) returned NULL");
     }
+    if ((unsigned char *) rec != first) {
+        die("the record is not at the heap start");
+    }
     const char *anchor = (const char *) rec;
     int k = 0;
 #define REC(p) (rec[k++] = (p) == NULL ? -1L : (long) ((const char *) (p) - anchor))
+    rec[k++] = fresh;
+    REC(above);
 
     /* 1. realloc that MOVES: b is allocated right after a. */
     unsigned char *a = (unsigned char *) shmem_malloc(64);
@@ -128,12 +201,27 @@ int main(void) {
     shmem_free(d2);
 
     /* 5. shmem_align / shmemalign: the address is a multiple of the
-     * alignment, and the block works for RMA. */
-    const size_t alignments[] = {64, 256, 4096};
-    for (size_t i = 0; i < sizeof alignments / sizeof alignments[0]; i++) {
+     * alignment, and the block works for RMA. Up to 2^23 (SOS shmemalign's
+     * largest) and half the base alignment — the largest that still fits
+     * next to the record at offset 0, when the heap is the whole of A
+     * (the default 64 MiB) — whenever they fit below the heap's end. */
+    size_t alignments[24];
+    size_t nalign = 0;
+    for (size_t a = 64; a <= ((size_t) 1 << 23) && a <= limit / 2; a <<= 1) {
+        alignments[nalign++] = a;
+    }
+    if (limit / 2 > ((size_t) 1 << 23)) {
+        alignments[nalign++] = limit / 2;
+    }
+    for (size_t i = 0; i < nalign; i++) {
+        if (alignments[i] + 200 > heap_size()) {
+            continue;
+        }
         unsigned char *p = (unsigned char *) shmem_align(alignments[i], 200);
         if (p == NULL) {
-            die("shmem_align returned NULL");
+            fprintf(stderr, "realloc_align: PE %d: shmem_align(%zu, 200) returned NULL\n", me,
+                    alignments[i]);
+            shmem_global_exit(1);
         }
         if ((uintptr_t) p % alignments[i] != 0) {
             die("shmem_align returned a misaligned block");
@@ -219,8 +307,9 @@ int main(void) {
     }
     shmem_barrier_all();
     printf("realloc_align: PE %d of %d OK (%d allocator results identical on every PE, "
+           "%ld alignments up to %zu on the fresh heap, NULL above, "
            "%d x 4 MiB until NULL)\n",
-           me, npes, k, count);
+           me, npes, k, fresh, limit, count);
     shmem_free(rec);
     shmem_finalize();
     return 0;

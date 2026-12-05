@@ -312,8 +312,17 @@ pub(crate) trait Transport: private::Sealed {
 
     /// Register this PE's symmetric heap: `size` bytes, obtained per
     /// `mode` (a backend may refuse a mode it cannot serve —
-    /// libfabric serves [`AllocMode::Private`] only).
-    fn register_heap(&self, size: usize, mode: AllocMode) -> Result<Self::Heap>;
+    /// libfabric serves [`AllocMode::Private`] only), with the local base
+    /// at a multiple of `base_alignment` (a power of two of at least
+    /// [`crate::symheap::HEAP_ALIGNMENT`]; see
+    /// [`crate::symheap::base_alignment_for`] — every PE's base must be
+    /// congruent modulo it, whatever address the mapping lands at).
+    fn register_heap(
+        &self,
+        size: usize,
+        mode: AllocMode,
+        base_alignment: usize,
+    ) -> Result<Self::Heap>;
 
     /// Register `len` bytes of existing memory at `base` — the
     /// executable's data segment — in place for remote access (UCX

@@ -19,21 +19,33 @@
 //!
 //! 1. the heap capacity — identical on every PE, published and checked by
 //!    [`crate::bootstrap::handshake`];
-//! 2. the job-wide heap-base congruence ([`SymHeap::agree_base_congruence`])
-//!    — computed from the set of every PE's heap base, which every PE reads
-//!    from the same bootstrap exchange, so it is identical on every PE;
+//! 2. the heap's base alignment [`base_alignment_for`]`(capacity)` — a
+//!    function of input 1 alone, so identical on every PE (and on every
+//!    launch);
 //! 3. the sequence of allocation calls and their arguments.
+//!
+//! Every backend places the heap base at a multiple of the base alignment
+//! (the private heap trims an over-mapped reservation to an aligned base,
+//! the UCX-allocated heap offsets into an over-allocated segment; see
+//! [`PrivateRegion`] and [`SymHeap::with_reserve`]), so every PE's base is
+//! congruent modulo it regardless of where ASLR or the allocator put the
+//! mapping. [`SymHeap::align`] therefore honors every power-of-two
+//! alignment up to the base alignment and refuses every larger one, on
+//! every PE alike (#101). [`SymHeap::agree_base_congruence`] verifies the
+//! published bases against that guarantee at init; it never widens the
+//! limit past the base alignment, since a wider congruence that ASLR
+//! happens to produce would make the outcome launch-dependent.
 //!
 //! Nothing else enters a placement decision: the free list is a sorted
 //! vector of offset ranges, placement is first-fit by ascending offset,
 //! and no address-, time- or thread-dependent state is consulted (the
-//! local base enters only modulo an alignment the congruence guarantees
-//! is common to every PE). Consequently the returned offsets — and
-//! NULL-on-exhaustion in the C API — are identical on every PE without
-//! any extra communication. Errors that are NOT a function of that
-//! sequence (a poisoned lock, a pointer this heap never returned) are
-//! never folded into [`Error::HeapExhausted`]; the C API treats them as
-//! fatal rather than returning a local-only NULL.
+//! local base enters only modulo an alignment that is at most the base
+//! alignment, which every PE's base is a multiple of). Consequently the
+//! returned offsets — and NULL-on-exhaustion in the C API — are identical
+//! on every PE without any extra communication. Errors that are NOT a
+//! function of that sequence (a poisoned lock, a pointer this heap never
+//! returned) are never folded into [`Error::HeapExhausted`]; the C API
+//! treats them as fatal rather than returning a local-only NULL.
 
 use std::collections::BTreeMap;
 
@@ -65,17 +77,184 @@ pub const MAX_SYMMETRIC_SIZE: usize = (isize::MAX as usize) & !(HEAP_ALIGNMENT -
 /// memory "suitably aligned for any use" (1.3 `shmem_malloc`), i.e.
 /// `alignof(max_align_t)` — 16 on x86_64 (`long double`) and aarch64
 /// (pub(crate) so the backends' registration paths enforce the same
-/// minimum size). A plain `Vec<u64>` backing is only 8-aligned, so the
-/// backends allocate the private heap in [`HeapUnit`]s.
+/// minimum size). Every heap base is a multiple of the much larger
+/// [`base_alignment_for`] value, which is itself a multiple of this.
 pub(crate) const HEAP_ALIGNMENT: usize = 16;
 
-/// The private symmetric heap's 16-byte-aligned backing unit: a
-/// `Vec<HeapUnit>` has a 16-aligned base, which is what makes
-/// base-relative 16-byte offsets yield `max_align_t`-aligned addresses
-/// on every PE.
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-pub(crate) struct HeapUnit(pub(crate) [u64; 2]);
+/// The cap on a heap's base alignment ([`base_alignment_for`]): 1 GiB,
+/// the largest huge-page size of x86_64 and of aarch64 with 4 KiB pages,
+/// so the base of a heap larger than 512 MiB suits every huge-page size
+/// there.
+///
+/// `shmem_align` (1.3 §shmem_align) honors every power-of-two alignment
+/// up to the heap's base alignment, so never more than this; a larger
+/// alignment returns NULL on every PE.
+pub const MAX_BASE_ALIGNMENT: usize = 1 << 30;
+
+/// The alignment of the symmetric heap's base on every PE, for a heap of
+/// `capacity` allocatable bytes: `capacity` rounded up to a power of two,
+/// clamped to `[HEAP_ALIGNMENT, MAX_BASE_ALIGNMENT]`.
+///
+/// A function of the capacity alone, which the bootstrap checks is
+/// identical on every PE, so the limit it puts on [`SymHeap::align`] is
+/// the same on every PE and on every launch. Honoring an alignment above
+/// the capacity rounded up to a power of two could only ever place a
+/// block at offset 0 (a heap shorter than the alignment holds at most one
+/// aligned address), so bounding the base alignment by the capacity keeps
+/// the over-allocation of the UCX-allocated heap mode, which costs this
+/// many extra bytes of segment (see [`SymHeap::with_reserve`]),
+/// proportional to the heap.
+pub fn base_alignment_for(capacity: usize) -> usize {
+    capacity
+        .checked_next_power_of_two()
+        .unwrap_or(MAX_BASE_ALIGNMENT)
+        .clamp(HEAP_ALIGNMENT, MAX_BASE_ALIGNMENT)
+}
+
+/// The first `alignment`-aligned address `base` inside the span
+/// `[start, start + span)` such that `[base, base + len)` still fits in
+/// the span, or `None` when no such address exists (or the arithmetic
+/// overflows). `alignment` must be a power of two.
+///
+/// The trim rule of the over-map-and-trim placement: a span of
+/// `len + alignment` bytes at any `start` always fits one (the padding
+/// before `base` is at most `alignment - 1` bytes).
+pub(crate) fn aligned_base_within(
+    start: usize,
+    span: usize,
+    len: usize,
+    alignment: usize,
+) -> Option<usize> {
+    debug_assert!(alignment.is_power_of_two());
+    let base = start.checked_next_multiple_of(alignment)?;
+    let end = start.checked_add(span)?;
+    (base.checked_add(len)? <= end).then_some(base)
+}
+
+/// The host page size (`sysconf(_SC_PAGESIZE)`), a power of two.
+fn page_size() -> Result<usize> {
+    // SAFETY: sysconf has no memory-safety preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(page)
+        .ok()
+        .filter(|page| page.is_power_of_two())
+        .ok_or(Error::Internal(
+            "sysconf(_SC_PAGESIZE) returned an invalid page size",
+        ))
+}
+
+/// A private, zero-filled anonymous mapping whose base is a multiple of a
+/// requested power-of-two alignment: the backing of the private heap mode
+/// ([`AllocMode::Private`]), which each backend registers in place.
+///
+/// Built by over-mapping and trimming (#101): reserve `len + alignment`
+/// bytes of address space with `PROT_NONE` (an inaccessible mapping is not
+/// charged against the commit limit and has no pages), unmap the
+/// misaligned lead and the tail past `len`, then make the kept, aligned
+/// `[base, base + len)` readable and writable. What remains costs exactly
+/// `len` bytes (the size rounded up to the page size), as a `Vec` of the
+/// same size would; unlike a `Vec`, the pages are zero-filled on first
+/// touch instead of written at creation.
+pub(crate) struct PrivateRegion {
+    base: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+impl PrivateRegion {
+    /// Map at least `size` bytes at a multiple of `alignment` (a power of
+    /// two; values below the page size are raised to it).
+    ///
+    /// A failed reservation or commit (address space or memory the host
+    /// cannot supply, typically an oversized `SMA_SYMMETRIC_SIZE`) is
+    /// [`Error::Usage`].
+    pub(crate) fn map(size: usize, alignment: usize) -> Result<Self> {
+        if !alignment.is_power_of_two() {
+            return Err(Error::Internal(
+                "symmetric heap base alignment is not a power of two",
+            ));
+        }
+        let page = page_size()?;
+        let overflow = Error::Usage("symmetric heap size overflow");
+        let len = size
+            .max(1)
+            .checked_next_multiple_of(page)
+            .ok_or(overflow.clone())?;
+        let alignment = alignment.max(page);
+        let span = len.checked_add(alignment).ok_or(overflow)?;
+        // SAFETY: a new anonymous mapping at a kernel-chosen address (null
+        // hint, no MAP_FIXED) cannot alias or replace any existing memory.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if start == libc::MAP_FAILED {
+            return Err(Error::Usage(
+                "could not reserve address space for the symmetric heap",
+            ));
+        }
+        let start = start as usize;
+        // `start` is page-aligned and `alignment` a page multiple, so the
+        // base, the lead and the tail are all page-aligned.
+        let base = aligned_base_within(start, span, len, alignment)
+            .expect("a span of len + alignment bytes holds an aligned len-byte range");
+        let (lead, tail) = (base - start, start + span - (base + len));
+        // SAFETY (all three calls below): every range lies inside the
+        // reservation made above, which nothing else references yet; on
+        // failure exactly the part this function still owns is unmapped.
+        // Trimming a prefix or a suffix never splits a mapping, so the
+        // munmap calls cannot hit the map-count limit in practice.
+        if lead > 0 && unsafe { libc::munmap(start as *mut libc::c_void, lead) } != 0 {
+            unsafe { libc::munmap(start as *mut libc::c_void, span) };
+            return Err(Error::Internal(
+                "munmap of the heap reservation lead failed",
+            ));
+        }
+        if tail > 0 && unsafe { libc::munmap((base + len) as *mut libc::c_void, tail) } != 0 {
+            unsafe { libc::munmap(base as *mut libc::c_void, len + tail) };
+            return Err(Error::Internal(
+                "munmap of the heap reservation tail failed",
+            ));
+        }
+        if unsafe {
+            libc::mprotect(
+                base as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        } != 0
+        {
+            unsafe { libc::munmap(base as *mut libc::c_void, len) };
+            return Err(Error::Usage(
+                "could not commit memory for the symmetric heap",
+            ));
+        }
+        Ok(Self {
+            base: std::ptr::NonNull::new(base as *mut u8)
+                .ok_or(Error::Internal("mmap returned a null heap base"))?,
+            len,
+        })
+    }
+
+    /// The region's first byte: a multiple of the requested alignment.
+    pub(crate) fn base(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+}
+
+impl Drop for PrivateRegion {
+    fn drop(&mut self) {
+        // SAFETY: `[base, base + len)` is the mapping `map` created, owned
+        // by this value alone. The backends declare their registration
+        // before the region, so it is deregistered before this unmaps it.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
+    }
+}
 
 /// Environment variable selecting the symmetric-heap allocation mode.
 pub const SYMMETRIC_HEAP_ALLOCATE_ENV: &str = "SHMEM_SYMMETRIC_HEAP_ALLOCATE";
@@ -396,9 +575,13 @@ pub struct SymHeap {
     /// [`HEAP_ALIGNMENT`]).
     allocations: BTreeMap<usize, usize>,
     local_base: u64,
-    /// The largest power of two modulo which every PE's heap base is
-    /// congruent (see [`Self::agree_base_congruence`]). Alignments up to
-    /// this value yield the same offset on every PE.
+    /// [`base_alignment_for`]`(capacity)`: every PE's heap base is a
+    /// multiple of it (the backends place it so).
+    base_alignment: usize,
+    /// The largest alignment [`Self::align`] honors: [`HEAP_ALIGNMENT`]
+    /// until [`Self::agree_base_congruence`] has checked every PE's base,
+    /// [`Self::base_alignment`] after. Alignments up to this value yield
+    /// the same offset on every PE.
     base_congruence: usize,
     /// Bytes registered past [`Self::capacity`] for library-internal
     /// symmetric state (a multiple of [`HEAP_ALIGNMENT`]; 0 = none). The
@@ -458,7 +641,8 @@ impl SymHeap {
     /// a backend may map a larger region, but allocations must yield
     /// identical offsets on every PE, so the allocator works in requested
     /// bytes and the bootstrap publishes this capacity for the symmetry
-    /// check.
+    /// check. The heap base is a multiple of
+    /// [`base_alignment_for`]`(capacity)` (see [`Self::with_reserve`]).
     #[allow(private_bounds)]
     pub fn with_mode(transport: &Backend, size: usize, mode: AllocMode) -> Result<Self> {
         Self::with_reserve(transport, size, mode, 0)
@@ -477,6 +661,16 @@ impl SymHeap {
     /// (hence outside the published geometry the address resolver checks),
     /// so a user allocation can never alias it and the user-visible heap
     /// keeps exactly the size `SMA_SYMMETRIC_SIZE` requested.
+    ///
+    /// The backend places the base at a multiple of
+    /// [`base_alignment_for`]`(capacity)` — the capacity, not the
+    /// registered length, so the reserve never changes the alignment
+    /// limit the user sees: the private heap trims an over-mapped
+    /// reservation ([`PrivateRegion`]); the UCX-allocated heap asks UCX for
+    /// `base alignment` more bytes than it registers and starts the heap
+    /// at the first aligned address of the segment (UCX picks the
+    /// segment's address, so the padding is the cost of this mode). A base
+    /// that is not a multiple of it is [`Error::Internal`].
     #[allow(private_bounds)]
     pub(crate) fn with_reserve(
         transport: &Backend,
@@ -501,7 +695,13 @@ impl SymHeap {
             .checked_add(reserved)
             .filter(|&registered| registered <= MAX_SYMMETRIC_SIZE)
             .ok_or(Error::Usage("symmetric heap size overflow"))?;
-        let segment = transport.register_heap(registered, mode)?;
+        let base_alignment = base_alignment_for(capacity);
+        let segment = transport.register_heap(registered, mode, base_alignment)?;
+        if segment.local_base() % base_alignment as u64 != 0 {
+            return Err(Error::Internal(
+                "the backend placed the symmetric heap base off its base alignment",
+            ));
+        }
         Ok(Self {
             local_base: segment.local_base(),
             capacity,
@@ -511,9 +711,8 @@ impl SymHeap {
                 len: capacity,
             }],
             allocations: BTreeMap::new(),
-            // Conservative until the bootstrap reports every PE's base:
-            // every backend's base is HEAP_ALIGNMENT-aligned, so all bases
-            // are congruent modulo it.
+            base_alignment,
+            // Conservative until the bootstrap reports every PE's base.
             base_congruence: HEAP_ALIGNMENT,
             reserved,
             segment,
@@ -531,22 +730,36 @@ impl SymHeap {
         self.reserved
     }
 
-    /// Record the job-wide heap-base congruence from every PE's heap base
-    /// (this PE's included), as published in the bootstrap exchange.
+    /// Check every PE's heap base (this PE's included), as published in
+    /// the bootstrap exchange, against the base alignment, and enable
+    /// [`Self::align`] up to it.
     ///
     /// [`Self::align`] can return one common OFFSET on every PE only for
     /// an alignment modulo which every heap base is congruent: then
     /// `base + offset` is aligned on one PE exactly when it is aligned on
-    /// all of them. Every PE reads the same set of bases, so the result —
-    /// and with it every aligned placement — is identical job-wide
-    /// (determinism input 2 in the module docs). [`crate::init::init`]
-    /// calls this once after the handshake, before any allocation; until
-    /// then the congruence is the conservative [`HEAP_ALIGNMENT`].
+    /// all of them (no common offset exists otherwise, so no offset scan
+    /// can do better). Every backend places the base at a multiple of
+    /// [`Self::base_alignment`], so the bases are congruent modulo it;
+    /// the limit is capped there even when the bases happen to agree on
+    /// more (always, in a single-PE job), so that it does not depend on
+    /// where the kernel mapped them. The limit is the smaller of the two,
+    /// so a base off the base alignment (which [`Self::with_reserve`]
+    /// already refuses on the PE that owns it) could only lower it, never
+    /// break offset symmetry: every PE reads the same set of bases.
+    /// [`crate::init::init`] calls this once after the handshake, before
+    /// any allocation; until then the limit is the conservative
+    /// [`HEAP_ALIGNMENT`].
     pub(crate) fn agree_base_congruence<I>(&mut self, bases: I)
     where
         I: IntoIterator<Item = u64>,
     {
-        self.base_congruence = base_congruence(self.local_base, bases);
+        self.base_congruence = base_congruence(self.local_base, bases).min(self.base_alignment);
+    }
+
+    /// The alignment every PE's heap base is a multiple of:
+    /// [`base_alignment_for`]`(`[`Self::capacity`]`)`.
+    pub fn base_alignment(&self) -> usize {
+        self.base_alignment
     }
 
     /// Allocate at least `size` bytes, aligned to [`HEAP_ALIGNMENT`]
@@ -565,11 +778,14 @@ impl SymHeap {
     ///
     /// `alignment` must be a power of two ([`Error::Usage`] otherwise);
     /// values below [`HEAP_ALIGNMENT`] are raised to it (a 16-aligned block
-    /// satisfies every smaller power of two). An alignment above the
-    /// job-wide base congruence ([`Self::agree_base_congruence`]) cannot
-    /// be honored at one common offset on every PE, so it fails with
-    /// [`Error::HeapExhausted`] — on every PE alike, because the
-    /// congruence is job-wide. Leading padding stays on the free list.
+    /// satisfies every smaller power of two). Every alignment up to
+    /// [`Self::base_alignment`] is honored whenever a free range fits the
+    /// padded block; an alignment above it fails with
+    /// [`Error::HeapExhausted`], on every PE alike and on every launch,
+    /// because the base alignment is a function of the capacity (and
+    /// before [`Self::agree_base_congruence`] has run, so does every
+    /// alignment above [`HEAP_ALIGNMENT`]). Leading padding stays on the
+    /// free list.
     pub fn align(&mut self, alignment: usize, size: usize) -> Result<SymPtr> {
         if !alignment.is_power_of_two() {
             return Err(Error::Usage(
@@ -861,6 +1077,16 @@ pub fn heap_capacity() -> Result<usize> {
     crate::init::with_hot(|hot| Ok(hot.heap_capacity))
 }
 
+/// Return the alignment every PE's symmetric heap base is a multiple of
+/// ([`base_alignment_for`] of [`heap_capacity`]): [`align`] honors every
+/// power-of-two alignment up to it and fails with
+/// [`Error::HeapExhausted`] above it.
+///
+/// Snapshot read (immutable heap geometry): no lifecycle lock.
+pub fn heap_base_alignment() -> Result<usize> {
+    crate::init::with_hot(|hot| Ok(base_alignment_for(hot.heap_capacity)))
+}
+
 /// Free a buffer previously returned by [`malloc`], mirroring `shmem_free`.
 ///
 /// Lifecycle call, as [`malloc`].
@@ -880,7 +1106,9 @@ pub fn realloc(ptr: SymPtr, size: usize) -> Result<SymPtr> {
 }
 
 /// Allocate a symmetric buffer whose local address is a multiple of
-/// `alignment`, mirroring `shmem_align` (see [`SymHeap::align`]).
+/// `alignment`, mirroring `shmem_align` (see [`SymHeap::align`]; every
+/// alignment up to [`heap_base_alignment`] is honored, larger ones fail
+/// with [`Error::HeapExhausted`]).
 ///
 /// Lifecycle call, as [`malloc`].
 pub fn align(alignment: usize, size: usize) -> Result<SymPtr> {
@@ -1176,13 +1404,11 @@ mod tests {
     /// 1.3 `shmem_malloc` must return memory "suitably aligned for any
     /// use": the heap base AND every allocation are `max_align_t`-aligned
     /// (16 on x86_64/aarch64; post-merge review of #60, blocker 4). The
-    /// private backing is `HeapUnit`-based precisely so the base is
-    /// 16-aligned.
+    /// base is a multiple of the base alignment, which is at least 16.
     #[cfg(feature = "ucx")]
     #[test]
     fn heap_base_and_allocations_are_max_align_t_aligned() {
         assert_eq!(HEAP_ALIGNMENT, 16);
-        assert_eq!(std::mem::align_of::<HeapUnit>(), 16);
         let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
         let mut heap = SymHeap::with_size(&transport, 4096).unwrap();
         assert_eq!(heap.local_base() as usize % 16, 0);
@@ -1254,6 +1480,176 @@ mod tests {
         assert_eq!(base_congruence(0x3010, [0x1010, 0x3010]), 0x2000);
         // The lowest differing bit over ALL pairs wins.
         assert_eq!(base_congruence(0x10010, [0x10010, 0x30010, 0x10110]), 0x100);
+    }
+
+    /// The base-alignment rule (#101): the capacity rounded up to a power
+    /// of two, never below [`HEAP_ALIGNMENT`] and never above
+    /// [`MAX_BASE_ALIGNMENT`], including capacities whose next power of
+    /// two does not fit in `usize`.
+    #[test]
+    fn base_alignment_is_the_capacity_rounded_up_to_a_bounded_power_of_two() {
+        const MIB: usize = 1 << 20;
+        for (capacity, expected) in [
+            (0, HEAP_ALIGNMENT),
+            (HEAP_ALIGNMENT, HEAP_ALIGNMENT),
+            (32, 32),
+            (48, 64),
+            (4096, 4096),
+            (4096 + HEAP_ALIGNMENT, 8192),
+            (DEFAULT_HEAP_SIZE, DEFAULT_HEAP_SIZE),
+            (DEFAULT_HEAP_SIZE + HEAP_ALIGNMENT, 2 * DEFAULT_HEAP_SIZE),
+            (512 * MIB, 512 * MIB),
+            (512 * MIB + HEAP_ALIGNMENT, MAX_BASE_ALIGNMENT),
+            (MAX_BASE_ALIGNMENT, MAX_BASE_ALIGNMENT),
+            (MAX_BASE_ALIGNMENT + HEAP_ALIGNMENT, MAX_BASE_ALIGNMENT),
+            (MAX_SYMMETRIC_SIZE, MAX_BASE_ALIGNMENT),
+            (usize::MAX, MAX_BASE_ALIGNMENT),
+        ] {
+            assert_eq!(
+                base_alignment_for(capacity),
+                expected,
+                "capacity {capacity}"
+            );
+        }
+        // SOS `shmemalign` asks for up to 2^23 (8 MiB) on the default heap.
+        assert!(base_alignment_for(DEFAULT_HEAP_SIZE) >= 8 * MIB);
+    }
+
+    /// The trim rule: the first aligned base whose `len` bytes fit in the
+    /// span, `None` when they do not, and a `len + alignment` span fits
+    /// one from every page-aligned start (the padding is below
+    /// `alignment`).
+    #[test]
+    fn aligned_base_within_finds_the_first_aligned_fit() {
+        assert_eq!(
+            aligned_base_within(0x1000, 0x3000, 0x1000, 0x2000),
+            Some(0x2000)
+        );
+        // An aligned start needs no padding.
+        assert_eq!(
+            aligned_base_within(0x4000, 0x1000, 0x1000, 0x4000),
+            Some(0x4000)
+        );
+        // The aligned base exists, but `len` overruns the span by a byte.
+        assert_eq!(aligned_base_within(0x1000, 0x2000, 0x1001, 0x2000), None);
+        // Arithmetic overflow is a miss, not a wrap.
+        assert_eq!(aligned_base_within(usize::MAX - 10, 100, 1, 16), None);
+        let (page, alignment, len) = (4096usize, 1usize << 21, 3 * 4096 + 4096);
+        for start in (0..2 * alignment).step_by(page) {
+            let base = aligned_base_within(start, len + alignment, len, alignment)
+                .expect("len + alignment always fits");
+            assert_eq!(base % alignment, 0);
+            assert!(
+                base >= start && base - start < alignment,
+                "start {start:#x}"
+            );
+            assert!(base + len <= start + len + alignment);
+        }
+    }
+
+    /// A [`PrivateRegion`] is aligned as requested (1 GiB included, the
+    /// cap), zero-filled and writable over its whole requested size.
+    /// What this does NOT prove: that the lead and tail of the
+    /// reservation were unmapped (other test threads map memory next to
+    /// it concurrently, so `/proc/self/maps` cannot attribute neighbors);
+    /// the trim arithmetic is covered by
+    /// `aligned_base_within_finds_the_first_aligned_fit`.
+    #[test]
+    fn private_region_is_aligned_zeroed_and_writable() {
+        for (size, alignment) in [
+            (HEAP_ALIGNMENT, HEAP_ALIGNMENT),
+            (3 * 4096 + 1, 1 << 21),
+            (64 * 1024, MAX_BASE_ALIGNMENT),
+        ] {
+            let region = PrivateRegion::map(size, alignment).expect("map");
+            let base = region.base();
+            assert_eq!(base as usize % alignment, 0, "alignment {alignment}");
+            // SAFETY: `[base, base + size)` is inside the live mapping.
+            unsafe {
+                assert_eq!(base.read(), 0);
+                assert_eq!(base.add(size - 1).read(), 0);
+                base.write(0xa5);
+                base.add(size - 1).write(0x5a);
+                assert_eq!((base.read(), base.add(size - 1).read()), (0xa5, 0x5a));
+            }
+        }
+        assert!(matches!(
+            PrivateRegion::map(4096, 48),
+            Err(Error::Internal(_))
+        ));
+    }
+
+    /// Every heap's base is a multiple of `base_alignment_for(capacity)`
+    /// in both allocation modes; the alignment follows the 16-byte
+    /// rounded capacity, not the registered length (the internal reserve
+    /// does not change it).
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn heap_base_is_a_multiple_of_the_base_alignment_in_both_modes() {
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        for (size, mode, reserve, alignment) in [
+            (4096, AllocMode::Private, 0, 4096),
+            // 4097 rounds to a 4112-byte capacity: the next power of two
+            // is 8 KiB.
+            (4097, AllocMode::Private, 0, 8192),
+            (64 * 1024, AllocMode::Private, 24, 64 * 1024),
+            (3 << 20, AllocMode::Private, 0, 4 << 20),
+            (4096, AllocMode::Allocate, 0, 4096),
+            (64 * 1024, AllocMode::Allocate, 24, 64 * 1024),
+            (3 << 20, AllocMode::Allocate, 0, 4 << 20),
+        ] {
+            let heap = SymHeap::with_reserve(&transport, size, mode, reserve).unwrap();
+            assert_eq!(heap.base_alignment(), alignment, "{size} {mode:?}");
+            assert_eq!(heap.base_alignment(), base_alignment_for(heap.capacity()));
+            assert_eq!(
+                heap.local_base() % alignment as u64,
+                0,
+                "{size} {mode:?} base {:#x}",
+                heap.local_base()
+            );
+        }
+    }
+
+    /// `align` honors every power of two up to the base alignment (the
+    /// largest one at offset 0 of a fresh heap) and refuses the next one
+    /// with `HeapExhausted`, in both modes — even in a single-PE agreement,
+    /// whose bases agree on every bit: the limit is the base alignment,
+    /// not the luck of the mapping (#101).
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn align_honors_every_power_of_two_up_to_the_base_alignment() {
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        for mode in [AllocMode::Private, AllocMode::Allocate] {
+            let mut heap = SymHeap::with_mode(&transport, 256 * 1024, mode).unwrap();
+            heap.agree_base_congruence([heap.local_base()]);
+            let limit = heap.base_alignment();
+            assert_eq!(limit, 256 * 1024);
+            assert_eq!(heap.base_congruence, limit);
+            let base = heap.local_base() as usize;
+            let mut alignment = 1;
+            while alignment <= limit {
+                let p = heap.align(alignment, 64).unwrap();
+                assert_eq!(
+                    p.0 % alignment.max(HEAP_ALIGNMENT),
+                    0,
+                    "{mode:?} {alignment}"
+                );
+                assert_eq!(p.0, base, "a fresh heap places it at offset 0");
+                heap.free(p).unwrap();
+                alignment <<= 1;
+            }
+            assert_eq!(heap.align(2 * limit, 64), Err(Error::HeapExhausted));
+            assert_eq!(
+                heap.align(MAX_BASE_ALIGNMENT << 1, 64),
+                Err(Error::HeapExhausted)
+            );
+            // With offset 0 taken, the largest alignment that still fits is
+            // half the limit, at offset limit / 2.
+            let _first = heap.malloc(16).unwrap();
+            assert_eq!(heap.align(limit, 64), Err(Error::HeapExhausted));
+            let half = heap.align(limit / 2, 64).unwrap();
+            assert_eq!(half.0 - base, limit / 2);
+        }
     }
 
     #[test]
@@ -1433,6 +1829,9 @@ mod tests {
         one.agree_base_congruence(bases);
         two.agree_base_congruence(bases);
         assert_eq!(one.base_congruence, two.base_congruence);
+        // Both bases are multiples of the base alignment, so the agreed
+        // limit is exactly it, whatever addresses the mappings got.
+        assert_eq!(one.base_congruence, one.base_alignment());
         let alignment = one.base_congruence.min(4096);
         let trace = |heap: &mut SymHeap| -> Vec<Result<usize>> {
             let base = heap.local_base() as usize;
@@ -1528,6 +1927,99 @@ mod tests {
             assert_eq!(theirs, record, "PE {me} vs PE {peer}");
         }
         println!("PE {me}/{n}: {SLOTS} allocator results identical on every PE: {record:x?}");
+        crate::init::barrier_all_oob().expect("barrier");
+        crate::init::finalize().expect("finalize");
+    }
+
+    /// Run under a PMIx DVM, one test per launch, in either heap mode
+    /// (export `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx` to every PE for the
+    /// UCX-allocated one), e.g. `prterun -np 3 <test binary> --ignored
+    /// --nocapture
+    /// symheap::tests::dvm_align_honors_every_power_of_two_up_to_the_base_alignment`.
+    ///
+    /// Asserts on every PE (#101, 1.3 §shmem_align): the heap base is a
+    /// multiple of `heap_base_alignment()`; on the fresh heap, every
+    /// power-of-two alignment up to it succeeds at offset 0 and twice it
+    /// is `HeapExhausted`; then, with a record table at offset 0, every
+    /// alignment from 16 up to the base alignment succeeds exactly when
+    /// the first-fit model says a block fits (`max(alignment, table) + 64
+    /// <= capacity`) and is aligned; and every PE's record of those
+    /// offsets (read over RMA) equals its own. Because the bases come from
+    /// separate processes, this is the ASLR case the issue hit (one
+    /// launch; the SOS `shmemalign` 50-launch loops are the statistical
+    /// evidence). It does not exercise the C API's implicit barrier.
+    #[test]
+    #[ignore = "requires a PMIx DVM"]
+    fn dvm_align_honors_every_power_of_two_up_to_the_base_alignment() {
+        const EXHAUSTED: u64 = u64::MAX;
+        const SLOTS: usize = 64;
+        const TABLE: usize = SLOTS * 8;
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        let base = heap_base().expect("heap base");
+        let capacity = heap_capacity().expect("heap capacity");
+        let limit = heap_base_alignment().expect("base alignment");
+        assert_eq!(limit, base_alignment_for(capacity));
+        assert_eq!(
+            base % limit as u64,
+            0,
+            "PE {me}: base {base:#x} limit {limit:#x}"
+        );
+        let off = |r: Result<SymPtr>| match r {
+            Ok(p) => p.offset_from(base).expect("offset") as u64,
+            Err(Error::HeapExhausted) => EXHAUSTED,
+            Err(error) => panic!("unexpected allocator error: {error}"),
+        };
+        let mut alignment = HEAP_ALIGNMENT;
+        while alignment <= limit {
+            let p = align(alignment, 64).expect("fresh-heap align up to the limit");
+            assert_eq!(off(Ok(p)), 0, "PE {me}: alignment {alignment:#x}");
+            free(p).unwrap();
+            alignment <<= 1;
+        }
+        assert_eq!(align(2 * limit, 64), Err(Error::HeapExhausted));
+        let table = malloc(TABLE).expect("record table");
+        assert_eq!(off(Ok(table)), 0);
+        let mut record = Vec::new();
+        let mut alignment = HEAP_ALIGNMENT;
+        while alignment <= limit {
+            let result = align(alignment, 64);
+            let fits = alignment.max(TABLE) + 64 <= capacity;
+            assert_eq!(result.is_ok(), fits, "PE {me}: alignment {alignment:#x}");
+            if let Ok(p) = result {
+                assert_eq!(
+                    p.as_addr() % alignment,
+                    0,
+                    "PE {me}: alignment {alignment:#x}"
+                );
+                free(p).unwrap();
+            }
+            record.push(off(result));
+            alignment <<= 1;
+        }
+        record.push(off(align(2 * limit, 64)));
+        assert!(record.len() <= SLOTS);
+        let local = malloc_local_ptr(table).expect("local table") as *mut u64;
+        for (i, value) in record.iter().enumerate() {
+            // SAFETY: `table` is a live TABLE-byte allocation, 16-aligned.
+            unsafe { local.add(i).write(*value) }
+        }
+        crate::init::barrier_all_oob().expect("barrier");
+        for peer in (0..n).filter(|&peer| peer != me) {
+            let mut bytes = vec![0u8; record.len() * 8];
+            crate::rma::getmem_into(peer, 0, &mut bytes).expect("getmem");
+            let theirs: Vec<u64> = bytes
+                .chunks_exact(8)
+                .map(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()))
+                .collect();
+            assert_eq!(theirs, record, "PE {me} vs PE {peer}");
+        }
+        println!(
+            "PE {me}/{n}: base {base:#x} is a multiple of {limit:#x}; {} aligned \
+             placements identical on every PE",
+            record.len()
+        );
         crate::init::barrier_all_oob().expect("barrier");
         crate::init::finalize().expect("finalize");
     }

@@ -439,8 +439,8 @@ pub fn init() -> Result<()> {
         "init: bootstrap complete, {} peer endpoints",
         peers.len()
     ));
-    // Allocator determinism input (see `crate::symheap`): every PE derives
-    // the same heap-base congruence from the same published bases.
+    // Allocator determinism input (see `crate::symheap`): every PE checks
+    // the same published bases against the capacity's base alignment.
     heap.agree_base_congruence(peers.values().map(|peer| peer.heap_base));
     // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
     // not for sharing across threads: the backend transport is deliberately

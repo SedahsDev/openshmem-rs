@@ -594,8 +594,13 @@ impl Transport for UcxTransport {
 
     /// Register the symmetric heap on the UCX context — the former
     /// `SymHeap::with_mode` body, now the backend's heap segment.
-    fn register_heap(&self, size: usize, mode: AllocMode) -> Result<Self::Heap> {
-        UcxHeap::with_mode(&self.context, size, mode)
+    fn register_heap(
+        &self,
+        size: usize,
+        mode: AllocMode,
+        base_alignment: usize,
+    ) -> Result<Self::Heap> {
+        UcxHeap::with_mode(&self.context, size, mode, base_alignment)
     }
 
     /// Register the executable's data segment in place: `ucp_mem_map`
@@ -1216,10 +1221,10 @@ pub struct UcxHeap {
     memh: ucx_sys::memh::MemHandle,
     /// The registered backing storage. `None` in [`AllocMode::Allocate`],
     /// where UCX allocated the segment and owns the pages. Never read: the
-    /// field exists to own (and keep at a stable address) the registered
-    /// memory until the heap drops, after `memh` unmaps it.
+    /// field exists to own the registered mapping until the heap drops,
+    /// after `memh` unmaps it.
     #[allow(dead_code)]
-    region: Option<Vec<crate::symheap::HeapUnit>>,
+    region: Option<crate::symheap::PrivateRegion>,
     alloc_mode: AllocMode,
     local_base: u64,
     packed_rkey: Vec<u8>,
@@ -1236,26 +1241,36 @@ impl HeapSegment for UcxHeap {
 }
 
 impl UcxHeap {
-    /// Create and register a heap of exactly `size` bytes (8-byte rounded
-    /// up) using the given allocation mode — the former
-    /// `SymHeap::with_mode` body, unchanged.
+    /// Create and register a heap of exactly `size` bytes (16-byte
+    /// rounded up) using the given allocation mode, with its local base at
+    /// a multiple of `base_alignment` (a power of two; see
+    /// [`crate::symheap::base_alignment_for`]).
     ///
     /// ## Modes
     ///
     /// - [`AllocMode::Private`] (the original behavior): the heap is a
-    ///   private `Vec` registered with UCX at its own address. RDMA
+    ///   private mapping ([`crate::symheap::PrivateRegion`], trimmed to an
+    ///   aligned base) registered with UCX at its own address. RDMA
     ///   transports reach it through the packed rkey.
     /// - [`AllocMode::Allocate`]: the segment is mapped with
     ///   `UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY` and a null
     ///   address, so UCX allocates the memory and hands the base back
     ///   through `MemHandle::query` (`field_mask = ADDRESS | LENGTH |
-    ///   MEM_TYPE`, set by ucx-rs's `query`). That UCX-returned base
-    ///   becomes `local_base()` — the local write pointer for direct
-    ///   table updates and the address peers address through
-    ///   `heap_base + offset`. On no-RDMA hosts UCX backs such segments
-    ///   with sysv/posix shared memory, which is what makes cross-process
-    ///   RMA work where a private `Vec` registration cannot.
-    pub fn with_mode(context: &Context, size: usize, mode: AllocMode) -> Result<Self> {
+    ///   MEM_TYPE`, set by ucx-rs's `query`). UCX picks the address, so the
+    ///   segment is `base_alignment` bytes longer than the heap and the
+    ///   heap starts at its first `base_alignment`-aligned address; that
+    ///   address becomes `local_base()` — the local write pointer for
+    ///   direct table updates and the address peers address through
+    ///   `heap_base + offset` (the rkey covers the whole segment). On
+    ///   no-RDMA hosts UCX backs such segments with sysv/posix shared
+    ///   memory, which is what makes cross-process RMA work where a
+    ///   private registration cannot.
+    pub fn with_mode(
+        context: &Context,
+        size: usize,
+        mode: AllocMode,
+        base_alignment: usize,
+    ) -> Result<Self> {
         use ucx_sys::memh;
         if size < crate::symheap::HEAP_ALIGNMENT {
             return Err(Error::Usage("symmetric heap is too small"));
@@ -1269,24 +1284,23 @@ impl UcxHeap {
             .ok_or(Error::Usage("symmetric heap size overflow"))?;
         let (memh, local_base, region) = match mode {
             AllocMode::Private => {
-                // HeapUnit (16-aligned) backing: a plain `Vec<u64>` base
-                // is only 8-aligned, which would break the 1.3
-                // "suitably aligned for any use" (`max_align_t`)
-                // contract for every allocation.
-                let mut region = vec![crate::symheap::HeapUnit([0; 2]); units];
-                let local_base = region.as_mut_ptr() as u64;
+                let region = crate::symheap::PrivateRegion::map(capacity, base_alignment)?;
+                let local_base = region.base() as u64;
                 let mut params = memh::MemMapParamsBuilder::new();
                 params
-                    .address(region.as_mut_ptr() as *mut std::ffi::c_void)
+                    .address(region.base().cast::<std::ffi::c_void>())
                     .length(capacity);
                 let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
                 (memh, local_base, Some(region))
             }
             AllocMode::Allocate => {
+                let segment_len = capacity
+                    .checked_add(base_alignment)
+                    .ok_or(Error::Usage("symmetric heap size overflow"))?;
                 let mut params = memh::MemMapParamsBuilder::new();
                 params
                     .address(std::ptr::null_mut())
-                    .length(capacity)
+                    .length(segment_len)
                     .flags(UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY);
                 let memh = memh::MemHandle::map(context, &mut params).map_err(Error::from)?;
                 // MemHandle::query sets field_mask = ADDRESS | LENGTH |
@@ -1299,25 +1313,24 @@ impl UcxHeap {
                         "UCX returned a null base for the allocated symmetric heap",
                     ));
                 }
-                // The allocator's offsets are multiples of HEAP_ALIGNMENT
-                // from this base, so the base itself must be
-                // max_align_t-aligned for the 1.3 alignment contract.
-                if base as usize % crate::symheap::HEAP_ALIGNMENT != 0 {
-                    return Err(Error::Internal(
-                        "UCX-allocated symmetric heap base is not max_align_t-aligned",
-                    ));
-                }
-                if attr.length() < capacity {
-                    return Err(Error::Internal(
-                        "UCX allocated less than the requested symmetric heap size",
-                    ));
-                }
                 if attr.mem_type() != ucx_sys::MemoryType::Host {
                     return Err(Error::Internal(
                         "UCX allocated the symmetric heap in non-host memory",
                     ));
                 }
-                (memh, base as u64, None)
+                // The heap starts at the segment's first aligned address;
+                // `segment_len` covers any padding before it, so this only
+                // fails if UCX mapped less than it was asked for.
+                let local_base = crate::symheap::aligned_base_within(
+                    base as usize,
+                    attr.length(),
+                    capacity,
+                    base_alignment,
+                )
+                .ok_or(Error::Internal(
+                    "UCX allocated less than the requested symmetric heap size",
+                ))?;
+                (memh, local_base as u64, None)
             }
         };
         let packed_rkey = memh::pack_rkey(context, &memh)
@@ -1870,7 +1883,11 @@ mod tests {
         static mut SEGMENT: [u64; 64] = [0; 64];
         let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
         let heap = transport
-            .register_heap(4096, AllocMode::Private)
+            .register_heap(
+                4096,
+                AllocMode::Private,
+                crate::symheap::base_alignment_for(4096),
+            )
             .expect("heap registration");
         let base = (&raw mut SEGMENT).cast::<u8>();
         // SAFETY: a static is mapped, writable memory for the whole

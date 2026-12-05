@@ -224,6 +224,20 @@ The audit fails on any of these:
   when load/store access is not available. `shmem_addr_accessible` and
   `shmem_ptr` are queries: a non-symmetric address or an out-of-range PE
   gives 0 / NULL, not an error.
+- **`shmem_align` / `shmemalign`** honor every power-of-two alignment up
+  to the heap's *base alignment* A: the heap size (`SMA_SYMMETRIC_SIZE`,
+  16-byte rounded) rounded up to a power of two, clamped to
+  [16 B, 1 GiB] (64 MiB for the default heap). Every PE's heap base is a
+  multiple of A in both heap modes, whatever address ASLR gave the
+  mapping (#101), so such a request fails only when no free range fits
+  it. An alignment above A returns NULL on every PE, on every launch: a
+  block at one common offset is aligned on every PE only when every base
+  is congruent modulo the alignment, which A is the guarantee for.
+  `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx` pays for this with A extra bytes of
+  UCX-allocated segment per PE (address space: the pages are populated on
+  first touch, unless UCX backs the segment with huge pages, which the
+  kernel reserves up front); the private heap trims its over-mapped
+  reservation and costs nothing beyond the heap itself.
 - **`shmem_barrier` / `shmem_barrier_all`** (and the implicit barrier of
   `shmem_malloc`/`shmem_free`/`shmem_realloc`/`shmem_align`) run the core's native active-set barrier
   (#75): quiet, then a dissemination barrier built from transport AMOs
@@ -508,7 +522,7 @@ Tag v1.4.0 and later target 1.4.
   `progress-thread` library hides progress bugs that only the default
   build hits. Run and
   flaky entries are conformance bugs, not missing routines, and each
-  names its issue (`shmemalign`: #101).
+  names its issue.
   A stage mismatch is only a NOTE, and a `link` entry that still fails
   to link for other symbols is not even that, so read the `LDFAIL` line
   when a slice lands. A malformed table row or list entry (duplicate
