@@ -1,0 +1,36 @@
+# sos_spec_example.tsv — per-test table for `SOS_SUITE=spec-example
+# tools/sos_tests.sh` (#58). Same format and rules as tools/sos_tests.tsv.
+#
+# One row per file under test/spec-example/ of Sandia OpenSHMEM (SOS) tag
+# v1.4.5, commit 1f89a0f04f1e303c09b3f482d1476adab1c21691 (tarball sha256
+# pinned in sos_tests.sh). No SOS 1.3.x release (the series test/unit comes
+# from) has a test/spec-example/ directory: SOS commit 68512de moved its
+# context tests and its shmemx team and wait/test tests there in 2019-11,
+# and v1.4.5 is the first release that ships it. sos_tests.sh refuses to
+# build anything unless this table lists exactly the files that directory
+# holds and every file's sha256 matches.
+#
+# Every file was read in full (inspection notes: the #58 part-1 PR body); the
+# git blob id of each extracted file also matched the GitHub contents API at
+# the tag. None uses only the OpenSHMEM 1.3 API, so every row is out of scope
+# (§Language Bindings and Conformance; OpenSHMEM 1.4+ features and shmemx
+# extensions are not part of a 1.3 claim): verified, never built or run. The
+# 1.3 specification's own example programs run in tools/spec_examples.sh.
+#
+# file                              sha256                                                            scope reason
+Makefile.am                         8251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b  out  SOS automake build script: inspected (check_PROGRAMS, HAVE_OPENMP, SHMEMX_TESTS), never run
+shmem_ctx.c                         605ca051ca55a7558ce64c2668860d963600fe23569e0381869df991976cc662  out  shmem_init_thread(SHMEM_THREAD_MULTIPLE) + shmem_ctx_create/destroy + shmem_ctx_long_atomic_fetch_inc under OpenMP (thread levels, contexts and the atomic_* names are OpenSHMEM 1.4)
+shmem_ctx_pipelined_reduce.c        cddff8d53994064b9bf4ff21fff1dc6fe80d8a1e44dc52e4997eb340c966da40  out  shmem_ctx_create + shmem_ctx_int_put_nbi + shmem_ctx_quiet + shmem_sync_all (contexts and shmem_sync_all are OpenSHMEM 1.4)
+shmemx_team_alltoall.c              e1ef11ae636f44136fbbbe7666e98a146c7cecc9008a55c59c54662369d6a08a  out  shmemx.h teams: shmemx_team_sync + shmemx_int64_alltoall on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)
+shmemx_team_alltoalls.c             a8cec900ca875760975e3a41c2e9d850230f532e5a76e28dc8a853d00d586076  out  shmemx.h teams: shmemx_team_sync + shmemx_int64_alltoalls on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)
+shmemx_team_broadcast.c             ac76b656454311ec5e4651706cc3a125b130d434dec8ff860a88f17ecbfe4270  out  shmemx.h teams: shmemx_long_broadcast on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)
+shmemx_team_collect.c               e2dada00ebf41e691f67076d8f38e54c6e3696356b519df38f770ceb222fc06f  out  shmemx.h teams: shmemx_team_sync + shmemx_int_collect on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)
+shmemx_team_split_strided.c         ad9dfd0cd7e714c3f61caae17d0e36543bd42014e23403077cbb7b7634abc9ee  out  shmemx.h teams: shmemx_team_split_strided + shmemx_team_n_pes/my_pe (teams are OpenSHMEM 1.5)
+shmemx_team_sync.c                  b1e1ecdbd912fdd2700601d623beb7879d9d695fdcd43a88d62d85bdb93cac2e  out  shmemx.h teams: shmemx_team_split_strided + shmemx_sync + shmemx_team_translate_pe (teams are OpenSHMEM 1.5)
+shmemx_team_translate.c             f070f619a119084b8c8e30de663f2ce411f4a4b6d6a99b3bc24044f22bcd317c  out  shmemx.h teams: shmemx_team_split_strided + shmemx_team_translate_pe (teams are OpenSHMEM 1.5)
+shmemx_test_any.c                   e02413f606e40e138cdbbe09aac1a245e7ea96e2ca72f69cf0a18740fe0a8259  out  shmemx_int_test_any (OpenSHMEM 1.5) + shmem_calloc + shmem_int_atomic_set (OpenSHMEM 1.4)
+shmemx_test_some.c                  61524a3d64dd8f4c64ad9db9b0375afd0a14864c21e61d963c75e64aedcc7c5d  out  shmemx_int_test_some (OpenSHMEM 1.5) + shmem_calloc + shmem_int_atomic_set (OpenSHMEM 1.4)
+shmemx_wait_until_all.c             451147d673eb2a530fe770bffcc715fec3c7078ccff597ed7fbc31605e735ae7  out  shmemx_int_wait_until_all (OpenSHMEM 1.5) + shmem_calloc + shmem_int_atomic_set (OpenSHMEM 1.4)
+shmemx_wait_until_any.c             b5d2d4e9189fa980a419e04c72b7e99f876ef619f6c6600d775cd18ed4aac76e  out  shmemx_int_wait_until_any (OpenSHMEM 1.5) + shmem_calloc + shmem_int_atomic_set (OpenSHMEM 1.4)
+shmemx_wait_until_any_vector.c      671fcdeb7c7e4a044c03799f296bb5fecee81978236724a37df0971aca2cdd4f  out  shmemx_int_wait_until_any_vector (OpenSHMEM 1.5) + shmem_calloc + shmem_int_atomic_set (OpenSHMEM 1.4)
+shmemx_wait_until_some.c            d2ed2f987e76fb3e78e167cc4c995b673d313bd65fd0d2206f6e528ab8327676  out  shmemx_int_wait_until_some (OpenSHMEM 1.5) + shmem_calloc + shmem_int_atomic_set (OpenSHMEM 1.4)

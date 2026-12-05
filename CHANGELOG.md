@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Conformance evidence matrix, part 1 (#58).**
+  `openshmem-c/tools/conformance_run.sh` runs the symbol audit,
+  `spec_examples.sh`, both SOS suites and `dvm_smoke.sh` at np 2/3/4 for
+  the default build on UCX's default transports (C1), the
+  `progress-thread` build on `UCX_TLS=tcp,self` (C2) and, recorded but not
+  gated, the default build on `UCX_TLS=tcp,self` (N1), plus the libfabric
+  `tcp;ofi_rxm` build and smoke (L1), with `progress_matrix.sh` as N1's
+  passive-progress evidence. It checks that every test binary
+  links the library of its configuration, and writes TSV/JSON/markdown
+  results to `docs/conformance/<sha>.*` (`tools/conformance_report.py`).
+  `sos_tests.sh` gains `SOS_SUITE=spec-example`. That suite is SOS
+  `test/spec-example/` at v1.4.5, the first release that has the directory
+  (no 1.3.x release does). The archive is sha256- and commit-pinned like
+  v1.3.5. All 16 files are inspected and listed in
+  `tools/sos_spec_example.tsv`, and all are out of scope for 1.3 (1.4
+  contexts, 1.5 teams and multi-element wait/test). `TABLE` overrides the table.
+  `tools/sos_tests_negative.sh` checks the harness's refusal and verdict
+  rules for both suites.
 - **Deprecated cache-management no-ops (#109, 1.3 §Cache Management).**
   The C API exports `shmem_set_cache_inv`, `shmem_set_cache_line_inv`,
   `shmem_clear_cache_inv`, `shmem_clear_cache_line_inv`,

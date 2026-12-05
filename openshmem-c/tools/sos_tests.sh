@@ -1,24 +1,37 @@
 #!/usr/bin/env bash
-# sos_tests.sh — build the Sandia OpenSHMEM (SOS) 1.3-era C unit tests with
-# oshcc, run them on a PRRTE launch and compare the outcome with
-# spec/expected-fail-sos.txt (local conformance gate, #83; second evidence leg
-# of #58 next to tools/spec_examples.sh).
+# sos_tests.sh — build the Sandia OpenSHMEM (SOS) C tests with oshcc, run them
+# on a PRRTE launch and compare the outcome with an expected-fail list (local
+# conformance gate, #83; second evidence leg of #58 next to
+# tools/spec_examples.sh).
 #
-# Usage: openshmem-c/tools/sos_tests.sh [np ...]     (default: 2 3 4)
+# Usage: [SOS_SUITE=unit|spec-example] openshmem-c/tools/sos_tests.sh [np ...]
+#        (default suite: unit; default nps: 2 3 4)
 #
-# Source: SOS tag v1.3.5 (commit 8dd35dc, 2018-01-31), the newest release of
-# the SOS 1.3.x series, which implements OpenSHMEM 1.3; SOS 1.4.0 onwards
-# targets OpenSHMEM 1.4 (contexts, thread levels, 1.4 routines in otherwise
-# 1.3-shaped tests). The GitHub tag archive is downloaded once into $SOS_CACHE
-# (default ~/.cache/openshmem-rs/sos-v1.3.5) and its sha256 is verified on
-# EVERY run, as is the commit id git-archive embedded in it; a mismatch stops
-# the run before anything is extracted (exit 2). Nothing in the tarball is
-# executed: SOS's autogen.sh/configure/make are never run. Only the files under
-# test/unit/ that tools/sos_tests.tsv lists are extracted, each one's sha256
-# must match the table (the bytes that were read and inspected), and the table
-# must list exactly the files test/unit/ holds, or nothing is built (exit 2).
+# Suites (SOS_SUITE), each with its own pinned archive, table and list:
+#   unit          test/unit/ of SOS tag v1.3.5 (commit 8dd35dc, 2018-01-31),
+#                 the newest release of the SOS 1.3.x series, which implements
+#                 OpenSHMEM 1.3; SOS 1.4.0 onwards targets OpenSHMEM 1.4
+#                 (contexts, thread levels, 1.4 routines in otherwise
+#                 1.3-shaped tests). Table tools/sos_tests.tsv, list
+#                 spec/expected-fail-sos.txt.
+#   spec-example  test/spec-example/ of SOS tag v1.4.5 (commit 1f89a0f,
+#                 2020-02-24). No 1.3.x release has that directory: SOS
+#                 created it (commit 68512de, 2019-11) from its 1.4 context
+#                 tests and its shmemx team and wait/test tests, and v1.4.5
+#                 is the first release that ships it. Table
+#                 tools/sos_spec_example.tsv, list
+#                 spec/expected-fail-sos-spec-example.txt. (The 1.3
+#                 specification's own examples run in tools/spec_examples.sh.)
+# The suite's GitHub tag archive is downloaded once into $SOS_CACHE (default
+# ~/.cache/openshmem-rs/sos-<tag>) and its sha256 is verified on EVERY run, as
+# is the commit id git-archive embedded in it; a mismatch stops the run before
+# anything is extracted (exit 2). Nothing in the tarball is executed: SOS's
+# autogen.sh/configure/make are never run. Only the files under the suite's
+# directory that its table lists are extracted, each one's sha256 must match
+# the table (the bytes that were read and inspected), and the table must list
+# exactly the files that directory holds, or nothing is built (exit 2).
 #
-# Per in-scope test (tools/sos_tests.tsv gives its PE-count rule, timeout,
+# Per in-scope test (the suite's table gives its PE-count rule, timeout,
 # expected job status and failure pattern):
 #   1. compile with `oshcc -O2 -c` in the compiler's default C dialect (which
 #      must be C11 or later, or the c11_test_* programs compile to no-ops and
@@ -54,25 +67,46 @@
 # Out-of-scope rows (C++, Fortran, shmemx extensions, 1.4+ features,
 # non-conforming usage) are sha256-verified but never extracted for building.
 #
-# Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE lib
-# dir FIRST so its libpmix wins), OSHMEM_LIBDIR (oshcc's library dir, e.g. the
-# libfabric target), SOS_CACHE, SOS_TARBALL (use this already-downloaded file;
-# it is verified like the cached one), OUT (work dir, default
-# $TMPDIR/oshmem-c-sos-tests), EXPECTED_FAIL (alternative list), FLAKY_RUNS,
-# ONLY (a space-separated subset of test names to build and run; verdicts are
-# then limited to those tests).
+# Environment: SOS_SUITE, OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the
+# PRRTE lib dir FIRST so its libpmix wins), OSHMEM_LIBDIR (oshcc's library dir,
+# e.g. the libfabric target), SOS_CACHE, SOS_TARBALL (use this
+# already-downloaded file; it is verified like the cached one), OUT (work dir,
+# default $TMPDIR/oshmem-c-sos-tests, with a -spec-example suffix for that
+# suite), TABLE and EXPECTED_FAIL (alternative table / list, e.g. for the
+# harness's negative checks, tools/sos_tests_negative.sh), FLAKY_RUNS, ONLY (a
+# space-separated subset of test names to build and run; verdicts are then
+# limited to those tests).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-tag=v1.3.5
-commit=8dd35dc5f101652df88e1a15fbd6c326b032c31c
+suite=${SOS_SUITE:-unit}
+case $suite in
+    unit)
+        tag=v1.3.5
+        commit=8dd35dc5f101652df88e1a15fbd6c326b032c31c
+        tar_sha256=d116c60f57d24efd8a5a0f9acd481dbac6838bb73365a3462835b6d2191daa77
+        table_default=$here/tools/sos_tests.tsv
+        xfail_default=$here/spec/expected-fail-sos.txt
+        out_default=${TMPDIR:-/tmp}/oshmem-c-sos-tests ;;
+    spec-example)
+        tag=v1.4.5
+        commit=1f89a0f04f1e303c09b3f482d1476adab1c21691
+        tar_sha256=f30b5740e10b3758e5fc5ef081270f213e90f7e09567752be97287676d2b5fd6
+        table_default=$here/tools/sos_spec_example.tsv
+        xfail_default=$here/spec/expected-fail-sos-spec-example.txt
+        out_default=${TMPDIR:-/tmp}/oshmem-c-sos-tests-spec-example ;;
+    *)
+        echo "FAIL: SOS_SUITE='$suite' (want unit or spec-example)"; exit 2 ;;
+esac
+dir=test/$suite
 url=https://github.com/Sandia-OpenSHMEM/SOS/archive/refs/tags/$tag.tar.gz
-tar_sha256=d116c60f57d24efd8a5a0f9acd481dbac6838bb73365a3462835b6d2191daa77
-prefix=SOS-${tag#v}/test/unit
-table=$here/tools/sos_tests.tsv
-xfail_file=${EXPECTED_FAIL:-$here/spec/expected-fail-sos.txt}
+prefix=SOS-${tag#v}/$dir
+table=${TABLE:-$table_default}
+tname=$(basename "$table")
+xfail_file=${EXPECTED_FAIL:-$xfail_default}
+xname=$(basename "$xfail_file")
 cache=${SOS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/openshmem-rs/sos-$tag}
-out=${OUT:-${TMPDIR:-/tmp}/oshmem-c-sos-tests}
+out=${OUT:-$out_default}
 noise_re="endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out"
 nps=("$@")
 [ ${#nps[@]} -gt 0 ] || nps=(2 3 4)
@@ -107,7 +141,7 @@ id=$(gzip -dc "$tarball" | git get-tar-commit-id 2>/dev/null)
 if [ "$id" != "$commit" ]; then
     echo "FAIL: $tarball was archived from commit '${id:-?}', not $commit"; exit 2
 fi
-echo "sos: $tag @ ${commit:0:7} ($tarball, sha256 verified)"
+echo "sos: $tag @ ${commit:0:7} $dir ($tarball, sha256 verified)"
 
 # --------------------------------------------------------------- the table
 names=() files=() rules=() timeouts=() rcs=() fres=()
@@ -115,17 +149,17 @@ declare -A in_table sum_of scope
 while read -r file sum rule rest; do
     case $file in ''|'#'*) continue ;; esac
     if [ -n "${in_table[$file]:-}" ]; then
-        echo "FAIL: tools/sos_tests.tsv lists $file twice"; exit 2
+        echo "FAIL: $tname lists $file twice"; exit 2
     fi
     in_table[$file]=1 sum_of[$file]=$sum
     if [ "$rule" = out ]; then
-        [ -n "$rest" ] || { echo "FAIL: tools/sos_tests.tsv out-of-scope row $file gives no reason"; exit 2; }
+        [ -n "$rest" ] || { echo "FAIL: $tname out-of-scope row $file gives no reason"; exit 2; }
         scope[$file]=out
         continue
     fi
     read -r tmo rc fre _ <<< "$rest"
     if ! [[ $rule =~ ^[1-9][0-9]*\+?$ && $tmo =~ ^[1-9][0-9]*$ && $rc =~ ^[0-9]+$ && -n $fre ]]; then
-        echo "FAIL: tools/sos_tests.tsv row $file: want <nps N or N+> <timeout s> <rc> <fail_re or ->, got '$rule $rest'"
+        echo "FAIL: $tname row $file: want <nps N or N+> <timeout s> <rc> <fail_re or ->, got '$rule $rest'"
         exit 2
     fi
     case $file in *.c) ;; *) echo "FAIL: in-scope row $file is not a C file"; exit 2 ;; esac
@@ -134,11 +168,11 @@ while read -r file sum rule rest; do
     rcs+=("$rc") fres+=("$fre")
 done < "$table"
 
-# The table must cover exactly the files test/unit/ holds at the pinned commit.
+# The table must cover exactly the files $dir/ holds at the pinned commit.
 sos_files=$(tar -tzf "$tarball" "$prefix/" 2>/dev/null | sed -n "s|^$prefix/||p" | grep -v '/' | grep -v '^$' | sort)
 table_files=$(printf '%s\n' "${!in_table[@]}" | sort)
 if [ "$sos_files" != "$table_files" ]; then
-    echo "FAIL: tools/sos_tests.tsv does not list exactly the files in test/unit/:"
+    echo "FAIL: $tname does not list exactly the files in $dir/:"
     diff <(echo "$sos_files") <(echo "$table_files")
     exit 2
 fi
@@ -150,17 +184,17 @@ rm -rf "${out:?}/extract/"*
 members=()
 for f in "${!in_table[@]}"; do members+=("$prefix/$f"); done
 tar -xzf "$tarball" -C "$out/extract" --no-same-owner --no-same-permissions "${members[@]}" || {
-    echo "FAIL: cannot extract test/unit from $tarball"; exit 2; }
+    echo "FAIL: cannot extract $dir from $tarball"; exit 2; }
 for f in "${!in_table[@]}"; do
     got=$(sha256sum "$out/extract/$prefix/$f" | cut -d' ' -f1)
     if [ "$got" != "${sum_of[$f]}" ]; then
-        echo "FAIL: test/unit/$f sha256 $got does not match the inspected ${sum_of[$f]}; refusing to build"
+        echo "FAIL: $dir/$f sha256 $got does not match the inspected ${sum_of[$f]}; refusing to build"
         exit 2
     fi
     [ "${scope[$f]}" = in ] && cp "$out/extract/$prefix/$f" "$out/src/$f"
 done
 nout=$(printf '%s\n' "${scope[@]}" | grep -c '^out$')
-echo "verified ${#in_table[@]} test/unit files against tools/sos_tests.tsv: ${#names[@]} in scope, $nout out of scope"
+echo "verified ${#in_table[@]} $dir files against $tname: ${#names[@]} in scope, $nout out of scope"
 
 # The c11_test_* programs are empty unless the default dialect is C11+.
 stdc=$("$here/bin/oshcc" -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define __STDC_VERSION__ \([0-9]*\)L$/\1/p')
@@ -175,13 +209,13 @@ declare -A xstage xreason
 while read -r name stage reason; do
     case $name in ''|'#'*) continue ;; esac
     if [ -n "${xstage[$name]:-}" ]; then
-        echo "FAIL: $xfail_file lists '$name' twice"; exit 2
+        echo "FAIL: $xname lists '$name' twice"; exit 2
     fi
     case $stage in
         compile|link|run|flaky) ;;
-        *) echo "FAIL: $xfail_file entry '$name' has stage '$stage' (want compile, link, run or flaky)"; exit 2 ;;
+        *) echo "FAIL: $xname entry '$name' has stage '$stage' (want compile, link, run or flaky)"; exit 2 ;;
     esac
-    [ -n "$reason" ] || { echo "FAIL: $xfail_file entry '$name' gives no reason"; exit 2; }
+    [ -n "$reason" ] || { echo "FAIL: $xname entry '$name' gives no reason"; exit 2; }
     xstage[$name]=$stage
     xreason[$name]=$reason   # only whole-line comments: reasons cite "#NN"
 done < "$xfail_file"
@@ -189,14 +223,14 @@ done < "$xfail_file"
 fail=0
 for name in "${!xstage[@]}"; do
     if [ "${scope[$name.c]:-}" != in ]; then
-        echo "FAIL: expected-fail-sos.txt lists '$name', which is not an in-scope SOS test"
+        echo "FAIL: $xname lists '$name', which is not an in-scope SOS $suite test"
         fail=1
     fi
 done
 if [ -n "$only" ]; then
     for name in $only; do
         if [ "${scope[$name.c]:-}" != in ]; then
-            echo "FAIL: ONLY names '$name', which is not an in-scope SOS test"; exit 2
+            echo "FAIL: ONLY names '$name', which is not an in-scope SOS $suite test"; exit 2
         fi
     done
 fi
@@ -304,7 +338,7 @@ for name in "${names[@]}"; do
             printf '%-7s %s\n' pass "$name" ;;
         pass/listed)
             fail=1
-            printf '%-7s %s  <- listed in expected-fail-sos.txt but passes: delete the entry\n' STALE "$name" ;;
+            printf '%-7s %s  <- listed in %s but passes: delete the entry\n' STALE "$name" "$xname" ;;
         fail/)
             fail=1
             printf '%-7s %s  <- %s failure, not listed: %s\n' FAIL "$name" "${stage[$name]}" "${detail[$name]}" ;;
@@ -321,6 +355,6 @@ for name in "${names[@]}"; do
     esac
 done
 echo
-echo "$npass/$nsel pass, $nxfail expected-fail, $nskip skipped, $nout out of scope (SOS $tag; np ${nps[*]}; logs in $out)"
+echo "$npass/$nsel pass, $nxfail expected-fail, $nskip skipped, $nout out of scope (SOS $tag $dir; np ${nps[*]}; logs in $out)"
 [ "$fail" -eq 0 ] && echo "sos_tests: OK" || echo "sos_tests: FAIL"
 exit "$fail"

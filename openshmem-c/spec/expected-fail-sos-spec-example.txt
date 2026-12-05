@@ -1,0 +1,9 @@
+# In-scope Sandia OpenSHMEM v1.4.5 test/spec-example C tests
+# (tools/sos_spec_example.tsv) that do not pass yet, for
+# `SOS_SUITE=spec-example tools/sos_tests.sh`. Same format and discipline as
+# spec/expected-fail-sos.txt: <test> <stage> <reason>, stage = compile | link
+# | run | flaky; a listed test that passes (stale), an unlisted failure, or a
+# listed name that is not an in-scope test FAILS the run.
+#
+# Empty: every file in that directory is out of scope for a 1.3 claim (see the
+# table), so no test is built and none can fail.
