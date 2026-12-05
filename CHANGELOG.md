@@ -493,6 +493,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`shmem_align` no longer depends on ASLR (#101, 1.3 §shmem_align).**
+  Every PE's symmetric-heap base is now a multiple of the heap's base
+  alignment `symheap::base_alignment_for(capacity)` (the capacity rounded
+  up to a power of two, clamped to 16 B .. `MAX_BASE_ALIGNMENT` = 1 GiB;
+  64 MiB for the default heap), so `shmem_align` honors every
+  power-of-two alignment up to it whenever a free range fits, and returns
+  NULL on every PE and every launch above it. The private heap is a new
+  `PrivateRegion` (over-mapped `PROT_NONE` reservation trimmed to an
+  aligned base, replacing the `HeapUnit` `Vec`; pages now zero-fill on
+  first touch); the UCX-allocated heap asks UCX for base-alignment more
+  bytes and starts at the segment's first aligned address (crate-internal
+  `Transport::register_heap` takes the base alignment). New public
+  `symheap::{base_alignment_for, heap_base_alignment, MAX_BASE_ALIGNMENT}`. SOS `shmemalign` passes 50/50
+  launches at np 2/3/4 (its flaky entry is deleted); `examples/realloc_align.c`
+  checks every alignment up to the base alignment and NULL above it.
 - **Zero-length calls with NULL buffers (#108, 1.3 Annex C: "len is 0,
   pointer is NULL: supported").** `addr::resolve` accepts a zero-length
   range at any address: inside a symmetric region it resolves as before,

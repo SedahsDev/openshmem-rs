@@ -56,9 +56,10 @@ fn realloc_impl(routine: &str, ptr: *mut c_void, size: usize) -> *mut c_void {
 /// §shmem_align: a block of at least `size` bytes whose address is a
 /// multiple of `alignment`, then the implicit barrier. A zero `size`
 /// yields NULL, as `shmem_malloc(0)` does. `alignment` must be a power of
-/// two (fatal otherwise); an alignment the job's heap bases cannot all
-/// honor at one common offset is exhaustion (NULL on every PE) — see
-/// `SymHeap::align` in the core.
+/// two (fatal otherwise); an alignment above the heap's base alignment
+/// (`shmem::symheap::base_alignment_for` of the capacity, at most 1 GiB),
+/// which every PE's heap base is a multiple of, is exhaustion (NULL on
+/// every PE, #101) — see `SymHeap::align` in the core.
 fn align_impl(routine: &str, alignment: usize, size: usize) -> *mut c_void {
     let ptr = if size == 0 {
         std::ptr::null_mut()

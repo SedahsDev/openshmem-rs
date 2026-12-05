@@ -320,13 +320,12 @@ pub struct FiHeap {
     #[allow(dead_code)]
     mr: libfabric_rs::Mr<'static>,
     /// The registered backing storage. Never read directly: the field
-    /// owns (and keeps at a stable address) the registered memory until
-    /// after `mr` deregisters it. [`crate::symheap::HeapUnit`] (16-byte
-    /// aligned) backing, so the base is `max_align_t`-aligned (1.3
-    /// `shmem_malloc` alignment contract; a `Vec<u64>` is only
-    /// 8-aligned).
+    /// owns the registered mapping until after `mr` deregisters it. A
+    /// [`crate::symheap::PrivateRegion`], so the base is a multiple of the
+    /// heap's base alignment (and so `max_align_t`-aligned, the 1.3
+    /// `shmem_malloc` alignment contract).
     #[allow(dead_code)]
-    region: Vec<crate::symheap::HeapUnit>,
+    region: crate::symheap::PrivateRegion,
     local_base: u64,
     /// The job-wide key (retained as the segment's own record of what
     /// it registered; the bootstrap reads it through
@@ -902,15 +901,22 @@ impl Transport for FiTransport {
 
     /// Register this PE's symmetric heap: a private region (libfabric
     /// has no `UCP_MEM_MAP_ALLOCATE`-style symmetric mapping —
-    /// [`AllocMode::Allocate`] is refused with a clear usage error)
-    /// registered with the job-wide [`HEAP_MR_KEY`] and full access
-    /// set (local READ|WRITE, remote READ|WRITE — the fabtests shape).
+    /// [`AllocMode::Allocate`] is refused with a clear usage error),
+    /// mapped at a multiple of `base_alignment`
+    /// ([`crate::symheap::PrivateRegion`]) and registered with the
+    /// job-wide [`HEAP_MR_KEY`] and full access set (local READ|WRITE,
+    /// remote READ|WRITE — the fabtests shape).
     ///
     /// ONE heap per transport: the bootstrap blob (if already built)
     /// carries the registered heap's key/base, so a re-registration
     /// after that is refused with a usage error instead of stranding
     /// the first heap's record in peers' blobs.
-    fn register_heap(&self, size: usize, mode: AllocMode) -> Result<Self::Heap> {
+    fn register_heap(
+        &self,
+        size: usize,
+        mode: AllocMode,
+        base_alignment: usize,
+    ) -> Result<Self::Heap> {
         if self.packed.get().is_some() {
             return Err(Error::Usage(
                 "the libfabric backend builds its bootstrap blob once; \
@@ -934,17 +940,13 @@ impl Transport for FiTransport {
         let capacity = units
             .checked_mul(crate::symheap::HEAP_ALIGNMENT)
             .ok_or(Error::Usage("symmetric heap size overflow"))?;
-        let region = vec![crate::symheap::HeapUnit([0; 2]); units];
-        // The `HeapUnit` backing guarantees a 16-aligned base (Rust
-        // aligns `Vec<T>` to `align_of::<T>`); the assert documents the
-        // 1.3 `shmem_malloc` alignment contract's premise.
-        debug_assert_eq!(region.as_ptr() as usize % crate::symheap::HEAP_ALIGNMENT, 0);
-        // SAFETY: the slice covers exactly the initialized `region`
-        // allocation (capacity bytes) for the lifetime of the heap —
-        // the `Mr` and the `Vec` live together in `FiHeap` (`mr`
-        // declared first, so it deregisters before the region frees).
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(region.as_ptr().cast::<u8>(), capacity) };
+        let region = crate::symheap::PrivateRegion::map(capacity, base_alignment)?;
+        // SAFETY: the slice covers the first `capacity` bytes of the
+        // `region` mapping (at least `capacity` bytes, readable, writable
+        // and zero-initialized) for the lifetime of the heap — the `Mr`
+        // and the region live together in `FiHeap` (`mr` declared first,
+        // so it deregisters before the region unmaps).
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(region.base(), capacity) };
         let attr = MrAttr::new(
             MrAccess::READ | MrAccess::WRITE | MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE,
         )
@@ -962,7 +964,7 @@ impl Transport for FiTransport {
                  an mr_mode-0 provider (tcp;ofi_rxm is the probed default)",
             ));
         }
-        let base = region.as_ptr() as u64;
+        let base = region.base() as u64;
         *self.heap.borrow_mut() = Some(HeapRecord { key, base });
         Ok(FiHeap {
             mr,
@@ -1682,7 +1684,11 @@ mod tests {
     fn loopback(heap_size: usize) -> Loopback {
         let transport = FiTransport::new(1).expect("libfabric stack");
         let heap = transport
-            .register_heap(heap_size, AllocMode::Private)
+            .register_heap(
+                heap_size,
+                AllocMode::Private,
+                crate::symheap::base_alignment_for(heap_size),
+            )
             .expect("heap registration");
         let blob = transport.packed_address().expect("blob").to_vec();
         let descriptor = heap.packed_descriptor().to_vec();
@@ -2013,7 +2019,11 @@ mod tests {
         let transport = FiTransport::new(1).expect("libfabric stack");
         // `FiHeap` is not `Debug` (it embeds the raw `Mr` handle), so
         // the refusal is matched by hand instead of `expect_err`.
-        let error = match transport.register_heap(4096, AllocMode::Allocate) {
+        let error = match transport.register_heap(
+            4096,
+            AllocMode::Allocate,
+            crate::symheap::base_alignment_for(4096),
+        ) {
             Err(error) => error,
             Ok(_) => panic!("Allocate mode must be refused"),
         };
