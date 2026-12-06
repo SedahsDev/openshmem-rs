@@ -1,0 +1,7978 @@
+{
+ "configs": {
+  "C1": {
+   "build": "default",
+   "gated": true,
+   "role": "claim",
+   "suites": {
+    "smoke": {
+     "libdir": "<repo>/target/release",
+     "linkage": "23/23",
+     "result": "OK",
+     "summary": "23/23 pass",
+     "tests": {
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "amo_matrix": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "deprecated": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "finalize_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=3   noise=0   waiting=1",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=2",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=3",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "implicit_finalize": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "locks": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nbi_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress_self_amo": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ptr_accessible": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "realloc_align": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions_ext": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ring_putmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "static_data": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "typed_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_serves_peers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_length": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "sos_spec_example": {
+     "libdir": "<repo>/target/release",
+     "linkage": "0/0",
+     "result": "OK",
+     "summary": "0/0 pass, 0 expected-fail, 0 skipped, 16 out of scope",
+     "tests": {}
+    },
+    "sos_unit": {
+     "libdir": "<repo>/target/release",
+     "linkage": "66/66",
+     "result": "OK",
+     "summary": "66/66 pass, 0 expected-fail, 0 skipped, 25 out of scope",
+     "tests": {
+      "accessible_ping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "alltoalls": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "atomic_inc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "bcast": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "big_reduction": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "broadcast_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_add": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_fetch": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_g": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_get": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_inc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_p": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "circular_shift": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collect": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collect_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "cswap": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "fcollect64": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get_g": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get_nbi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ipgm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput-iget": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput128": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput32": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput64": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_double": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_float": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_long": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_longdouble": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_longlong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_short": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "max_reduction": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "micro_unit_shmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np4",
+         "result": "SKIP"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nop_collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ns": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pingpong-short": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "put1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "put_nbi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reduce_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "repeated_barriers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "rma_coverage": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "self_collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "set_fetch": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "set_lock": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmalloc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_info": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmemalign": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shrealloc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "sping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np4",
+         "result": "SKIP"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "swap1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "swapm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "test_lock": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "test_lock_cswap": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "to_all": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "waituntil": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_comm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "spec_examples": {
+     "libdir": "<repo>/target/release",
+     "linkage": "25/25",
+     "result": "OK",
+     "summary": "25/26 pass, 0 expected-fail, 1 ignored, 0 skipped",
+     "tests": {
+      "hello-openshmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_add_example": {
+       "detail": "(spec example bug: `old = shmem_add(...)` assigns the void result (\u00a7shmem_add returns void))",
+       "runs": [],
+       "verdict": "ignored"
+      },
+      "shmem_alltoall_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_alltoalls_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_barrier_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np even)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_barrierall_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_broadcast_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_collect_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_cswap_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_fadd_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_fence_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "(needs np 3+)",
+         "np": "np2",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_finalize_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_finc_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_g_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_global_exit_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_inc_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_iput_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_lock_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_mype_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_npes_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_p_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_ptr_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_put_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_quiet_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "(needs np 3+)",
+         "np": "np2",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_swap_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "writing_shmem_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "symbols": {
+     "libdir": "<repo>/target/release",
+     "linkage": "0/0",
+     "result": "OK",
+     "summary": "226/226 implemented",
+     "tests": {
+      "symbol_audit": {
+       "detail": "226/226 implemented (v1.3)",
+       "runs": [],
+       "verdict": "pass"
+      }
+     }
+    }
+   },
+   "transport": "UCX, UCX_TLS unset (sm/cma on one host)"
+  },
+  "C2": {
+   "build": "progress-thread",
+   "gated": true,
+   "role": "claim",
+   "suites": {
+    "smoke": {
+     "libdir": "<repo>/target/conformance-progress-thread/release",
+     "linkage": "23/23",
+     "result": "OK",
+     "summary": "23/23 pass",
+     "tests": {
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "amo_matrix": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "deprecated": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "finalize_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=3   noise=0   waiting=1",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=2",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=3",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "implicit_finalize": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "locks": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nbi_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress_self_amo": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ptr_accessible": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "realloc_align": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions_ext": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ring_putmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "static_data": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "typed_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_serves_peers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_length": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "sos_spec_example": {
+     "libdir": "<repo>/target/conformance-progress-thread/release",
+     "linkage": "0/0",
+     "result": "OK",
+     "summary": "0/0 pass, 0 expected-fail, 0 skipped, 16 out of scope",
+     "tests": {}
+    },
+    "sos_unit": {
+     "libdir": "<repo>/target/conformance-progress-thread/release",
+     "linkage": "66/66",
+     "result": "OK",
+     "summary": "66/66 pass, 0 expected-fail, 0 skipped, 25 out of scope",
+     "tests": {
+      "accessible_ping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "alltoalls": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "atomic_inc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "bcast": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "big_reduction": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "broadcast_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_add": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_fetch": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_g": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_get": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_inc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_p": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "circular_shift": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collect": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collect_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "cswap": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "fcollect64": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get_g": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get_nbi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ipgm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput-iget": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput128": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput32": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput64": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_double": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_float": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_long": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_longdouble": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_longlong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_short": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "max_reduction": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "micro_unit_shmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np4",
+         "result": "SKIP"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nop_collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ns": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pingpong-short": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "put1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "put_nbi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reduce_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "repeated_barriers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "rma_coverage": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "self_collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "set_fetch": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "set_lock": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmalloc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_info": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmemalign": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shrealloc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "sping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np4",
+         "result": "SKIP"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "swap1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "swapm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "test_lock": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "test_lock_cswap": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "to_all": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "waituntil": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_comm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "spec_examples": {
+     "libdir": "<repo>/target/conformance-progress-thread/release",
+     "linkage": "25/25",
+     "result": "OK",
+     "summary": "25/26 pass, 0 expected-fail, 1 ignored, 0 skipped",
+     "tests": {
+      "hello-openshmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_add_example": {
+       "detail": "(spec example bug: `old = shmem_add(...)` assigns the void result (\u00a7shmem_add returns void))",
+       "runs": [],
+       "verdict": "ignored"
+      },
+      "shmem_alltoall_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_alltoalls_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_barrier_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np even)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_barrierall_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_broadcast_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_collect_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_cswap_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_fadd_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_fence_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "(needs np 3+)",
+         "np": "np2",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_finalize_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_finc_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_g_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_global_exit_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_inc_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_iput_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_lock_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_mype_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_npes_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_p_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_ptr_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_put_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_quiet_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "(needs np 3+)",
+         "np": "np2",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_swap_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "writing_shmem_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "symbols": {
+     "libdir": "<repo>/target/conformance-progress-thread/release",
+     "linkage": "0/0",
+     "result": "OK",
+     "summary": "226/226 implemented",
+     "tests": {
+      "symbol_audit": {
+       "detail": "226/226 implemented (v1.3)",
+       "runs": [],
+       "verdict": "pass"
+      }
+     }
+    }
+   },
+   "transport": "UCX, UCX_TLS=tcp,self"
+  },
+  "H": {
+   "build": "default",
+   "gated": true,
+   "role": "harness",
+   "suites": {
+    "sos_negative": {
+     "libdir": "<repo>/target/release",
+     "linkage": "68/68",
+     "result": "OK",
+     "summary": "17/17 checks hold",
+     "tests": {
+      "spec-example-badstage": {
+       "detail": "rc=2  FAIL: badstage.txt entry 'hello' has stage 'bogus' (want compile, link, run or flaky)",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "spec-example-extra": {
+       "detail": "rc=2  FAIL: extra.tsv does not list exactly the files in test/spec-example/:",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "spec-example-filesha": {
+       "detail": "rc=2  FAIL: test/spec-example/Makefile.am sha256 8251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b does not match the inspected 0251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b; refusing to build",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "spec-example-missing": {
+       "detail": "rc=2  FAIL: missing.tsv does not list exactly the files in test/spec-example/:",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "spec-example-noreason": {
+       "detail": "rc=2  FAIL: noreason.tsv out-of-scope row Makefile.am gives no reason",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "spec-example-tarball": {
+       "detail": "rc=2  FAIL: <out>/H/sos_negative/spec-example/tarball.tar.gz sha256 e75b237759c3ca85afa7cc57477bd03658323460f873095fbe72521b888ad2fb does not match the pinned f30b5740e10b3758e5fc5ef081270f213e90f7e09567752be97287676d2b5fd6; refusing to extract",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "spec-example-unknown-entry": {
+       "detail": "rc=1  FAIL: unknown.txt lists 'no_such_test', which is not an in-scope SOS spec-example test",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "suite-unknown": {
+       "detail": "rc=2  FAIL: SOS_SUITE='bogus' (want unit or spec-example)",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-badstage": {
+       "detail": "rc=2  FAIL: badstage.txt entry 'hello' has stage 'bogus' (want compile, link, run or flaky)",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-extra": {
+       "detail": "rc=2  FAIL: extra.tsv does not list exactly the files in test/unit/:",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-filesha": {
+       "detail": "rc=2  FAIL: test/unit/Makefile.am sha256 7eb780a8ea5d320e61c1acfbcef197f22963c7fbf81b059553f77f130052b544 does not match the inspected 0eb780a8ea5d320e61c1acfbcef197f22963c7fbf81b059553f77f130052b544; refusing to build",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-missing": {
+       "detail": "rc=2  FAIL: missing.tsv does not list exactly the files in test/unit/:",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-noreason": {
+       "detail": "rc=2  FAIL: noreason.tsv out-of-scope row Makefile.am gives no reason",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-stale": {
+       "detail": "rc=1  STALE   hello  <- listed in stale.txt but passes: delete the entry",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-tarball": {
+       "detail": "rc=2  FAIL: <out>/H/sos_negative/unit/tarball.tar.gz sha256 da6bcd48dd229693bae84a331ce9882fd2f7dfbabf24c69b8e82ff8f73027942 does not match the pinned d116c60f57d24efd8a5a0f9acd481dbac6838bb73365a3462835b6d2191daa77; refusing to extract",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-unknown-entry": {
+       "detail": "rc=1  FAIL: unknown.txt lists 'no_such_test', which is not an in-scope SOS unit test",
+       "runs": [],
+       "verdict": "pass"
+      },
+      "unit-unlisted": {
+       "detail": "rc=1  FAIL    hello  <- run failure, not listed: np2: rc=0 want 7",
+       "runs": [],
+       "verdict": "pass"
+      }
+     }
+    }
+   },
+   "transport": "UCX, UCX_TLS unset"
+  },
+  "L1": {
+   "build": "libfabric",
+   "gated": true,
+   "role": "smoke only (excluded from the claim)",
+   "suites": {
+    "smoke": {
+     "libdir": "<repo>/target/conformance-libfabric/release",
+     "linkage": "23/23",
+     "result": "OK",
+     "summary": "23/23 pass",
+     "tests": {
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "amo_matrix": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "deprecated": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "finalize_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=3   noise=0   waiting=1",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=2",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "implicit_finalize": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "locks": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nbi_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress_self_amo": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ptr_accessible": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "realloc_align": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions_ext": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ring_putmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "static_data": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "typed_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_serves_peers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_length": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    }
+   },
+   "transport": "libfabric, FI_PROVIDER='tcp;ofi_rxm'"
+  },
+  "N1": {
+   "build": "default",
+   "gated": false,
+   "role": "documented non-conformant",
+   "suites": {
+    "smoke": {
+     "libdir": "<repo>/target/release",
+     "linkage": "23/23",
+     "result": "OK",
+     "summary": "23/23 pass",
+     "tests": {
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "amo_matrix": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "deprecated": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "finalize_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=3   noise=0   waiting=1",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=2",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=3   noise=0   waiting=3",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "implicit_finalize": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "locks": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nbi_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress_self_amo": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ptr_accessible": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "realloc_align": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reductions_ext": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ring_putmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "static_data": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "typed_rma": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "wait_serves_peers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_length": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0   noise=0   waiting=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "sos_spec_example": {
+     "libdir": "<repo>/target/release",
+     "linkage": "0/0",
+     "result": "OK",
+     "summary": "0/0 pass, 0 expected-fail, 0 skipped, 16 out of scope",
+     "tests": {}
+    },
+    "sos_unit": {
+     "libdir": "<repo>/target/release",
+     "linkage": "66/66",
+     "result": "OK",
+     "summary": "66/66 pass, 0 expected-fail, 0 skipped, 25 out of scope",
+     "tests": {
+      "accessible_ping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "alltoall": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "alltoalls": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "atomic_inc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "barrier": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "bcast": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "big_reduction": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "broadcast_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_add": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_fetch": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_g": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_get": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_inc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_p": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "c11_test_shmem_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "circular_shift": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collect": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "collect_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "cswap": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "fcollect64": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get_g": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "get_nbi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "global_exit": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "hello": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ipgm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput-iget": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput128": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput32": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput64": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_double": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_float": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_long": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_longdouble": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_longlong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "iput_short": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "max_reduction": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "micro_unit_shmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np4",
+         "result": "SKIP"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "nop_collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ns": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "ping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pingpong": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "pingpong-short": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "put1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "put_nbi": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "reduce_active_set": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "repeated_barriers": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "rma_coverage": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "self_collectives": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "set_fetch": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "set_lock": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmalloc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_info": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmemalign": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shrealloc": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "sping": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "strided_put": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "(needs np 2)",
+         "np": "np4",
+         "result": "SKIP"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "swap1": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "swapm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "test_lock": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "test_lock_cswap": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "to_all": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "waituntil": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "zero_comm": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "spec_examples": {
+     "libdir": "<repo>/target/release",
+     "linkage": "25/25",
+     "result": "OK",
+     "summary": "25/26 pass, 0 expected-fail, 1 ignored, 0 skipped",
+     "tests": {
+      "hello-openshmem": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_add_example": {
+       "detail": "(spec example bug: `old = shmem_add(...)` assigns the void result (\u00a7shmem_add returns void))",
+       "runs": [],
+       "verdict": "ignored"
+      },
+      "shmem_alltoall_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_alltoalls_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_barrier_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "(needs np even)",
+         "np": "np3",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_barrierall_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_broadcast_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_collect_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_cswap_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_fadd_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_fence_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "(needs np 3+)",
+         "np": "np2",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_finalize_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_finc_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_g_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_global_exit_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_inc_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_iput_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_lock_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_mype_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_npes_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_p_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_ptr_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=1 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_put_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_quiet_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "(needs np 3+)",
+         "np": "np2",
+         "result": "SKIP"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "shmem_swap_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=derived",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "writing_shmem_example": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "rc=0 output=doc",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    },
+    "symbols": {
+     "libdir": "<repo>/target/release",
+     "linkage": "0/0",
+     "result": "OK",
+     "summary": "226/226 implemented",
+     "tests": {
+      "symbol_audit": {
+       "detail": "226/226 implemented (v1.3)",
+       "runs": [],
+       "verdict": "pass"
+      }
+     }
+    }
+   },
+   "transport": "UCX, UCX_TLS=tcp,self"
+  },
+  "P": {
+   "build": "default + progress-thread (its own builds)",
+   "gated": true,
+   "role": "progress evidence",
+   "suites": {
+    "progress_matrix": {
+     "libdir": null,
+     "linkage": "-",
+     "result": "OK",
+     "summary": "5/5 pass",
+     "tests": {
+      "default / UCX offload (default TLS)": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "default / UCX_TLS=tcp,self": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "expected=FAIL rc=2",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=FAIL rc=2",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=FAIL rc=2",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress-thread (runtime off) / tcp,self": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "expected=FAIL rc=2",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=FAIL rc=2",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=FAIL rc=2",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress-thread / UCX offload": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      },
+      "progress-thread / UCX_TLS=tcp,self": {
+       "detail": "",
+       "runs": [
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np2",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np3",
+         "result": "PASS"
+        },
+        {
+         "detail": "expected=PASS rc=0",
+         "np": "np4",
+         "result": "PASS"
+        }
+       ],
+       "verdict": "pass"
+      }
+     }
+    }
+   },
+   "transport": "UCX default TLS and UCX_TLS=tcp,self"
+  }
+ },
+ "meta": {
+  "cc": "cc (Debian 14.2.0-19) 14.2.0",
+  "commit": "eb76fa4425f080a7ab584ba86ae286cd671a575d",
+  "date": "2026-12-06T22:39:56Z",
+  "host": "beast x86_64 Linux 7.3.4-1-liquorix-amd64, 16 cpus",
+  "label": "eb76fa4425f080a7ab584ba86ae286cd671a575d",
+  "launcher": "/home/bzf/projects/prrte/scratch/install/bin/prterun (prterun (PRRTE) 4.1.0)",
+  "ld_library_path": "/home/bzf/projects/prrte/scratch/install/lib:/home/bzf/.local/ucc/lib:/home/bzf/.local/ucx/lib",
+  "lf_nps": "2 3",
+  "lib_default": "/home/bzf/.hermes/cache/scratch/p6/osh-114/target/release/libopenshmem.so; libucp.so.0 => /home/bzf/projects/prrte/scratch/install/lib/libucp.so.0",
+  "lib_libfabric": "/home/bzf/.hermes/cache/scratch/p6/osh-114/target/conformance-libfabric/release/libopenshmem.so; libfabric.so.1 => /home/bzf/opt/libfabric/lib/libfabric.so.1",
+  "lib_progress-thread": "/home/bzf/.hermes/cache/scratch/p6/osh-114/target/conformance-progress-thread/release/libopenshmem.so; libucp.so.0 => /home/bzf/projects/prrte/scratch/install/lib/libucp.so.0",
+  "nps": "2 3 4",
+  "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)"
+ }
+}
