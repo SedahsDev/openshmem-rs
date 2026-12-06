@@ -10,9 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **OpenSHMEM 1.3 C-language conformance statement (#58).**
   `docs/CONFORMANCE.md` states the claim: `libopenshmem` conforms to
-  OpenSHMEM 1.3 with respect to the C language in two configurations, the
-  default build on UCX offload transports (C1) and the `progress-thread`
-  build on UCX `tcp,self` (C2). It also covers the not-conformant
+  OpenSHMEM 1.3 with respect to the C language in two configurations: the
+  default build with UCX's default transport selection on one host (shared
+  memory, C1), and the `progress-thread` build on UCX `tcp,self` (C2). It also covers the not-conformant
   configuration (default build without offload, N1), libfabric's exclusion
   (#59), and the evidence run of record (`docs/conformance/9a8adbd...`,
   every gated row OK). It lists the one ignored spec example, the 25
@@ -22,6 +22,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   portion of #32). The top-level and `openshmem-c` READMEs now carry the
   statement, and the Rust crate is described as OpenSHMEM-style with no
   conformance claim.
+- **`docs/DESIGN.md`: teardown sequence (#30).** Documents
+  `init::finalize`'s order: completion barrier, snapshot detach (finalize is
+  idempotent), request drain with a nothing-torn-down refusal, progress
+  thread stop, UCC drop, flush-ordered `close_peers`, the
+  progress-driving PMIx fence, resource release, and PMIx disconnect last.
+  `examples/finalize_put.c` is its end-to-end test.
 
 - **Conformance evidence matrix, part 1 (#58).**
   `openshmem-c/tools/conformance_run.sh` runs the symbol audit,

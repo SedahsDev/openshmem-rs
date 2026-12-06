@@ -40,8 +40,9 @@ errors.
 The `openshmem-c` workspace member builds `libopenshmem.{so,a}` with a
 spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers.
 **`libopenshmem` conforms to OpenSHMEM 1.3 with respect to the C language**
-(no Fortran) in two configurations: the default build on UCX transports with
-one-sided offload, and the `progress-thread` build on UCX `tcp`. The claim,
+(no Fortran) in two configurations: the default build with UCX's default
+transport selection on one host (shared memory), and the `progress-thread`
+build on UCX `UCX_TLS=tcp,self`. The claim,
 its conditions and the evidence run are in
 [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md). Usage is described in
 [`openshmem-c/README.md`](openshmem-c/README.md).
@@ -51,9 +52,10 @@ default build does **not** conform to OpenSHMEM 1.3 §Progress: a PE that
 computes without calling the library does not serve its peers. The opt-in
 `progress-thread` feature adds a per-PE progress thread that fixes this,
 at the cost of a worker mutex per operation. It is UCX only and **not the
-default**. Offload transports conform without it: UCX sm/cma is measured,
-and rc/dc should behave the same way but is not yet measured (the evidence
-is one host).
+default**. Transports with one-sided offload satisfy §Progress without it,
+but only UCX shared memory on one host is measured and part of the claim.
+UCX rc/dc and libfabric CXI/verbs are expected to behave the same way. They
+are not part of the claim (libfabric is excluded until #59).
 
 ## Native libraries
 

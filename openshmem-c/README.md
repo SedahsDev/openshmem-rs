@@ -8,9 +8,9 @@ implementation (the exceptions: the deprecated cache-management no-ops,
 and the C combine helper of the `long double` / complex reductions).
 
 **Conformance:** `libopenshmem` **conforms to OpenSHMEM 1.3 with respect to
-the C language** in two configurations: the default build on UCX transports
-with one-sided offload (sm/cma), and the `progress-thread` build on UCX
-`tcp,self`. No Fortran or C++ bindings are provided. The specification's
+the C language** in two configurations: the default build with UCX's
+default transport selection on one host (shared memory: `sysv`/`posix` +
+`cma`), and the `progress-thread` build on UCX `UCX_TLS=tcp,self`. No Fortran or C++ bindings are provided. The specification's
 *Language Bindings and Conformance* section allows a C-only claim when it is
 documented. The claim, its conditions, the evidence run of record and the
 ignored or out-of-scope tests are in
@@ -26,10 +26,14 @@ one requirement this library meets only under certain conditions. A PE
 that is **computing and makes no OpenSHMEM calls** must still let its peers
 complete puts, gets, and AMOs that target it.
 
-- **Transports with hardware or kernel one-sided offload** conform in the
-  default build: UCX sm/cma, rc/dc (InfiniBand/RoCE), and later libfabric
-  CXI (Slingshot) and verbs. The NIC or kernel serves remote RMA without
-  the target's help.
+- **Transports with hardware or kernel one-sided offload** satisfy this
+  requirement in the default build by design, because the NIC or kernel
+  serves remote RMA without the target's help. Only UCX shared memory on one
+  host (`sysv`/`posix` + `cma`) is measured and part of the conformance claim.
+  UCX rc/dc (InfiniBand/RoCE) and libfabric CXI (Slingshot) and verbs are
+  expected to satisfy it too, but they are **not** part of the claim. For
+  libfabric, see #59 and
+  [`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md#configurations).
 - **Transports without offload are NOT 1.3-conformant in the default
   build.** Examples are UCX `tcp` (RMA emulated over active messages) and
   libfabric `tcp;ofi_rxm` (manual progress). On these, a target makes
@@ -581,7 +585,7 @@ symbol audit, `spec_examples.sh`, `sos_tests.sh` (both suites) and
 
 | id | build | transport | role |
 |---|---|---|---|
-| C1 | default | UCX, `UCX_TLS` unset (sm/cma on one host) | claim, gated |
+| C1 | default | UCX, `UCX_TLS` unset (shared memory on one host: `sysv`/`posix` + `cma`) | claim, gated |
 | C2 | `progress-thread` | `UCX_TLS=tcp,self` | claim, gated |
 | N1 | default | `UCX_TLS=tcp,self` | documented non-conformant: recorded, not gated |
 | L1 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'` | build + `dvm_smoke.sh 2 3` only, not part of the claim |

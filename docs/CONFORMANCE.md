@@ -22,7 +22,7 @@ Rust interface and is **not** part of this claim (see
 
 | id | build | transport | status |
 |---|---|---|---|
-| **C1** | default (`cargo build -p openshmem-c --release`) | UCX, default transport selection (measured: sm/cma between the PEs of one host) | **conformant** (claim) |
+| **C1** | default (`cargo build -p openshmem-c --release`) | UCX, default transport selection with `UCX_TLS` unset: on one host UCX selects its shared-memory transports (`sysv`/`posix`, with `cma` as the RMA lane) | **conformant** (claim) |
 | **C2** | `--features progress-thread` | UCX, `UCX_TLS=tcp,self` (no one-sided offload) | **conformant** (claim) |
 | N1 | default | UCX, `UCX_TLS=tcp,self` | **not conformant**: recorded, never gated |
 | L1 | `--no-default-features --features libfabric` | libfabric, `FI_PROVIDER='tcp;ofi_rxm'` | outside the claim: build + smoke only |
@@ -49,8 +49,10 @@ thread yet (#59).
   are not part of this evidence. They are expected to behave like C1
   (hardware one-sided offload), but that is not measured here.
 - **Toolchain of record:** PRRTE 4.1.0, OpenPMIx 6.1.0, UCX 1.20.1,
-  libfabric 1.22.0, rustc 1.96.0, gcc 14.2.0, Linux x86_64. The exact paths
-  and versions are in the run's metadata table.
+  libfabric 1.22.0, rustc 1.96.0, gcc 14.2.0, Linux x86_64. The run's
+  metadata table records the PRRTE, gcc and rustc versions and the library
+  paths. The OpenPMIx, UCX and libfabric versions were read from the
+  libraries those paths resolve to (`pmix_info`, `ucx_info -v`, `fi_info`).
 
 ## Evidence
 
@@ -108,9 +110,19 @@ are all empty. The tools reject a stale entry.
 - 2 files are not tests: `Makefile.am`, and `pthread_barrier.h` (a helper header).
 
 **SOS v1.4.5 `test/spec-example`: all 16 files out of scope**
-(`tools/sos_spec_example.tsv`). Every program in that directory uses
-contexts (1.4), `shmem_sync_all` (1.4) or `shmemx` teams (1.5), so **this
-suite contributes no 1.3 evidence**. Each file was read in full and is pinned
+(`tools/sos_spec_example.tsv`). None of them uses only the 1.3 API, so
+**this suite contributes no 1.3 evidence**:
+
+- 2 programs use communication contexts (1.4): `shmem_ctx`, which also uses
+  `shmem_init_thread` (1.4), and `shmem_ctx_pipelined_reduce`, which also
+  uses `shmem_sync_all` (1.4).
+- 7 programs use `shmemx` teams (1.5): the `shmemx_team_*` files.
+- 6 programs use the `shmemx` pointwise test/wait routines (1.5), plus
+  `shmem_calloc` and `shmem_*_atomic_set` (1.4): `shmemx_test_{any,some}`
+  and `shmemx_wait_until_{all,any,any_vector,some}`.
+- 1 file is the automake script, `Makefile.am`.
+
+ Each file was read in full and is pinned
 by sha256. The suite stays in the matrix as a guard: if a future SOS pin adds
 a 1.3-only program, the table check fails until that program is classified.
 
@@ -128,33 +140,43 @@ document. Each is specified in full in
   executable's global and static data. Data in shared libraries (DSOs) is
   not symmetric, and the data-segment correspondence holds between PEs that
   run the same executable.
-- **`shmem_global_exit`** notifies every PE before the runtime abort, and
-  every PE exits normally with the given status after flushing its stdio.
-  The calling PE then waits a bounded window (`OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS`,
+- **`shmem_global_exit`** notifies every PE with a PMIx event. Each PE that
+  receives it exits normally with the given status, after flushing its
+  stdio. `PMIx_Abort` then terminates any PE the event did not reach (for
+  example, one that never called `shmem_init`). The calling PE waits a
+  bounded window (`OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS`,
   default 1000 ms) so that the survivors on a transport without offload leave
   quietly (#114).
 - **Threading.** 1.3 has no thread-support API. The C library assumes the
   1.3 model: one application thread calls OpenSHMEM. The opt-in progress
   thread is internal.
 - **Header contents.** `shmem.h` contains only names defined by the 1.3
-  specification, which `tools/header_namespace.py` checks. `shmemx.h` exists
+  specification, apart from its include guard `OPENSHMEM_RS_SHMEM_H`. This
+  is checked by `tools/header_namespace.py`, which allowlists the guard. `shmemx.h` exists
   and declares no extensions.
 - **Environment.** The four 1.3 variables (`SMA_VERSION`, `SMA_INFO`,
   `SMA_SYMMETRIC_SIZE`, `SMA_DEBUG`) are implemented. `SHMEM_SYMMETRIC_SIZE`
-  (the 1.4 spelling) is accepted as an alias.
+  (the 1.4 spelling) is accepted as an alias, read only when
+  `SMA_SYMMETRIC_SIZE` is unset. When both are set, `SMA_SYMMETRIC_SIZE`
+  wins, which is the reverse of 1.4's rule. That is fine for a 1.3 claim,
+  since 1.3 defines only the `SMA_` name.
 - **Deprecated 1.3 surface.** The cache-management routines are no-ops, as
   1.3 allows. The `_SHMEM_*` constant spellings equal their 1.3 names.
 
 ## Not part of a 1.3 claim
 
 These are OpenSHMEM 1.4 and later features. They are not declared in
-`shmem.h`, and the claim above neither requires nor includes them:
+`shmem.h`, and the claim above neither requires nor includes them. (Similar
+1.3 names are in the claim. For example, `shmem_test_lock` is a 1.3 routine,
+one of the 226, and it is declared in `shmem.h`.)
 
 - thread levels and `shmem_init_thread` / `shmem_query_thread` (1.4)
 - communication contexts, `shmem_ctx_*` (1.4)
-- `shmem_sync` / `shmem_sync_all`, `shmem_test*`, the `shmem_atomic_*`
-  names and bitwise AMOs (1.4)
-- teams, `shmem_team_*` (1.5), and put-with-signal, `shmem_put_signal*` (1.5)
+- `shmem_sync` / `shmem_sync_all`, `shmem_test`, `shmem_calloc`, the
+  `shmem_atomic_*` names and bitwise AMOs (1.4)
+- teams, `shmem_team_*` (1.5); put-with-signal, `shmem_put_signal*` (1.5);
+  and the pointwise `shmem_test_{all,any,some}[_vector]` and
+  `shmem_wait_until_{all,any,some}[_vector]` routines (1.5)
 - later additions such as sessions and scans (1.6)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
