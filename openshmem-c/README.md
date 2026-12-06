@@ -530,5 +530,65 @@ Tag v1.4.0 and later target 1.4.
 - **Environment.** `OUT` sets the work directory (default
   `${TMPDIR:-/tmp}/oshmem-c-sos-tests`). `SOS_TARBALL` uses an
   already-downloaded archive, which is verified the same way.
-  `EXPECTED_FAIL` points at an alternative list. `ONLY="t1 t2"` runs a
-  subset. The libfabric leg works as for the spec examples.
+  `EXPECTED_FAIL` points at an alternative list and `TABLE` at an
+  alternative table. `ONLY="t1 t2"` runs a subset. The libfabric leg
+  works as for the spec examples.
+- **`SOS_SUITE=spec-example`** runs SOS's `test/spec-example/` the same
+  way, from tag `v1.4.5` (commit 1f89a0f), which has its own pinned
+  sha256 and cache directory (`~/.cache/openshmem-rs/sos-v1.4.5`). No
+  1.3.x release has that directory. SOS created it in 2019 from its 1.4
+  context tests and its `shmemx` team and multi-element wait/test tests,
+  and v1.4.5 is the first release that ships it. `tools/sos_spec_example.tsv`
+  lists its 16 files. Each was read in full, and none uses only the 1.3
+  API, so every row is out of scope and nothing is built (the run reports
+  `0/0 pass, ... 16 out of scope`). Its expected-fail list is
+  `spec/expected-fail-sos-spec-example.txt` (empty). The 1.3
+  specification's own examples are the `spec_examples.sh` suite.
+- **Negative checks.** `tools/sos_tests_negative.sh` runs `sos_tests.sh`
+  on broken copies of its inputs, for both suites. It asserts the refusal
+  (exit 2) for an unknown suite, a tampered archive, a table that is
+  missing a file or lists an extra one, a changed file sha256, an
+  out-of-scope row with no reason, and an unknown stage. It asserts the
+  verdict FAIL (exit 1) for an entry that names no in-scope test, a stale
+  entry, and an unlisted failure. The last two launch `hello`, so they
+  need the launcher environment.
+
+## Conformance evidence run
+
+```sh
+export LD_LIBRARY_PATH=$HOME/projects/prrte/scratch/install/lib:$HOME/.local/ucx/lib
+export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
+openshmem-c/tools/conformance_run.sh      # NPS="2 3 4" CONFIGS="C1 C2 N1 L1"
+```
+
+`tools/conformance_run.sh` (#58) builds the library three times (default,
+`progress-thread`, libfabric) and runs the existing tools unchanged. The
+symbol audit, `spec_examples.sh`, `sos_tests.sh` (both suites) and
+`dvm_smoke.sh` run at np 2, 3 and 4 in each of these configurations:
+
+| id | build | transport | role |
+|---|---|---|---|
+| C1 | default | UCX, `UCX_TLS` unset (sm/cma on one host) | claim, gated |
+| C2 | `progress-thread` | `UCX_TLS=tcp,self` | claim, gated |
+| N1 | default | `UCX_TLS=tcp,self` | documented non-conformant: recorded, not gated |
+| L1 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'` | build + `dvm_smoke.sh 2 3` only, not part of the claim |
+
+Two rows run outside the matrix and are gated too. H is
+`sos_tests_negative.sh`. P is `tools/progress_matrix.sh` at the same nps.
+P has its own two builds, and its default-build `UCX_TLS=tcp,self` row
+must fail with the passive-progress test's designed status. None of the
+suites above has a PE compute outside the library while a peer waits on
+it, so P is the evidence for N1's non-conformance. Each suite runs with
+`OSHMEM_LIBDIR` set to its configuration's build, because `oshcc` fixes
+the library in each binary's RUNPATH at link time. Afterwards every
+binary the suite built is checked with `readelf -d` and `ldd`, and a
+binary that resolves `libopenshmem.so` anywhere else fails the suite.
+Each library is also checked to be the build it claims to be.
+The results go to `docs/conformance/<sha>.{tsv,json,md}`, named by the
+HEAD commit, and the worktree must be clean outside `docs/conformance/`
+(`ALLOW_DIRTY=1` runs anyway and labels the results `<sha>-dirty`). The
+TSV has one row per suite, per test verdict and per launch. The markdown
+(`tools/conformance_report.py`) has the suite matrix, every test that did
+not pass with its failing launches, and a per-test pass list. The script
+exits 0 only when every H, P, C1, C2 and L1 row is OK. Full logs stay in
+`OUT` (default `${TMPDIR:-/tmp}/oshmem-conformance/<sha>`).
