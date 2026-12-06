@@ -511,6 +511,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`shmem_global_exit` no longer makes the survivors report the exiting
+  PE's disappearance on UCX `tcp` (#114).** The survivors printed
+  `openshmem: implicit shmem_finalize at exit` / `shmem_barrier_all: ucx
+  error: ... UCS_ERR_ENDPOINT_TIMEOUT` and UCX's own `connect(...) failed:
+  Connection refused` lines when the exiting PE's process (and its tcp
+  listener) was gone before OpenPMIx delivered the exit event to them.
+  The exit status was always right. Now the calling PE, after notifying
+  the job and calling `PMIx_Abort`, stays alive (idle: its tcp listener
+  and shared-memory segments remain, so a survivor's connect or send to
+  it stays pending instead of failing) until the runtime's job teardown
+  sends it SIGTERM (it then exits normally, stdio flushed and `atexit`
+  handlers run) or a bound expires; the survivors still exit at once on
+  the event. On a survivor,
+  a communication error seen before the event arrives is deferred for up
+  to the same bound: if the event comes, the PE exits quietly with the
+  caller's status; if not, the error is reported as before, so a real
+  peer failure is still fatal and reported (`tools/peer_failure_check.sh`,
+  `tests-c/peer_failure.c`). The bound is
+  `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` (milliseconds, default 1000,
+  `0..=60000`, `0` restores the old behavior; a malformed value fails
+  `shmem_init`). The calling PE now leaves up to that bound later; under
+  PRRTE, whose teardown sends SIGTERM within about 250 ms of the abort,
+  the drain measured 1-290 ms on Beast and a launch's median wall time
+  grew by about 40 ms. A real peer failure is reported up to one bound
+  later. Library diagnostics on the fatal paths are now written with one
+  `write` each.
+
 - **`shmem_align` no longer depends on ASLR (#101, 1.3 §shmem_align).**
   Every PE's symmetric-heap base is now a multiple of the heap's base
   alignment `symheap::base_alignment_for(capacity)` (the capacity rounded

@@ -43,6 +43,33 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// Whether this error came from a communication layer (PMIx, the
+    /// transport, UCC) rather than from this crate's own checks.
+    ///
+    /// Only these can be the side effect of a peer that is already gone
+    /// because the job is terminating — the `shmem_global_exit` race
+    /// [`crate::init::defer_to_global_exit`] absorbs (#114). Usage
+    /// errors, heap exhaustion and lifecycle errors are a function of
+    /// this PE's own calls and are never deferred.
+    pub fn is_communication_failure(&self) -> bool {
+        match self {
+            Self::Pmix(_) => true,
+            #[cfg(feature = "ucx")]
+            Self::Ucx(_) => true,
+            #[cfg(feature = "libfabric")]
+            Self::Libfabric(_) => true,
+            #[cfg(feature = "collectives")]
+            Self::Ucc(_) => true,
+            Self::Usage(_)
+            | Self::HeapExhausted
+            | Self::NotInitialized
+            | Self::AlreadyInitialized
+            | Self::Internal(_) => false,
+        }
+    }
+}
+
 impl From<PmixError> for Error {
     fn from(error: PmixError) -> Self {
         if matches!(error, PmixError::Success) {

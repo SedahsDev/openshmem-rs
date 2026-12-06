@@ -73,6 +73,11 @@ unsafe extern "C" {
 /// shmem_finalize notes: "there is an implicit shmem_finalize at the end of
 /// main"). Core finalize is idempotent, so a program that already called
 /// `shmem_finalize` makes this a no-op.
+///
+/// A communication error here can be a peer's `shmem_global_exit` whose
+/// event has not arrived yet (the peer is gone, #114): it is deferred to
+/// that event first (`shmem::init::defer_to_global_exit`, which does not
+/// return when the event arrives), and reported only when none does.
 extern "C" fn finalize_at_exit() {
     if shmem::init::is_exiting()
         || EXITING.load(Ordering::Acquire)
@@ -81,14 +86,32 @@ extern "C" fn finalize_at_exit() {
         return;
     }
     if let Err(error) = shmem::init::finalize() {
-        eprintln!("openshmem: implicit shmem_finalize at exit: {error}");
+        shmem::init::defer_to_global_exit(&error);
+        report(&format!(
+            "openshmem: implicit shmem_finalize at exit: {error}\n"
+        ));
     }
 }
 
+/// Write one library diagnostic line to stderr with ONE `write_all`
+/// (`eprintln!` writes each format piece separately, and `prterun
+/// --output tag` then attributes pieces from concurrently exiting ranks
+/// to the wrong rank).
+fn report(line: &str) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 /// Report a core error for `routine` and terminate the job.
+///
+/// A communication error is first deferred to a `shmem_global_exit`
+/// event that may still be in flight (#114): if one arrives within the
+/// global-exit window, this PE exits quietly with that status instead;
+/// see `shmem::init::defer_to_global_exit`.
 #[cold]
 fn fatal(routine: &str, error: Error) -> ! {
-    eprintln!("openshmem: {routine}: {error}");
+    shmem::init::defer_to_global_exit(&error);
+    report(&format!("openshmem: {routine}: {error}\n"));
     EXITING.store(true, Ordering::Release);
     shmem::init::global_exit(1)
 }

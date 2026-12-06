@@ -1,0 +1,1499 @@
+# conformance_run.sh results for eb76fa4425f080a7ab584ba86ae286cd671a575d (generated; columns: config suite test np result detail)
+H	sos_negative	-	-	OK	17/17 checks hold linkage 68/68
+H	sos_negative	spec-example-badstage	*	pass	rc=2  FAIL: badstage.txt entry 'hello' has stage 'bogus' (want compile, link, run or flaky)
+H	sos_negative	spec-example-extra	*	pass	rc=2  FAIL: extra.tsv does not list exactly the files in test/spec-example/:
+H	sos_negative	spec-example-filesha	*	pass	rc=2  FAIL: test/spec-example/Makefile.am sha256 8251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b does not match the inspected 0251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b; refusing to build
+H	sos_negative	spec-example-missing	*	pass	rc=2  FAIL: missing.tsv does not list exactly the files in test/spec-example/:
+H	sos_negative	spec-example-noreason	*	pass	rc=2  FAIL: noreason.tsv out-of-scope row Makefile.am gives no reason
+H	sos_negative	spec-example-tarball	*	pass	rc=2  FAIL: <out>/H/sos_negative/spec-example/tarball.tar.gz sha256 e75b237759c3ca85afa7cc57477bd03658323460f873095fbe72521b888ad2fb does not match the pinned f30b5740e10b3758e5fc5ef081270f213e90f7e09567752be97287676d2b5fd6; refusing to extract
+H	sos_negative	spec-example-unknown-entry	*	pass	rc=1  FAIL: unknown.txt lists 'no_such_test', which is not an in-scope SOS spec-example test
+H	sos_negative	suite-unknown	*	pass	rc=2  FAIL: SOS_SUITE='bogus' (want unit or spec-example)
+H	sos_negative	unit-badstage	*	pass	rc=2  FAIL: badstage.txt entry 'hello' has stage 'bogus' (want compile, link, run or flaky)
+H	sos_negative	unit-extra	*	pass	rc=2  FAIL: extra.tsv does not list exactly the files in test/unit/:
+H	sos_negative	unit-filesha	*	pass	rc=2  FAIL: test/unit/Makefile.am sha256 7eb780a8ea5d320e61c1acfbcef197f22963c7fbf81b059553f77f130052b544 does not match the inspected 0eb780a8ea5d320e61c1acfbcef197f22963c7fbf81b059553f77f130052b544; refusing to build
+H	sos_negative	unit-missing	*	pass	rc=2  FAIL: missing.tsv does not list exactly the files in test/unit/:
+H	sos_negative	unit-noreason	*	pass	rc=2  FAIL: noreason.tsv out-of-scope row Makefile.am gives no reason
+H	sos_negative	unit-stale	*	pass	rc=1  STALE   hello  <- listed in stale.txt but passes: delete the entry
+H	sos_negative	unit-tarball	*	pass	rc=2  FAIL: <out>/H/sos_negative/unit/tarball.tar.gz sha256 da6bcd48dd229693bae84a331ce9882fd2f7dfbabf24c69b8e82ff8f73027942 does not match the pinned d116c60f57d24efd8a5a0f9acd481dbac6838bb73365a3462835b6d2191daa77; refusing to extract
+H	sos_negative	unit-unknown-entry	*	pass	rc=1  FAIL: unknown.txt lists 'no_such_test', which is not an in-scope SOS unit test
+H	sos_negative	unit-unlisted	*	pass	rc=1  FAIL    hello  <- run failure, not listed: np2: rc=0 want 7
+P	progress_matrix	-	-	OK	5/5 pass
+P	progress_matrix	default / UCX offload (default TLS)	*	pass	
+P	progress_matrix	default / UCX offload (default TLS)	np2	PASS	expected=PASS rc=0
+P	progress_matrix	default / UCX offload (default TLS)	np3	PASS	expected=PASS rc=0
+P	progress_matrix	default / UCX offload (default TLS)	np4	PASS	expected=PASS rc=0
+P	progress_matrix	default / UCX_TLS=tcp,self	*	pass	
+P	progress_matrix	default / UCX_TLS=tcp,self	np2	PASS	expected=FAIL rc=2
+P	progress_matrix	default / UCX_TLS=tcp,self	np3	PASS	expected=FAIL rc=2
+P	progress_matrix	default / UCX_TLS=tcp,self	np4	PASS	expected=FAIL rc=2
+P	progress_matrix	progress-thread (runtime off) / tcp,self	*	pass	
+P	progress_matrix	progress-thread (runtime off) / tcp,self	np2	PASS	expected=FAIL rc=2
+P	progress_matrix	progress-thread (runtime off) / tcp,self	np3	PASS	expected=FAIL rc=2
+P	progress_matrix	progress-thread (runtime off) / tcp,self	np4	PASS	expected=FAIL rc=2
+P	progress_matrix	progress-thread / UCX offload	*	pass	
+P	progress_matrix	progress-thread / UCX offload	np2	PASS	expected=PASS rc=0
+P	progress_matrix	progress-thread / UCX offload	np3	PASS	expected=PASS rc=0
+P	progress_matrix	progress-thread / UCX offload	np4	PASS	expected=PASS rc=0
+P	progress_matrix	progress-thread / UCX_TLS=tcp,self	*	pass	
+P	progress_matrix	progress-thread / UCX_TLS=tcp,self	np2	PASS	expected=PASS rc=0
+P	progress_matrix	progress-thread / UCX_TLS=tcp,self	np3	PASS	expected=PASS rc=0
+P	progress_matrix	progress-thread / UCX_TLS=tcp,self	np4	PASS	expected=PASS rc=0
+C1	symbols	-	-	OK	226/226 implemented linkage 0/0
+C1	symbols	symbol_audit	*	pass	226/226 implemented (v1.3)
+C1	spec_examples	-	-	OK	25/26 pass, 0 expected-fail, 1 ignored, 0 skipped linkage 25/25
+C1	spec_examples	hello-openshmem	*	pass	
+C1	spec_examples	hello-openshmem	np2	PASS	rc=0 output=doc
+C1	spec_examples	hello-openshmem	np3	PASS	rc=0 output=doc
+C1	spec_examples	hello-openshmem	np4	PASS	rc=0 output=doc
+C1	spec_examples	shmem_add_example	*	ignored	(spec example bug: `old = shmem_add(...)` assigns the void result (§shmem_add returns void))
+C1	spec_examples	shmem_alltoall_example	*	pass	
+C1	spec_examples	shmem_alltoall_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_alltoall_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_alltoall_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_alltoalls_example	*	pass	
+C1	spec_examples	shmem_alltoalls_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_alltoalls_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_alltoalls_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_barrier_example	*	pass	
+C1	spec_examples	shmem_barrier_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_barrier_example	np3	SKIP	(needs np even)
+C1	spec_examples	shmem_barrier_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_barrierall_example	*	pass	
+C1	spec_examples	shmem_barrierall_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_barrierall_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_barrierall_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_broadcast_example	*	pass	
+C1	spec_examples	shmem_broadcast_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_broadcast_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_broadcast_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_collect_example	*	pass	
+C1	spec_examples	shmem_collect_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_collect_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_collect_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_cswap_example	*	pass	
+C1	spec_examples	shmem_cswap_example	np2	PASS	rc=1 output=doc
+C1	spec_examples	shmem_cswap_example	np3	PASS	rc=1 output=doc
+C1	spec_examples	shmem_cswap_example	np4	PASS	rc=1 output=doc
+C1	spec_examples	shmem_fadd_example	*	pass	
+C1	spec_examples	shmem_fadd_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_fadd_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_fadd_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_fence_example	*	pass	
+C1	spec_examples	shmem_fence_example	np2	SKIP	(needs np 3+)
+C1	spec_examples	shmem_fence_example	np3	PASS	rc=1 output=derived
+C1	spec_examples	shmem_fence_example	np4	PASS	rc=1 output=derived
+C1	spec_examples	shmem_finalize_example	*	pass	
+C1	spec_examples	shmem_finalize_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_finalize_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_finalize_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_finc_example	*	pass	
+C1	spec_examples	shmem_finc_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_finc_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_finc_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_g_example	*	pass	
+C1	spec_examples	shmem_g_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_g_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_g_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_global_exit_example	*	pass	
+C1	spec_examples	shmem_global_exit_example	np2	PASS	rc=1 output=derived
+C1	spec_examples	shmem_global_exit_example	np3	PASS	rc=1 output=derived
+C1	spec_examples	shmem_global_exit_example	np4	PASS	rc=1 output=derived
+C1	spec_examples	shmem_inc_example	*	pass	
+C1	spec_examples	shmem_inc_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_inc_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_inc_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_iput_example	*	pass	
+C1	spec_examples	shmem_iput_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_iput_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_iput_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_lock_example	*	pass	
+C1	spec_examples	shmem_lock_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_lock_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_lock_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_mype_example	*	pass	
+C1	spec_examples	shmem_mype_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_mype_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_mype_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_npes_example	*	pass	
+C1	spec_examples	shmem_npes_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_npes_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_npes_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_p_example	*	pass	
+C1	spec_examples	shmem_p_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_p_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_p_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_ptr_example	*	pass	
+C1	spec_examples	shmem_ptr_example	np2	PASS	rc=1 output=derived
+C1	spec_examples	shmem_ptr_example	np3	PASS	rc=1 output=derived
+C1	spec_examples	shmem_ptr_example	np4	PASS	rc=1 output=derived
+C1	spec_examples	shmem_put_example	*	pass	
+C1	spec_examples	shmem_put_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_put_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_put_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	shmem_quiet_example	*	pass	
+C1	spec_examples	shmem_quiet_example	np2	SKIP	(needs np 3+)
+C1	spec_examples	shmem_quiet_example	np3	PASS	rc=0 output=doc
+C1	spec_examples	shmem_quiet_example	np4	PASS	rc=0 output=doc
+C1	spec_examples	shmem_swap_example	*	pass	
+C1	spec_examples	shmem_swap_example	np2	PASS	rc=0 output=derived
+C1	spec_examples	shmem_swap_example	np3	PASS	rc=0 output=derived
+C1	spec_examples	shmem_swap_example	np4	PASS	rc=0 output=derived
+C1	spec_examples	writing_shmem_example	*	pass	
+C1	spec_examples	writing_shmem_example	np2	PASS	rc=0 output=doc
+C1	spec_examples	writing_shmem_example	np3	PASS	rc=0 output=doc
+C1	spec_examples	writing_shmem_example	np4	PASS	rc=0 output=doc
+C1	sos_unit	-	-	OK	66/66 pass, 0 expected-fail, 0 skipped, 25 out of scope linkage 66/66
+C1	sos_unit	accessible_ping	*	pass	
+C1	sos_unit	accessible_ping	np2	PASS	rc=0
+C1	sos_unit	accessible_ping	np3	PASS	rc=0
+C1	sos_unit	accessible_ping	np4	PASS	rc=0
+C1	sos_unit	alltoall	*	pass	
+C1	sos_unit	alltoall	np2	PASS	rc=0
+C1	sos_unit	alltoall	np3	PASS	rc=0
+C1	sos_unit	alltoall	np4	PASS	rc=0
+C1	sos_unit	alltoalls	*	pass	
+C1	sos_unit	alltoalls	np2	PASS	rc=0
+C1	sos_unit	alltoalls	np3	PASS	rc=0
+C1	sos_unit	alltoalls	np4	PASS	rc=0
+C1	sos_unit	atomic_inc	*	pass	
+C1	sos_unit	atomic_inc	np2	PASS	rc=0
+C1	sos_unit	atomic_inc	np3	PASS	rc=0
+C1	sos_unit	atomic_inc	np4	PASS	rc=0
+C1	sos_unit	barrier	*	pass	
+C1	sos_unit	barrier	np2	PASS	rc=0
+C1	sos_unit	barrier	np3	PASS	rc=0
+C1	sos_unit	barrier	np4	PASS	rc=0
+C1	sos_unit	bcast	*	pass	
+C1	sos_unit	bcast	np2	PASS	rc=0
+C1	sos_unit	bcast	np3	PASS	rc=0
+C1	sos_unit	bcast	np4	PASS	rc=0
+C1	sos_unit	big_reduction	*	pass	
+C1	sos_unit	big_reduction	np2	PASS	rc=0
+C1	sos_unit	big_reduction	np3	PASS	rc=0
+C1	sos_unit	big_reduction	np4	PASS	rc=0
+C1	sos_unit	broadcast_active_set	*	pass	
+C1	sos_unit	broadcast_active_set	np2	PASS	rc=0
+C1	sos_unit	broadcast_active_set	np3	PASS	rc=0
+C1	sos_unit	broadcast_active_set	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_add	*	pass	
+C1	sos_unit	c11_test_shmem_add	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_add	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_add	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_fetch	*	pass	
+C1	sos_unit	c11_test_shmem_fetch	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_fetch	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_fetch	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_g	*	pass	
+C1	sos_unit	c11_test_shmem_g	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_g	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_g	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_get	*	pass	
+C1	sos_unit	c11_test_shmem_get	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_get	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_get	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_inc	*	pass	
+C1	sos_unit	c11_test_shmem_inc	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_inc	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_inc	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_p	*	pass	
+C1	sos_unit	c11_test_shmem_p	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_p	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_p	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_put	*	pass	
+C1	sos_unit	c11_test_shmem_put	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_put	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_put	np4	PASS	rc=0
+C1	sos_unit	c11_test_shmem_set	*	pass	
+C1	sos_unit	c11_test_shmem_set	np2	PASS	rc=0
+C1	sos_unit	c11_test_shmem_set	np3	PASS	rc=0
+C1	sos_unit	c11_test_shmem_set	np4	PASS	rc=0
+C1	sos_unit	circular_shift	*	pass	
+C1	sos_unit	circular_shift	np2	PASS	rc=0
+C1	sos_unit	circular_shift	np3	PASS	rc=0
+C1	sos_unit	circular_shift	np4	PASS	rc=0
+C1	sos_unit	collect	*	pass	
+C1	sos_unit	collect	np2	PASS	rc=0
+C1	sos_unit	collect	np3	PASS	rc=0
+C1	sos_unit	collect	np4	PASS	rc=0
+C1	sos_unit	collect_active_set	*	pass	
+C1	sos_unit	collect_active_set	np2	PASS	rc=0
+C1	sos_unit	collect_active_set	np3	PASS	rc=0
+C1	sos_unit	collect_active_set	np4	PASS	rc=0
+C1	sos_unit	cswap	*	pass	
+C1	sos_unit	cswap	np2	PASS	rc=0
+C1	sos_unit	cswap	np3	PASS	rc=0
+C1	sos_unit	cswap	np4	PASS	rc=0
+C1	sos_unit	fcollect64	*	pass	
+C1	sos_unit	fcollect64	np2	PASS	rc=0
+C1	sos_unit	fcollect64	np3	PASS	rc=0
+C1	sos_unit	fcollect64	np4	PASS	rc=0
+C1	sos_unit	get1	*	pass	
+C1	sos_unit	get1	np2	PASS	rc=0
+C1	sos_unit	get1	np3	PASS	rc=0
+C1	sos_unit	get1	np4	PASS	rc=0
+C1	sos_unit	get_g	*	pass	
+C1	sos_unit	get_g	np2	PASS	rc=0
+C1	sos_unit	get_g	np3	PASS	rc=0
+C1	sos_unit	get_g	np4	PASS	rc=0
+C1	sos_unit	get_nbi	*	pass	
+C1	sos_unit	get_nbi	np2	PASS	rc=0
+C1	sos_unit	get_nbi	np3	PASS	rc=0
+C1	sos_unit	get_nbi	np4	PASS	rc=0
+C1	sos_unit	global_exit	*	pass	
+C1	sos_unit	global_exit	np2	PASS	rc=0
+C1	sos_unit	global_exit	np3	PASS	rc=0
+C1	sos_unit	global_exit	np4	PASS	rc=0
+C1	sos_unit	hello	*	pass	
+C1	sos_unit	hello	np2	PASS	rc=0
+C1	sos_unit	hello	np3	PASS	rc=0
+C1	sos_unit	hello	np4	PASS	rc=0
+C1	sos_unit	ipgm	*	pass	
+C1	sos_unit	ipgm	np2	PASS	rc=0
+C1	sos_unit	ipgm	np3	PASS	rc=0
+C1	sos_unit	ipgm	np4	PASS	rc=0
+C1	sos_unit	iput-iget	*	pass	
+C1	sos_unit	iput-iget	np2	PASS	rc=0
+C1	sos_unit	iput-iget	np3	PASS	rc=0
+C1	sos_unit	iput-iget	np4	PASS	rc=0
+C1	sos_unit	iput128	*	pass	
+C1	sos_unit	iput128	np2	PASS	rc=0
+C1	sos_unit	iput128	np3	PASS	rc=0
+C1	sos_unit	iput128	np4	PASS	rc=0
+C1	sos_unit	iput32	*	pass	
+C1	sos_unit	iput32	np2	PASS	rc=0
+C1	sos_unit	iput32	np3	PASS	rc=0
+C1	sos_unit	iput32	np4	PASS	rc=0
+C1	sos_unit	iput64	*	pass	
+C1	sos_unit	iput64	np2	PASS	rc=0
+C1	sos_unit	iput64	np3	PASS	rc=0
+C1	sos_unit	iput64	np4	PASS	rc=0
+C1	sos_unit	iput_double	*	pass	
+C1	sos_unit	iput_double	np2	PASS	rc=0
+C1	sos_unit	iput_double	np3	PASS	rc=0
+C1	sos_unit	iput_double	np4	PASS	rc=0
+C1	sos_unit	iput_float	*	pass	
+C1	sos_unit	iput_float	np2	PASS	rc=0
+C1	sos_unit	iput_float	np3	PASS	rc=0
+C1	sos_unit	iput_float	np4	PASS	rc=0
+C1	sos_unit	iput_long	*	pass	
+C1	sos_unit	iput_long	np2	PASS	rc=0
+C1	sos_unit	iput_long	np3	PASS	rc=0
+C1	sos_unit	iput_long	np4	PASS	rc=0
+C1	sos_unit	iput_longdouble	*	pass	
+C1	sos_unit	iput_longdouble	np2	PASS	rc=0
+C1	sos_unit	iput_longdouble	np3	PASS	rc=0
+C1	sos_unit	iput_longdouble	np4	PASS	rc=0
+C1	sos_unit	iput_longlong	*	pass	
+C1	sos_unit	iput_longlong	np2	PASS	rc=0
+C1	sos_unit	iput_longlong	np3	PASS	rc=0
+C1	sos_unit	iput_longlong	np4	PASS	rc=0
+C1	sos_unit	iput_short	*	pass	
+C1	sos_unit	iput_short	np2	PASS	rc=0
+C1	sos_unit	iput_short	np3	PASS	rc=0
+C1	sos_unit	iput_short	np4	PASS	rc=0
+C1	sos_unit	max_reduction	*	pass	
+C1	sos_unit	max_reduction	np2	PASS	rc=0
+C1	sos_unit	max_reduction	np3	PASS	rc=0
+C1	sos_unit	max_reduction	np4	PASS	rc=0
+C1	sos_unit	micro_unit_shmem	*	pass	
+C1	sos_unit	micro_unit_shmem	np2	PASS	rc=0
+C1	sos_unit	micro_unit_shmem	np3	SKIP	(needs np 2)
+C1	sos_unit	micro_unit_shmem	np4	SKIP	(needs np 2)
+C1	sos_unit	nop_collectives	*	pass	
+C1	sos_unit	nop_collectives	np2	PASS	rc=0
+C1	sos_unit	nop_collectives	np3	PASS	rc=0
+C1	sos_unit	nop_collectives	np4	PASS	rc=0
+C1	sos_unit	ns	*	pass	
+C1	sos_unit	ns	np2	PASS	rc=0
+C1	sos_unit	ns	np3	PASS	rc=0
+C1	sos_unit	ns	np4	PASS	rc=0
+C1	sos_unit	pi	*	pass	
+C1	sos_unit	pi	np2	PASS	rc=0
+C1	sos_unit	pi	np3	PASS	rc=0
+C1	sos_unit	pi	np4	PASS	rc=0
+C1	sos_unit	ping	*	pass	
+C1	sos_unit	ping	np2	PASS	rc=0
+C1	sos_unit	ping	np3	PASS	rc=0
+C1	sos_unit	ping	np4	PASS	rc=0
+C1	sos_unit	pingpong	*	pass	
+C1	sos_unit	pingpong	np2	PASS	rc=0
+C1	sos_unit	pingpong	np3	PASS	rc=0
+C1	sos_unit	pingpong	np4	PASS	rc=0
+C1	sos_unit	pingpong-short	*	pass	
+C1	sos_unit	pingpong-short	np2	PASS	rc=0
+C1	sos_unit	pingpong-short	np3	PASS	rc=0
+C1	sos_unit	pingpong-short	np4	PASS	rc=0
+C1	sos_unit	put1	*	pass	
+C1	sos_unit	put1	np2	PASS	rc=0
+C1	sos_unit	put1	np3	PASS	rc=0
+C1	sos_unit	put1	np4	PASS	rc=0
+C1	sos_unit	put_nbi	*	pass	
+C1	sos_unit	put_nbi	np2	PASS	rc=0
+C1	sos_unit	put_nbi	np3	PASS	rc=0
+C1	sos_unit	put_nbi	np4	PASS	rc=0
+C1	sos_unit	reduce_active_set	*	pass	
+C1	sos_unit	reduce_active_set	np2	PASS	rc=0
+C1	sos_unit	reduce_active_set	np3	PASS	rc=0
+C1	sos_unit	reduce_active_set	np4	PASS	rc=0
+C1	sos_unit	repeated_barriers	*	pass	
+C1	sos_unit	repeated_barriers	np2	PASS	rc=0
+C1	sos_unit	repeated_barriers	np3	PASS	rc=0
+C1	sos_unit	repeated_barriers	np4	PASS	rc=0
+C1	sos_unit	rma_coverage	*	pass	
+C1	sos_unit	rma_coverage	np2	PASS	rc=0
+C1	sos_unit	rma_coverage	np3	PASS	rc=0
+C1	sos_unit	rma_coverage	np4	PASS	rc=0
+C1	sos_unit	self_collectives	*	pass	
+C1	sos_unit	self_collectives	np2	PASS	rc=0
+C1	sos_unit	self_collectives	np3	PASS	rc=0
+C1	sos_unit	self_collectives	np4	PASS	rc=0
+C1	sos_unit	set_fetch	*	pass	
+C1	sos_unit	set_fetch	np2	PASS	rc=0
+C1	sos_unit	set_fetch	np3	PASS	rc=0
+C1	sos_unit	set_fetch	np4	PASS	rc=0
+C1	sos_unit	set_lock	*	pass	
+C1	sos_unit	set_lock	np2	PASS	rc=0
+C1	sos_unit	set_lock	np3	PASS	rc=0
+C1	sos_unit	set_lock	np4	PASS	rc=0
+C1	sos_unit	shmalloc	*	pass	
+C1	sos_unit	shmalloc	np2	PASS	rc=0
+C1	sos_unit	shmalloc	np3	PASS	rc=0
+C1	sos_unit	shmalloc	np4	PASS	rc=0
+C1	sos_unit	shmem_info	*	pass	
+C1	sos_unit	shmem_info	np2	PASS	rc=0
+C1	sos_unit	shmem_info	np3	PASS	rc=0
+C1	sos_unit	shmem_info	np4	PASS	rc=0
+C1	sos_unit	shmemalign	*	pass	
+C1	sos_unit	shmemalign	np2	PASS	rc=0
+C1	sos_unit	shmemalign	np3	PASS	rc=0
+C1	sos_unit	shmemalign	np4	PASS	rc=0
+C1	sos_unit	shrealloc	*	pass	
+C1	sos_unit	shrealloc	np2	PASS	rc=0
+C1	sos_unit	shrealloc	np3	PASS	rc=0
+C1	sos_unit	shrealloc	np4	PASS	rc=0
+C1	sos_unit	sping	*	pass	
+C1	sos_unit	sping	np2	PASS	rc=0
+C1	sos_unit	sping	np3	PASS	rc=0
+C1	sos_unit	sping	np4	PASS	rc=0
+C1	sos_unit	strided_put	*	pass	
+C1	sos_unit	strided_put	np2	PASS	rc=0
+C1	sos_unit	strided_put	np3	SKIP	(needs np 2)
+C1	sos_unit	strided_put	np4	SKIP	(needs np 2)
+C1	sos_unit	swap1	*	pass	
+C1	sos_unit	swap1	np2	PASS	rc=0
+C1	sos_unit	swap1	np3	PASS	rc=0
+C1	sos_unit	swap1	np4	PASS	rc=0
+C1	sos_unit	swapm	*	pass	
+C1	sos_unit	swapm	np2	PASS	rc=0
+C1	sos_unit	swapm	np3	PASS	rc=0
+C1	sos_unit	swapm	np4	PASS	rc=0
+C1	sos_unit	test_lock	*	pass	
+C1	sos_unit	test_lock	np2	PASS	rc=0
+C1	sos_unit	test_lock	np3	PASS	rc=0
+C1	sos_unit	test_lock	np4	PASS	rc=0
+C1	sos_unit	test_lock_cswap	*	pass	
+C1	sos_unit	test_lock_cswap	np2	PASS	rc=0
+C1	sos_unit	test_lock_cswap	np3	PASS	rc=0
+C1	sos_unit	test_lock_cswap	np4	PASS	rc=0
+C1	sos_unit	to_all	*	pass	
+C1	sos_unit	to_all	np2	PASS	rc=0
+C1	sos_unit	to_all	np3	PASS	rc=0
+C1	sos_unit	to_all	np4	PASS	rc=0
+C1	sos_unit	waituntil	*	pass	
+C1	sos_unit	waituntil	np2	PASS	rc=0
+C1	sos_unit	waituntil	np3	PASS	rc=0
+C1	sos_unit	waituntil	np4	PASS	rc=0
+C1	sos_unit	zero_comm	*	pass	
+C1	sos_unit	zero_comm	np2	PASS	rc=0
+C1	sos_unit	zero_comm	np3	PASS	rc=0
+C1	sos_unit	zero_comm	np4	PASS	rc=0
+C1	sos_spec_example	-	-	OK	0/0 pass, 0 expected-fail, 0 skipped, 16 out of scope linkage 0/0
+C1	smoke	-	-	OK	23/23 pass linkage 23/23
+C1	smoke	alltoall	*	pass	
+C1	smoke	alltoall	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	alltoall	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	alltoall	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	amo_matrix	*	pass	
+C1	smoke	amo_matrix	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	amo_matrix	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	amo_matrix	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	barrier_active_set	*	pass	
+C1	smoke	barrier_active_set	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	barrier_active_set	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	barrier_active_set	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	collectives	*	pass	
+C1	smoke	collectives	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	collectives	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	collectives	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	deprecated	*	pass	
+C1	smoke	deprecated	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	deprecated	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	deprecated	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	finalize_put	*	pass	
+C1	smoke	finalize_put	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	finalize_put	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	finalize_put	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	global_exit	*	pass	
+C1	smoke	global_exit	np2	PASS	rc=3   noise=0   waiting=1
+C1	smoke	global_exit	np3	PASS	rc=3   noise=0   waiting=2
+C1	smoke	global_exit	np4	PASS	rc=3   noise=0   waiting=3
+C1	smoke	hello	*	pass	
+C1	smoke	hello	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	hello	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	hello	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	implicit_finalize	*	pass	
+C1	smoke	implicit_finalize	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	implicit_finalize	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	implicit_finalize	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	locks	*	pass	
+C1	smoke	locks	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	locks	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	locks	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	nbi_rma	*	pass	
+C1	smoke	nbi_rma	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	nbi_rma	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	nbi_rma	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	progress_self_amo	*	pass	
+C1	smoke	progress_self_amo	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	progress_self_amo	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	progress_self_amo	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	ptr_accessible	*	pass	
+C1	smoke	ptr_accessible	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	ptr_accessible	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	ptr_accessible	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	realloc_align	*	pass	
+C1	smoke	realloc_align	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	realloc_align	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	realloc_align	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	reductions	*	pass	
+C1	smoke	reductions	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	reductions	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	reductions	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	reductions_ext	*	pass	
+C1	smoke	reductions_ext	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	reductions_ext	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	reductions_ext	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	ring_putmem	*	pass	
+C1	smoke	ring_putmem	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	ring_putmem	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	ring_putmem	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	static_data	*	pass	
+C1	smoke	static_data	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	static_data	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	static_data	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	strided_rma	*	pass	
+C1	smoke	strided_rma	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	strided_rma	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	strided_rma	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	typed_rma	*	pass	
+C1	smoke	typed_rma	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	typed_rma	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	typed_rma	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	wait_pingpong	*	pass	
+C1	smoke	wait_pingpong	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	wait_pingpong	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	wait_pingpong	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	wait_serves_peers	*	pass	
+C1	smoke	wait_serves_peers	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	wait_serves_peers	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	wait_serves_peers	np4	PASS	rc=0   noise=0   waiting=0
+C1	smoke	zero_length	*	pass	
+C1	smoke	zero_length	np2	PASS	rc=0   noise=0   waiting=0
+C1	smoke	zero_length	np3	PASS	rc=0   noise=0   waiting=0
+C1	smoke	zero_length	np4	PASS	rc=0   noise=0   waiting=0
+C2	symbols	-	-	OK	226/226 implemented linkage 0/0
+C2	symbols	symbol_audit	*	pass	226/226 implemented (v1.3)
+C2	spec_examples	-	-	OK	25/26 pass, 0 expected-fail, 1 ignored, 0 skipped linkage 25/25
+C2	spec_examples	hello-openshmem	*	pass	
+C2	spec_examples	hello-openshmem	np2	PASS	rc=0 output=doc
+C2	spec_examples	hello-openshmem	np3	PASS	rc=0 output=doc
+C2	spec_examples	hello-openshmem	np4	PASS	rc=0 output=doc
+C2	spec_examples	shmem_add_example	*	ignored	(spec example bug: `old = shmem_add(...)` assigns the void result (§shmem_add returns void))
+C2	spec_examples	shmem_alltoall_example	*	pass	
+C2	spec_examples	shmem_alltoall_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_alltoall_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_alltoall_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_alltoalls_example	*	pass	
+C2	spec_examples	shmem_alltoalls_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_alltoalls_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_alltoalls_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_barrier_example	*	pass	
+C2	spec_examples	shmem_barrier_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_barrier_example	np3	SKIP	(needs np even)
+C2	spec_examples	shmem_barrier_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_barrierall_example	*	pass	
+C2	spec_examples	shmem_barrierall_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_barrierall_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_barrierall_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_broadcast_example	*	pass	
+C2	spec_examples	shmem_broadcast_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_broadcast_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_broadcast_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_collect_example	*	pass	
+C2	spec_examples	shmem_collect_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_collect_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_collect_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_cswap_example	*	pass	
+C2	spec_examples	shmem_cswap_example	np2	PASS	rc=1 output=doc
+C2	spec_examples	shmem_cswap_example	np3	PASS	rc=1 output=doc
+C2	spec_examples	shmem_cswap_example	np4	PASS	rc=1 output=doc
+C2	spec_examples	shmem_fadd_example	*	pass	
+C2	spec_examples	shmem_fadd_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_fadd_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_fadd_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_fence_example	*	pass	
+C2	spec_examples	shmem_fence_example	np2	SKIP	(needs np 3+)
+C2	spec_examples	shmem_fence_example	np3	PASS	rc=1 output=derived
+C2	spec_examples	shmem_fence_example	np4	PASS	rc=1 output=derived
+C2	spec_examples	shmem_finalize_example	*	pass	
+C2	spec_examples	shmem_finalize_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_finalize_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_finalize_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_finc_example	*	pass	
+C2	spec_examples	shmem_finc_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_finc_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_finc_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_g_example	*	pass	
+C2	spec_examples	shmem_g_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_g_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_g_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_global_exit_example	*	pass	
+C2	spec_examples	shmem_global_exit_example	np2	PASS	rc=1 output=derived
+C2	spec_examples	shmem_global_exit_example	np3	PASS	rc=1 output=derived
+C2	spec_examples	shmem_global_exit_example	np4	PASS	rc=1 output=derived
+C2	spec_examples	shmem_inc_example	*	pass	
+C2	spec_examples	shmem_inc_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_inc_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_inc_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_iput_example	*	pass	
+C2	spec_examples	shmem_iput_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_iput_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_iput_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_lock_example	*	pass	
+C2	spec_examples	shmem_lock_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_lock_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_lock_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_mype_example	*	pass	
+C2	spec_examples	shmem_mype_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_mype_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_mype_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_npes_example	*	pass	
+C2	spec_examples	shmem_npes_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_npes_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_npes_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_p_example	*	pass	
+C2	spec_examples	shmem_p_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_p_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_p_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_ptr_example	*	pass	
+C2	spec_examples	shmem_ptr_example	np2	PASS	rc=1 output=derived
+C2	spec_examples	shmem_ptr_example	np3	PASS	rc=1 output=derived
+C2	spec_examples	shmem_ptr_example	np4	PASS	rc=1 output=derived
+C2	spec_examples	shmem_put_example	*	pass	
+C2	spec_examples	shmem_put_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_put_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_put_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	shmem_quiet_example	*	pass	
+C2	spec_examples	shmem_quiet_example	np2	SKIP	(needs np 3+)
+C2	spec_examples	shmem_quiet_example	np3	PASS	rc=0 output=doc
+C2	spec_examples	shmem_quiet_example	np4	PASS	rc=0 output=doc
+C2	spec_examples	shmem_swap_example	*	pass	
+C2	spec_examples	shmem_swap_example	np2	PASS	rc=0 output=derived
+C2	spec_examples	shmem_swap_example	np3	PASS	rc=0 output=derived
+C2	spec_examples	shmem_swap_example	np4	PASS	rc=0 output=derived
+C2	spec_examples	writing_shmem_example	*	pass	
+C2	spec_examples	writing_shmem_example	np2	PASS	rc=0 output=doc
+C2	spec_examples	writing_shmem_example	np3	PASS	rc=0 output=doc
+C2	spec_examples	writing_shmem_example	np4	PASS	rc=0 output=doc
+C2	sos_unit	-	-	OK	66/66 pass, 0 expected-fail, 0 skipped, 25 out of scope linkage 66/66
+C2	sos_unit	accessible_ping	*	pass	
+C2	sos_unit	accessible_ping	np2	PASS	rc=0
+C2	sos_unit	accessible_ping	np3	PASS	rc=0
+C2	sos_unit	accessible_ping	np4	PASS	rc=0
+C2	sos_unit	alltoall	*	pass	
+C2	sos_unit	alltoall	np2	PASS	rc=0
+C2	sos_unit	alltoall	np3	PASS	rc=0
+C2	sos_unit	alltoall	np4	PASS	rc=0
+C2	sos_unit	alltoalls	*	pass	
+C2	sos_unit	alltoalls	np2	PASS	rc=0
+C2	sos_unit	alltoalls	np3	PASS	rc=0
+C2	sos_unit	alltoalls	np4	PASS	rc=0
+C2	sos_unit	atomic_inc	*	pass	
+C2	sos_unit	atomic_inc	np2	PASS	rc=0
+C2	sos_unit	atomic_inc	np3	PASS	rc=0
+C2	sos_unit	atomic_inc	np4	PASS	rc=0
+C2	sos_unit	barrier	*	pass	
+C2	sos_unit	barrier	np2	PASS	rc=0
+C2	sos_unit	barrier	np3	PASS	rc=0
+C2	sos_unit	barrier	np4	PASS	rc=0
+C2	sos_unit	bcast	*	pass	
+C2	sos_unit	bcast	np2	PASS	rc=0
+C2	sos_unit	bcast	np3	PASS	rc=0
+C2	sos_unit	bcast	np4	PASS	rc=0
+C2	sos_unit	big_reduction	*	pass	
+C2	sos_unit	big_reduction	np2	PASS	rc=0
+C2	sos_unit	big_reduction	np3	PASS	rc=0
+C2	sos_unit	big_reduction	np4	PASS	rc=0
+C2	sos_unit	broadcast_active_set	*	pass	
+C2	sos_unit	broadcast_active_set	np2	PASS	rc=0
+C2	sos_unit	broadcast_active_set	np3	PASS	rc=0
+C2	sos_unit	broadcast_active_set	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_add	*	pass	
+C2	sos_unit	c11_test_shmem_add	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_add	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_add	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_fetch	*	pass	
+C2	sos_unit	c11_test_shmem_fetch	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_fetch	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_fetch	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_g	*	pass	
+C2	sos_unit	c11_test_shmem_g	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_g	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_g	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_get	*	pass	
+C2	sos_unit	c11_test_shmem_get	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_get	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_get	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_inc	*	pass	
+C2	sos_unit	c11_test_shmem_inc	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_inc	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_inc	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_p	*	pass	
+C2	sos_unit	c11_test_shmem_p	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_p	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_p	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_put	*	pass	
+C2	sos_unit	c11_test_shmem_put	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_put	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_put	np4	PASS	rc=0
+C2	sos_unit	c11_test_shmem_set	*	pass	
+C2	sos_unit	c11_test_shmem_set	np2	PASS	rc=0
+C2	sos_unit	c11_test_shmem_set	np3	PASS	rc=0
+C2	sos_unit	c11_test_shmem_set	np4	PASS	rc=0
+C2	sos_unit	circular_shift	*	pass	
+C2	sos_unit	circular_shift	np2	PASS	rc=0
+C2	sos_unit	circular_shift	np3	PASS	rc=0
+C2	sos_unit	circular_shift	np4	PASS	rc=0
+C2	sos_unit	collect	*	pass	
+C2	sos_unit	collect	np2	PASS	rc=0
+C2	sos_unit	collect	np3	PASS	rc=0
+C2	sos_unit	collect	np4	PASS	rc=0
+C2	sos_unit	collect_active_set	*	pass	
+C2	sos_unit	collect_active_set	np2	PASS	rc=0
+C2	sos_unit	collect_active_set	np3	PASS	rc=0
+C2	sos_unit	collect_active_set	np4	PASS	rc=0
+C2	sos_unit	cswap	*	pass	
+C2	sos_unit	cswap	np2	PASS	rc=0
+C2	sos_unit	cswap	np3	PASS	rc=0
+C2	sos_unit	cswap	np4	PASS	rc=0
+C2	sos_unit	fcollect64	*	pass	
+C2	sos_unit	fcollect64	np2	PASS	rc=0
+C2	sos_unit	fcollect64	np3	PASS	rc=0
+C2	sos_unit	fcollect64	np4	PASS	rc=0
+C2	sos_unit	get1	*	pass	
+C2	sos_unit	get1	np2	PASS	rc=0
+C2	sos_unit	get1	np3	PASS	rc=0
+C2	sos_unit	get1	np4	PASS	rc=0
+C2	sos_unit	get_g	*	pass	
+C2	sos_unit	get_g	np2	PASS	rc=0
+C2	sos_unit	get_g	np3	PASS	rc=0
+C2	sos_unit	get_g	np4	PASS	rc=0
+C2	sos_unit	get_nbi	*	pass	
+C2	sos_unit	get_nbi	np2	PASS	rc=0
+C2	sos_unit	get_nbi	np3	PASS	rc=0
+C2	sos_unit	get_nbi	np4	PASS	rc=0
+C2	sos_unit	global_exit	*	pass	
+C2	sos_unit	global_exit	np2	PASS	rc=0
+C2	sos_unit	global_exit	np3	PASS	rc=0
+C2	sos_unit	global_exit	np4	PASS	rc=0
+C2	sos_unit	hello	*	pass	
+C2	sos_unit	hello	np2	PASS	rc=0
+C2	sos_unit	hello	np3	PASS	rc=0
+C2	sos_unit	hello	np4	PASS	rc=0
+C2	sos_unit	ipgm	*	pass	
+C2	sos_unit	ipgm	np2	PASS	rc=0
+C2	sos_unit	ipgm	np3	PASS	rc=0
+C2	sos_unit	ipgm	np4	PASS	rc=0
+C2	sos_unit	iput-iget	*	pass	
+C2	sos_unit	iput-iget	np2	PASS	rc=0
+C2	sos_unit	iput-iget	np3	PASS	rc=0
+C2	sos_unit	iput-iget	np4	PASS	rc=0
+C2	sos_unit	iput128	*	pass	
+C2	sos_unit	iput128	np2	PASS	rc=0
+C2	sos_unit	iput128	np3	PASS	rc=0
+C2	sos_unit	iput128	np4	PASS	rc=0
+C2	sos_unit	iput32	*	pass	
+C2	sos_unit	iput32	np2	PASS	rc=0
+C2	sos_unit	iput32	np3	PASS	rc=0
+C2	sos_unit	iput32	np4	PASS	rc=0
+C2	sos_unit	iput64	*	pass	
+C2	sos_unit	iput64	np2	PASS	rc=0
+C2	sos_unit	iput64	np3	PASS	rc=0
+C2	sos_unit	iput64	np4	PASS	rc=0
+C2	sos_unit	iput_double	*	pass	
+C2	sos_unit	iput_double	np2	PASS	rc=0
+C2	sos_unit	iput_double	np3	PASS	rc=0
+C2	sos_unit	iput_double	np4	PASS	rc=0
+C2	sos_unit	iput_float	*	pass	
+C2	sos_unit	iput_float	np2	PASS	rc=0
+C2	sos_unit	iput_float	np3	PASS	rc=0
+C2	sos_unit	iput_float	np4	PASS	rc=0
+C2	sos_unit	iput_long	*	pass	
+C2	sos_unit	iput_long	np2	PASS	rc=0
+C2	sos_unit	iput_long	np3	PASS	rc=0
+C2	sos_unit	iput_long	np4	PASS	rc=0
+C2	sos_unit	iput_longdouble	*	pass	
+C2	sos_unit	iput_longdouble	np2	PASS	rc=0
+C2	sos_unit	iput_longdouble	np3	PASS	rc=0
+C2	sos_unit	iput_longdouble	np4	PASS	rc=0
+C2	sos_unit	iput_longlong	*	pass	
+C2	sos_unit	iput_longlong	np2	PASS	rc=0
+C2	sos_unit	iput_longlong	np3	PASS	rc=0
+C2	sos_unit	iput_longlong	np4	PASS	rc=0
+C2	sos_unit	iput_short	*	pass	
+C2	sos_unit	iput_short	np2	PASS	rc=0
+C2	sos_unit	iput_short	np3	PASS	rc=0
+C2	sos_unit	iput_short	np4	PASS	rc=0
+C2	sos_unit	max_reduction	*	pass	
+C2	sos_unit	max_reduction	np2	PASS	rc=0
+C2	sos_unit	max_reduction	np3	PASS	rc=0
+C2	sos_unit	max_reduction	np4	PASS	rc=0
+C2	sos_unit	micro_unit_shmem	*	pass	
+C2	sos_unit	micro_unit_shmem	np2	PASS	rc=0
+C2	sos_unit	micro_unit_shmem	np3	SKIP	(needs np 2)
+C2	sos_unit	micro_unit_shmem	np4	SKIP	(needs np 2)
+C2	sos_unit	nop_collectives	*	pass	
+C2	sos_unit	nop_collectives	np2	PASS	rc=0
+C2	sos_unit	nop_collectives	np3	PASS	rc=0
+C2	sos_unit	nop_collectives	np4	PASS	rc=0
+C2	sos_unit	ns	*	pass	
+C2	sos_unit	ns	np2	PASS	rc=0
+C2	sos_unit	ns	np3	PASS	rc=0
+C2	sos_unit	ns	np4	PASS	rc=0
+C2	sos_unit	pi	*	pass	
+C2	sos_unit	pi	np2	PASS	rc=0
+C2	sos_unit	pi	np3	PASS	rc=0
+C2	sos_unit	pi	np4	PASS	rc=0
+C2	sos_unit	ping	*	pass	
+C2	sos_unit	ping	np2	PASS	rc=0
+C2	sos_unit	ping	np3	PASS	rc=0
+C2	sos_unit	ping	np4	PASS	rc=0
+C2	sos_unit	pingpong	*	pass	
+C2	sos_unit	pingpong	np2	PASS	rc=0
+C2	sos_unit	pingpong	np3	PASS	rc=0
+C2	sos_unit	pingpong	np4	PASS	rc=0
+C2	sos_unit	pingpong-short	*	pass	
+C2	sos_unit	pingpong-short	np2	PASS	rc=0
+C2	sos_unit	pingpong-short	np3	PASS	rc=0
+C2	sos_unit	pingpong-short	np4	PASS	rc=0
+C2	sos_unit	put1	*	pass	
+C2	sos_unit	put1	np2	PASS	rc=0
+C2	sos_unit	put1	np3	PASS	rc=0
+C2	sos_unit	put1	np4	PASS	rc=0
+C2	sos_unit	put_nbi	*	pass	
+C2	sos_unit	put_nbi	np2	PASS	rc=0
+C2	sos_unit	put_nbi	np3	PASS	rc=0
+C2	sos_unit	put_nbi	np4	PASS	rc=0
+C2	sos_unit	reduce_active_set	*	pass	
+C2	sos_unit	reduce_active_set	np2	PASS	rc=0
+C2	sos_unit	reduce_active_set	np3	PASS	rc=0
+C2	sos_unit	reduce_active_set	np4	PASS	rc=0
+C2	sos_unit	repeated_barriers	*	pass	
+C2	sos_unit	repeated_barriers	np2	PASS	rc=0
+C2	sos_unit	repeated_barriers	np3	PASS	rc=0
+C2	sos_unit	repeated_barriers	np4	PASS	rc=0
+C2	sos_unit	rma_coverage	*	pass	
+C2	sos_unit	rma_coverage	np2	PASS	rc=0
+C2	sos_unit	rma_coverage	np3	PASS	rc=0
+C2	sos_unit	rma_coverage	np4	PASS	rc=0
+C2	sos_unit	self_collectives	*	pass	
+C2	sos_unit	self_collectives	np2	PASS	rc=0
+C2	sos_unit	self_collectives	np3	PASS	rc=0
+C2	sos_unit	self_collectives	np4	PASS	rc=0
+C2	sos_unit	set_fetch	*	pass	
+C2	sos_unit	set_fetch	np2	PASS	rc=0
+C2	sos_unit	set_fetch	np3	PASS	rc=0
+C2	sos_unit	set_fetch	np4	PASS	rc=0
+C2	sos_unit	set_lock	*	pass	
+C2	sos_unit	set_lock	np2	PASS	rc=0
+C2	sos_unit	set_lock	np3	PASS	rc=0
+C2	sos_unit	set_lock	np4	PASS	rc=0
+C2	sos_unit	shmalloc	*	pass	
+C2	sos_unit	shmalloc	np2	PASS	rc=0
+C2	sos_unit	shmalloc	np3	PASS	rc=0
+C2	sos_unit	shmalloc	np4	PASS	rc=0
+C2	sos_unit	shmem_info	*	pass	
+C2	sos_unit	shmem_info	np2	PASS	rc=0
+C2	sos_unit	shmem_info	np3	PASS	rc=0
+C2	sos_unit	shmem_info	np4	PASS	rc=0
+C2	sos_unit	shmemalign	*	pass	
+C2	sos_unit	shmemalign	np2	PASS	rc=0
+C2	sos_unit	shmemalign	np3	PASS	rc=0
+C2	sos_unit	shmemalign	np4	PASS	rc=0
+C2	sos_unit	shrealloc	*	pass	
+C2	sos_unit	shrealloc	np2	PASS	rc=0
+C2	sos_unit	shrealloc	np3	PASS	rc=0
+C2	sos_unit	shrealloc	np4	PASS	rc=0
+C2	sos_unit	sping	*	pass	
+C2	sos_unit	sping	np2	PASS	rc=0
+C2	sos_unit	sping	np3	PASS	rc=0
+C2	sos_unit	sping	np4	PASS	rc=0
+C2	sos_unit	strided_put	*	pass	
+C2	sos_unit	strided_put	np2	PASS	rc=0
+C2	sos_unit	strided_put	np3	SKIP	(needs np 2)
+C2	sos_unit	strided_put	np4	SKIP	(needs np 2)
+C2	sos_unit	swap1	*	pass	
+C2	sos_unit	swap1	np2	PASS	rc=0
+C2	sos_unit	swap1	np3	PASS	rc=0
+C2	sos_unit	swap1	np4	PASS	rc=0
+C2	sos_unit	swapm	*	pass	
+C2	sos_unit	swapm	np2	PASS	rc=0
+C2	sos_unit	swapm	np3	PASS	rc=0
+C2	sos_unit	swapm	np4	PASS	rc=0
+C2	sos_unit	test_lock	*	pass	
+C2	sos_unit	test_lock	np2	PASS	rc=0
+C2	sos_unit	test_lock	np3	PASS	rc=0
+C2	sos_unit	test_lock	np4	PASS	rc=0
+C2	sos_unit	test_lock_cswap	*	pass	
+C2	sos_unit	test_lock_cswap	np2	PASS	rc=0
+C2	sos_unit	test_lock_cswap	np3	PASS	rc=0
+C2	sos_unit	test_lock_cswap	np4	PASS	rc=0
+C2	sos_unit	to_all	*	pass	
+C2	sos_unit	to_all	np2	PASS	rc=0
+C2	sos_unit	to_all	np3	PASS	rc=0
+C2	sos_unit	to_all	np4	PASS	rc=0
+C2	sos_unit	waituntil	*	pass	
+C2	sos_unit	waituntil	np2	PASS	rc=0
+C2	sos_unit	waituntil	np3	PASS	rc=0
+C2	sos_unit	waituntil	np4	PASS	rc=0
+C2	sos_unit	zero_comm	*	pass	
+C2	sos_unit	zero_comm	np2	PASS	rc=0
+C2	sos_unit	zero_comm	np3	PASS	rc=0
+C2	sos_unit	zero_comm	np4	PASS	rc=0
+C2	sos_spec_example	-	-	OK	0/0 pass, 0 expected-fail, 0 skipped, 16 out of scope linkage 0/0
+C2	smoke	-	-	OK	23/23 pass linkage 23/23
+C2	smoke	alltoall	*	pass	
+C2	smoke	alltoall	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	alltoall	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	alltoall	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	amo_matrix	*	pass	
+C2	smoke	amo_matrix	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	amo_matrix	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	amo_matrix	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	barrier_active_set	*	pass	
+C2	smoke	barrier_active_set	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	barrier_active_set	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	barrier_active_set	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	collectives	*	pass	
+C2	smoke	collectives	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	collectives	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	collectives	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	deprecated	*	pass	
+C2	smoke	deprecated	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	deprecated	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	deprecated	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	finalize_put	*	pass	
+C2	smoke	finalize_put	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	finalize_put	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	finalize_put	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	global_exit	*	pass	
+C2	smoke	global_exit	np2	PASS	rc=3   noise=0   waiting=1
+C2	smoke	global_exit	np3	PASS	rc=3   noise=0   waiting=2
+C2	smoke	global_exit	np4	PASS	rc=3   noise=0   waiting=3
+C2	smoke	hello	*	pass	
+C2	smoke	hello	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	hello	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	hello	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	implicit_finalize	*	pass	
+C2	smoke	implicit_finalize	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	implicit_finalize	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	implicit_finalize	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	locks	*	pass	
+C2	smoke	locks	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	locks	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	locks	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	nbi_rma	*	pass	
+C2	smoke	nbi_rma	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	nbi_rma	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	nbi_rma	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	progress_self_amo	*	pass	
+C2	smoke	progress_self_amo	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	progress_self_amo	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	progress_self_amo	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	ptr_accessible	*	pass	
+C2	smoke	ptr_accessible	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	ptr_accessible	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	ptr_accessible	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	realloc_align	*	pass	
+C2	smoke	realloc_align	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	realloc_align	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	realloc_align	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	reductions	*	pass	
+C2	smoke	reductions	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	reductions	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	reductions	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	reductions_ext	*	pass	
+C2	smoke	reductions_ext	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	reductions_ext	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	reductions_ext	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	ring_putmem	*	pass	
+C2	smoke	ring_putmem	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	ring_putmem	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	ring_putmem	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	static_data	*	pass	
+C2	smoke	static_data	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	static_data	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	static_data	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	strided_rma	*	pass	
+C2	smoke	strided_rma	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	strided_rma	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	strided_rma	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	typed_rma	*	pass	
+C2	smoke	typed_rma	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	typed_rma	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	typed_rma	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	wait_pingpong	*	pass	
+C2	smoke	wait_pingpong	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	wait_pingpong	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	wait_pingpong	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	wait_serves_peers	*	pass	
+C2	smoke	wait_serves_peers	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	wait_serves_peers	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	wait_serves_peers	np4	PASS	rc=0   noise=0   waiting=0
+C2	smoke	zero_length	*	pass	
+C2	smoke	zero_length	np2	PASS	rc=0   noise=0   waiting=0
+C2	smoke	zero_length	np3	PASS	rc=0   noise=0   waiting=0
+C2	smoke	zero_length	np4	PASS	rc=0   noise=0   waiting=0
+N1	symbols	-	-	OK	226/226 implemented linkage 0/0
+N1	symbols	symbol_audit	*	pass	226/226 implemented (v1.3)
+N1	spec_examples	-	-	OK	25/26 pass, 0 expected-fail, 1 ignored, 0 skipped linkage 25/25
+N1	spec_examples	hello-openshmem	*	pass	
+N1	spec_examples	hello-openshmem	np2	PASS	rc=0 output=doc
+N1	spec_examples	hello-openshmem	np3	PASS	rc=0 output=doc
+N1	spec_examples	hello-openshmem	np4	PASS	rc=0 output=doc
+N1	spec_examples	shmem_add_example	*	ignored	(spec example bug: `old = shmem_add(...)` assigns the void result (§shmem_add returns void))
+N1	spec_examples	shmem_alltoall_example	*	pass	
+N1	spec_examples	shmem_alltoall_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_alltoall_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_alltoall_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_alltoalls_example	*	pass	
+N1	spec_examples	shmem_alltoalls_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_alltoalls_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_alltoalls_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_barrier_example	*	pass	
+N1	spec_examples	shmem_barrier_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_barrier_example	np3	SKIP	(needs np even)
+N1	spec_examples	shmem_barrier_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_barrierall_example	*	pass	
+N1	spec_examples	shmem_barrierall_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_barrierall_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_barrierall_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_broadcast_example	*	pass	
+N1	spec_examples	shmem_broadcast_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_broadcast_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_broadcast_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_collect_example	*	pass	
+N1	spec_examples	shmem_collect_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_collect_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_collect_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_cswap_example	*	pass	
+N1	spec_examples	shmem_cswap_example	np2	PASS	rc=1 output=doc
+N1	spec_examples	shmem_cswap_example	np3	PASS	rc=1 output=doc
+N1	spec_examples	shmem_cswap_example	np4	PASS	rc=1 output=doc
+N1	spec_examples	shmem_fadd_example	*	pass	
+N1	spec_examples	shmem_fadd_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_fadd_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_fadd_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_fence_example	*	pass	
+N1	spec_examples	shmem_fence_example	np2	SKIP	(needs np 3+)
+N1	spec_examples	shmem_fence_example	np3	PASS	rc=1 output=derived
+N1	spec_examples	shmem_fence_example	np4	PASS	rc=1 output=derived
+N1	spec_examples	shmem_finalize_example	*	pass	
+N1	spec_examples	shmem_finalize_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_finalize_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_finalize_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_finc_example	*	pass	
+N1	spec_examples	shmem_finc_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_finc_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_finc_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_g_example	*	pass	
+N1	spec_examples	shmem_g_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_g_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_g_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_global_exit_example	*	pass	
+N1	spec_examples	shmem_global_exit_example	np2	PASS	rc=1 output=derived
+N1	spec_examples	shmem_global_exit_example	np3	PASS	rc=1 output=derived
+N1	spec_examples	shmem_global_exit_example	np4	PASS	rc=1 output=derived
+N1	spec_examples	shmem_inc_example	*	pass	
+N1	spec_examples	shmem_inc_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_inc_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_inc_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_iput_example	*	pass	
+N1	spec_examples	shmem_iput_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_iput_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_iput_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_lock_example	*	pass	
+N1	spec_examples	shmem_lock_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_lock_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_lock_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_mype_example	*	pass	
+N1	spec_examples	shmem_mype_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_mype_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_mype_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_npes_example	*	pass	
+N1	spec_examples	shmem_npes_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_npes_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_npes_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_p_example	*	pass	
+N1	spec_examples	shmem_p_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_p_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_p_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_ptr_example	*	pass	
+N1	spec_examples	shmem_ptr_example	np2	PASS	rc=1 output=derived
+N1	spec_examples	shmem_ptr_example	np3	PASS	rc=1 output=derived
+N1	spec_examples	shmem_ptr_example	np4	PASS	rc=1 output=derived
+N1	spec_examples	shmem_put_example	*	pass	
+N1	spec_examples	shmem_put_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_put_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_put_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	shmem_quiet_example	*	pass	
+N1	spec_examples	shmem_quiet_example	np2	SKIP	(needs np 3+)
+N1	spec_examples	shmem_quiet_example	np3	PASS	rc=0 output=doc
+N1	spec_examples	shmem_quiet_example	np4	PASS	rc=0 output=doc
+N1	spec_examples	shmem_swap_example	*	pass	
+N1	spec_examples	shmem_swap_example	np2	PASS	rc=0 output=derived
+N1	spec_examples	shmem_swap_example	np3	PASS	rc=0 output=derived
+N1	spec_examples	shmem_swap_example	np4	PASS	rc=0 output=derived
+N1	spec_examples	writing_shmem_example	*	pass	
+N1	spec_examples	writing_shmem_example	np2	PASS	rc=0 output=doc
+N1	spec_examples	writing_shmem_example	np3	PASS	rc=0 output=doc
+N1	spec_examples	writing_shmem_example	np4	PASS	rc=0 output=doc
+N1	sos_unit	-	-	OK	66/66 pass, 0 expected-fail, 0 skipped, 25 out of scope linkage 66/66
+N1	sos_unit	accessible_ping	*	pass	
+N1	sos_unit	accessible_ping	np2	PASS	rc=0
+N1	sos_unit	accessible_ping	np3	PASS	rc=0
+N1	sos_unit	accessible_ping	np4	PASS	rc=0
+N1	sos_unit	alltoall	*	pass	
+N1	sos_unit	alltoall	np2	PASS	rc=0
+N1	sos_unit	alltoall	np3	PASS	rc=0
+N1	sos_unit	alltoall	np4	PASS	rc=0
+N1	sos_unit	alltoalls	*	pass	
+N1	sos_unit	alltoalls	np2	PASS	rc=0
+N1	sos_unit	alltoalls	np3	PASS	rc=0
+N1	sos_unit	alltoalls	np4	PASS	rc=0
+N1	sos_unit	atomic_inc	*	pass	
+N1	sos_unit	atomic_inc	np2	PASS	rc=0
+N1	sos_unit	atomic_inc	np3	PASS	rc=0
+N1	sos_unit	atomic_inc	np4	PASS	rc=0
+N1	sos_unit	barrier	*	pass	
+N1	sos_unit	barrier	np2	PASS	rc=0
+N1	sos_unit	barrier	np3	PASS	rc=0
+N1	sos_unit	barrier	np4	PASS	rc=0
+N1	sos_unit	bcast	*	pass	
+N1	sos_unit	bcast	np2	PASS	rc=0
+N1	sos_unit	bcast	np3	PASS	rc=0
+N1	sos_unit	bcast	np4	PASS	rc=0
+N1	sos_unit	big_reduction	*	pass	
+N1	sos_unit	big_reduction	np2	PASS	rc=0
+N1	sos_unit	big_reduction	np3	PASS	rc=0
+N1	sos_unit	big_reduction	np4	PASS	rc=0
+N1	sos_unit	broadcast_active_set	*	pass	
+N1	sos_unit	broadcast_active_set	np2	PASS	rc=0
+N1	sos_unit	broadcast_active_set	np3	PASS	rc=0
+N1	sos_unit	broadcast_active_set	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_add	*	pass	
+N1	sos_unit	c11_test_shmem_add	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_add	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_add	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_fetch	*	pass	
+N1	sos_unit	c11_test_shmem_fetch	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_fetch	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_fetch	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_g	*	pass	
+N1	sos_unit	c11_test_shmem_g	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_g	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_g	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_get	*	pass	
+N1	sos_unit	c11_test_shmem_get	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_get	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_get	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_inc	*	pass	
+N1	sos_unit	c11_test_shmem_inc	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_inc	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_inc	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_p	*	pass	
+N1	sos_unit	c11_test_shmem_p	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_p	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_p	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_put	*	pass	
+N1	sos_unit	c11_test_shmem_put	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_put	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_put	np4	PASS	rc=0
+N1	sos_unit	c11_test_shmem_set	*	pass	
+N1	sos_unit	c11_test_shmem_set	np2	PASS	rc=0
+N1	sos_unit	c11_test_shmem_set	np3	PASS	rc=0
+N1	sos_unit	c11_test_shmem_set	np4	PASS	rc=0
+N1	sos_unit	circular_shift	*	pass	
+N1	sos_unit	circular_shift	np2	PASS	rc=0
+N1	sos_unit	circular_shift	np3	PASS	rc=0
+N1	sos_unit	circular_shift	np4	PASS	rc=0
+N1	sos_unit	collect	*	pass	
+N1	sos_unit	collect	np2	PASS	rc=0
+N1	sos_unit	collect	np3	PASS	rc=0
+N1	sos_unit	collect	np4	PASS	rc=0
+N1	sos_unit	collect_active_set	*	pass	
+N1	sos_unit	collect_active_set	np2	PASS	rc=0
+N1	sos_unit	collect_active_set	np3	PASS	rc=0
+N1	sos_unit	collect_active_set	np4	PASS	rc=0
+N1	sos_unit	cswap	*	pass	
+N1	sos_unit	cswap	np2	PASS	rc=0
+N1	sos_unit	cswap	np3	PASS	rc=0
+N1	sos_unit	cswap	np4	PASS	rc=0
+N1	sos_unit	fcollect64	*	pass	
+N1	sos_unit	fcollect64	np2	PASS	rc=0
+N1	sos_unit	fcollect64	np3	PASS	rc=0
+N1	sos_unit	fcollect64	np4	PASS	rc=0
+N1	sos_unit	get1	*	pass	
+N1	sos_unit	get1	np2	PASS	rc=0
+N1	sos_unit	get1	np3	PASS	rc=0
+N1	sos_unit	get1	np4	PASS	rc=0
+N1	sos_unit	get_g	*	pass	
+N1	sos_unit	get_g	np2	PASS	rc=0
+N1	sos_unit	get_g	np3	PASS	rc=0
+N1	sos_unit	get_g	np4	PASS	rc=0
+N1	sos_unit	get_nbi	*	pass	
+N1	sos_unit	get_nbi	np2	PASS	rc=0
+N1	sos_unit	get_nbi	np3	PASS	rc=0
+N1	sos_unit	get_nbi	np4	PASS	rc=0
+N1	sos_unit	global_exit	*	pass	
+N1	sos_unit	global_exit	np2	PASS	rc=0
+N1	sos_unit	global_exit	np3	PASS	rc=0
+N1	sos_unit	global_exit	np4	PASS	rc=0
+N1	sos_unit	hello	*	pass	
+N1	sos_unit	hello	np2	PASS	rc=0
+N1	sos_unit	hello	np3	PASS	rc=0
+N1	sos_unit	hello	np4	PASS	rc=0
+N1	sos_unit	ipgm	*	pass	
+N1	sos_unit	ipgm	np2	PASS	rc=0
+N1	sos_unit	ipgm	np3	PASS	rc=0
+N1	sos_unit	ipgm	np4	PASS	rc=0
+N1	sos_unit	iput-iget	*	pass	
+N1	sos_unit	iput-iget	np2	PASS	rc=0
+N1	sos_unit	iput-iget	np3	PASS	rc=0
+N1	sos_unit	iput-iget	np4	PASS	rc=0
+N1	sos_unit	iput128	*	pass	
+N1	sos_unit	iput128	np2	PASS	rc=0
+N1	sos_unit	iput128	np3	PASS	rc=0
+N1	sos_unit	iput128	np4	PASS	rc=0
+N1	sos_unit	iput32	*	pass	
+N1	sos_unit	iput32	np2	PASS	rc=0
+N1	sos_unit	iput32	np3	PASS	rc=0
+N1	sos_unit	iput32	np4	PASS	rc=0
+N1	sos_unit	iput64	*	pass	
+N1	sos_unit	iput64	np2	PASS	rc=0
+N1	sos_unit	iput64	np3	PASS	rc=0
+N1	sos_unit	iput64	np4	PASS	rc=0
+N1	sos_unit	iput_double	*	pass	
+N1	sos_unit	iput_double	np2	PASS	rc=0
+N1	sos_unit	iput_double	np3	PASS	rc=0
+N1	sos_unit	iput_double	np4	PASS	rc=0
+N1	sos_unit	iput_float	*	pass	
+N1	sos_unit	iput_float	np2	PASS	rc=0
+N1	sos_unit	iput_float	np3	PASS	rc=0
+N1	sos_unit	iput_float	np4	PASS	rc=0
+N1	sos_unit	iput_long	*	pass	
+N1	sos_unit	iput_long	np2	PASS	rc=0
+N1	sos_unit	iput_long	np3	PASS	rc=0
+N1	sos_unit	iput_long	np4	PASS	rc=0
+N1	sos_unit	iput_longdouble	*	pass	
+N1	sos_unit	iput_longdouble	np2	PASS	rc=0
+N1	sos_unit	iput_longdouble	np3	PASS	rc=0
+N1	sos_unit	iput_longdouble	np4	PASS	rc=0
+N1	sos_unit	iput_longlong	*	pass	
+N1	sos_unit	iput_longlong	np2	PASS	rc=0
+N1	sos_unit	iput_longlong	np3	PASS	rc=0
+N1	sos_unit	iput_longlong	np4	PASS	rc=0
+N1	sos_unit	iput_short	*	pass	
+N1	sos_unit	iput_short	np2	PASS	rc=0
+N1	sos_unit	iput_short	np3	PASS	rc=0
+N1	sos_unit	iput_short	np4	PASS	rc=0
+N1	sos_unit	max_reduction	*	pass	
+N1	sos_unit	max_reduction	np2	PASS	rc=0
+N1	sos_unit	max_reduction	np3	PASS	rc=0
+N1	sos_unit	max_reduction	np4	PASS	rc=0
+N1	sos_unit	micro_unit_shmem	*	pass	
+N1	sos_unit	micro_unit_shmem	np2	PASS	rc=0
+N1	sos_unit	micro_unit_shmem	np3	SKIP	(needs np 2)
+N1	sos_unit	micro_unit_shmem	np4	SKIP	(needs np 2)
+N1	sos_unit	nop_collectives	*	pass	
+N1	sos_unit	nop_collectives	np2	PASS	rc=0
+N1	sos_unit	nop_collectives	np3	PASS	rc=0
+N1	sos_unit	nop_collectives	np4	PASS	rc=0
+N1	sos_unit	ns	*	pass	
+N1	sos_unit	ns	np2	PASS	rc=0
+N1	sos_unit	ns	np3	PASS	rc=0
+N1	sos_unit	ns	np4	PASS	rc=0
+N1	sos_unit	pi	*	pass	
+N1	sos_unit	pi	np2	PASS	rc=0
+N1	sos_unit	pi	np3	PASS	rc=0
+N1	sos_unit	pi	np4	PASS	rc=0
+N1	sos_unit	ping	*	pass	
+N1	sos_unit	ping	np2	PASS	rc=0
+N1	sos_unit	ping	np3	PASS	rc=0
+N1	sos_unit	ping	np4	PASS	rc=0
+N1	sos_unit	pingpong	*	pass	
+N1	sos_unit	pingpong	np2	PASS	rc=0
+N1	sos_unit	pingpong	np3	PASS	rc=0
+N1	sos_unit	pingpong	np4	PASS	rc=0
+N1	sos_unit	pingpong-short	*	pass	
+N1	sos_unit	pingpong-short	np2	PASS	rc=0
+N1	sos_unit	pingpong-short	np3	PASS	rc=0
+N1	sos_unit	pingpong-short	np4	PASS	rc=0
+N1	sos_unit	put1	*	pass	
+N1	sos_unit	put1	np2	PASS	rc=0
+N1	sos_unit	put1	np3	PASS	rc=0
+N1	sos_unit	put1	np4	PASS	rc=0
+N1	sos_unit	put_nbi	*	pass	
+N1	sos_unit	put_nbi	np2	PASS	rc=0
+N1	sos_unit	put_nbi	np3	PASS	rc=0
+N1	sos_unit	put_nbi	np4	PASS	rc=0
+N1	sos_unit	reduce_active_set	*	pass	
+N1	sos_unit	reduce_active_set	np2	PASS	rc=0
+N1	sos_unit	reduce_active_set	np3	PASS	rc=0
+N1	sos_unit	reduce_active_set	np4	PASS	rc=0
+N1	sos_unit	repeated_barriers	*	pass	
+N1	sos_unit	repeated_barriers	np2	PASS	rc=0
+N1	sos_unit	repeated_barriers	np3	PASS	rc=0
+N1	sos_unit	repeated_barriers	np4	PASS	rc=0
+N1	sos_unit	rma_coverage	*	pass	
+N1	sos_unit	rma_coverage	np2	PASS	rc=0
+N1	sos_unit	rma_coverage	np3	PASS	rc=0
+N1	sos_unit	rma_coverage	np4	PASS	rc=0
+N1	sos_unit	self_collectives	*	pass	
+N1	sos_unit	self_collectives	np2	PASS	rc=0
+N1	sos_unit	self_collectives	np3	PASS	rc=0
+N1	sos_unit	self_collectives	np4	PASS	rc=0
+N1	sos_unit	set_fetch	*	pass	
+N1	sos_unit	set_fetch	np2	PASS	rc=0
+N1	sos_unit	set_fetch	np3	PASS	rc=0
+N1	sos_unit	set_fetch	np4	PASS	rc=0
+N1	sos_unit	set_lock	*	pass	
+N1	sos_unit	set_lock	np2	PASS	rc=0
+N1	sos_unit	set_lock	np3	PASS	rc=0
+N1	sos_unit	set_lock	np4	PASS	rc=0
+N1	sos_unit	shmalloc	*	pass	
+N1	sos_unit	shmalloc	np2	PASS	rc=0
+N1	sos_unit	shmalloc	np3	PASS	rc=0
+N1	sos_unit	shmalloc	np4	PASS	rc=0
+N1	sos_unit	shmem_info	*	pass	
+N1	sos_unit	shmem_info	np2	PASS	rc=0
+N1	sos_unit	shmem_info	np3	PASS	rc=0
+N1	sos_unit	shmem_info	np4	PASS	rc=0
+N1	sos_unit	shmemalign	*	pass	
+N1	sos_unit	shmemalign	np2	PASS	rc=0
+N1	sos_unit	shmemalign	np3	PASS	rc=0
+N1	sos_unit	shmemalign	np4	PASS	rc=0
+N1	sos_unit	shrealloc	*	pass	
+N1	sos_unit	shrealloc	np2	PASS	rc=0
+N1	sos_unit	shrealloc	np3	PASS	rc=0
+N1	sos_unit	shrealloc	np4	PASS	rc=0
+N1	sos_unit	sping	*	pass	
+N1	sos_unit	sping	np2	PASS	rc=0
+N1	sos_unit	sping	np3	PASS	rc=0
+N1	sos_unit	sping	np4	PASS	rc=0
+N1	sos_unit	strided_put	*	pass	
+N1	sos_unit	strided_put	np2	PASS	rc=0
+N1	sos_unit	strided_put	np3	SKIP	(needs np 2)
+N1	sos_unit	strided_put	np4	SKIP	(needs np 2)
+N1	sos_unit	swap1	*	pass	
+N1	sos_unit	swap1	np2	PASS	rc=0
+N1	sos_unit	swap1	np3	PASS	rc=0
+N1	sos_unit	swap1	np4	PASS	rc=0
+N1	sos_unit	swapm	*	pass	
+N1	sos_unit	swapm	np2	PASS	rc=0
+N1	sos_unit	swapm	np3	PASS	rc=0
+N1	sos_unit	swapm	np4	PASS	rc=0
+N1	sos_unit	test_lock	*	pass	
+N1	sos_unit	test_lock	np2	PASS	rc=0
+N1	sos_unit	test_lock	np3	PASS	rc=0
+N1	sos_unit	test_lock	np4	PASS	rc=0
+N1	sos_unit	test_lock_cswap	*	pass	
+N1	sos_unit	test_lock_cswap	np2	PASS	rc=0
+N1	sos_unit	test_lock_cswap	np3	PASS	rc=0
+N1	sos_unit	test_lock_cswap	np4	PASS	rc=0
+N1	sos_unit	to_all	*	pass	
+N1	sos_unit	to_all	np2	PASS	rc=0
+N1	sos_unit	to_all	np3	PASS	rc=0
+N1	sos_unit	to_all	np4	PASS	rc=0
+N1	sos_unit	waituntil	*	pass	
+N1	sos_unit	waituntil	np2	PASS	rc=0
+N1	sos_unit	waituntil	np3	PASS	rc=0
+N1	sos_unit	waituntil	np4	PASS	rc=0
+N1	sos_unit	zero_comm	*	pass	
+N1	sos_unit	zero_comm	np2	PASS	rc=0
+N1	sos_unit	zero_comm	np3	PASS	rc=0
+N1	sos_unit	zero_comm	np4	PASS	rc=0
+N1	sos_spec_example	-	-	OK	0/0 pass, 0 expected-fail, 0 skipped, 16 out of scope linkage 0/0
+N1	smoke	-	-	OK	23/23 pass linkage 23/23
+N1	smoke	alltoall	*	pass	
+N1	smoke	alltoall	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	alltoall	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	alltoall	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	amo_matrix	*	pass	
+N1	smoke	amo_matrix	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	amo_matrix	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	amo_matrix	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	barrier_active_set	*	pass	
+N1	smoke	barrier_active_set	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	barrier_active_set	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	barrier_active_set	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	collectives	*	pass	
+N1	smoke	collectives	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	collectives	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	collectives	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	deprecated	*	pass	
+N1	smoke	deprecated	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	deprecated	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	deprecated	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	finalize_put	*	pass	
+N1	smoke	finalize_put	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	finalize_put	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	finalize_put	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	global_exit	*	pass	
+N1	smoke	global_exit	np2	PASS	rc=3   noise=0   waiting=1
+N1	smoke	global_exit	np3	PASS	rc=3   noise=0   waiting=2
+N1	smoke	global_exit	np4	PASS	rc=3   noise=0   waiting=3
+N1	smoke	hello	*	pass	
+N1	smoke	hello	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	hello	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	hello	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	implicit_finalize	*	pass	
+N1	smoke	implicit_finalize	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	implicit_finalize	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	implicit_finalize	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	locks	*	pass	
+N1	smoke	locks	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	locks	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	locks	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	nbi_rma	*	pass	
+N1	smoke	nbi_rma	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	nbi_rma	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	nbi_rma	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	progress_self_amo	*	pass	
+N1	smoke	progress_self_amo	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	progress_self_amo	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	progress_self_amo	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	ptr_accessible	*	pass	
+N1	smoke	ptr_accessible	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	ptr_accessible	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	ptr_accessible	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	realloc_align	*	pass	
+N1	smoke	realloc_align	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	realloc_align	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	realloc_align	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	reductions	*	pass	
+N1	smoke	reductions	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	reductions	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	reductions	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	reductions_ext	*	pass	
+N1	smoke	reductions_ext	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	reductions_ext	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	reductions_ext	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	ring_putmem	*	pass	
+N1	smoke	ring_putmem	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	ring_putmem	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	ring_putmem	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	static_data	*	pass	
+N1	smoke	static_data	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	static_data	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	static_data	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	strided_rma	*	pass	
+N1	smoke	strided_rma	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	strided_rma	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	strided_rma	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	typed_rma	*	pass	
+N1	smoke	typed_rma	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	typed_rma	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	typed_rma	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	wait_pingpong	*	pass	
+N1	smoke	wait_pingpong	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	wait_pingpong	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	wait_pingpong	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	wait_serves_peers	*	pass	
+N1	smoke	wait_serves_peers	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	wait_serves_peers	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	wait_serves_peers	np4	PASS	rc=0   noise=0   waiting=0
+N1	smoke	zero_length	*	pass	
+N1	smoke	zero_length	np2	PASS	rc=0   noise=0   waiting=0
+N1	smoke	zero_length	np3	PASS	rc=0   noise=0   waiting=0
+N1	smoke	zero_length	np4	PASS	rc=0   noise=0   waiting=0
+L1	smoke	-	-	OK	23/23 pass linkage 23/23
+L1	smoke	alltoall	*	pass	
+L1	smoke	alltoall	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	alltoall	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	amo_matrix	*	pass	
+L1	smoke	amo_matrix	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	amo_matrix	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	barrier_active_set	*	pass	
+L1	smoke	barrier_active_set	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	barrier_active_set	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	collectives	*	pass	
+L1	smoke	collectives	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	collectives	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	deprecated	*	pass	
+L1	smoke	deprecated	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	deprecated	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	finalize_put	*	pass	
+L1	smoke	finalize_put	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	finalize_put	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	global_exit	*	pass	
+L1	smoke	global_exit	np2	PASS	rc=3   noise=0   waiting=1
+L1	smoke	global_exit	np3	PASS	rc=3   noise=0   waiting=2
+L1	smoke	hello	*	pass	
+L1	smoke	hello	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	hello	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	implicit_finalize	*	pass	
+L1	smoke	implicit_finalize	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	implicit_finalize	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	locks	*	pass	
+L1	smoke	locks	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	locks	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	nbi_rma	*	pass	
+L1	smoke	nbi_rma	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	nbi_rma	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	progress_self_amo	*	pass	
+L1	smoke	progress_self_amo	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	progress_self_amo	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	ptr_accessible	*	pass	
+L1	smoke	ptr_accessible	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	ptr_accessible	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	realloc_align	*	pass	
+L1	smoke	realloc_align	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	realloc_align	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	reductions	*	pass	
+L1	smoke	reductions	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	reductions	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	reductions_ext	*	pass	
+L1	smoke	reductions_ext	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	reductions_ext	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	ring_putmem	*	pass	
+L1	smoke	ring_putmem	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	ring_putmem	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	static_data	*	pass	
+L1	smoke	static_data	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	static_data	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	strided_rma	*	pass	
+L1	smoke	strided_rma	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	strided_rma	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	typed_rma	*	pass	
+L1	smoke	typed_rma	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	typed_rma	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	wait_pingpong	*	pass	
+L1	smoke	wait_pingpong	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	wait_pingpong	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	wait_serves_peers	*	pass	
+L1	smoke	wait_serves_peers	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	wait_serves_peers	np3	PASS	rc=0   noise=0   waiting=0
+L1	smoke	zero_length	*	pass	
+L1	smoke	zero_length	np2	PASS	rc=0   noise=0   waiting=0
+L1	smoke	zero_length	np3	PASS	rc=0   noise=0   waiting=0
