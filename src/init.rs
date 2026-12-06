@@ -319,11 +319,14 @@ pub fn init() -> Result<()> {
     // malformed SMA_SYMMETRIC_SIZE fails every PE here, before any PE can
     // block in PMIx waiting for a peer that already failed.
     let heap_config = crate::symheap::HeapConfig::from_env()?;
+    // And the global-exit window (#114).
+    let exit_window = global_exit_window_from_env()?;
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
     crate::env::set_debug_pe(rank);
     crate::env::print_startup(rank);
+    GLOBAL_EXIT_WINDOW_MS.store(exit_window, Ordering::Release);
     // Register the shmem_global_exit notification handler before anything
     // else can fail (post-merge review of #60, blocker 3): a PE that
     // aborts must leave its peers terminating cleanly — stdio flushed,
@@ -715,6 +718,215 @@ pub fn is_exiting() -> bool {
     DYING.load(Ordering::Acquire)
 }
 
+// ── The global-exit window (#114) ───────────────────────────────────────
+//
+// On a transport whose endpoints are connections (UCX `tcp`, libfabric
+// `tcp;ofi_rxm`) a survivor's worker progress (re)connects to the PE
+// that called `shmem_global_exit`. The exit event reaches the survivors
+// some time after the originator's `notify_event` returns (0.1 ms to
+// about 40 ms through PRRTE on Beast), so an originator that exits at
+// once leaves the survivors' next progress round to find its listener
+// gone: UCX prints `connect(...) failed: Connection refused`, in-flight
+// operations fail with `UCS_ERR_ENDPOINT_TIMEOUT`, and the survivor
+// reported that as a library failure before the event marked the job as
+// dying. Two halves close it:
+//
+// - the ORIGINATOR, after notifying and aborting, stays alive (idle)
+//   until the runtime's job teardown sends it SIGTERM or the window
+//   expires ([`drain_peers_before_exit`]);
+// - a SURVIVOR still exits from the handler at once, and a
+//   communication error it sees before its event arrives is deferred
+//   for up to the window, so a late event still turns it into a quiet
+//   exit ([`defer_to_global_exit`]).
+//
+// The survivors do NOT acknowledge the event. Acknowledgements were
+// measured (a PMIx notification back from each survivor, which exited
+// once its acknowledgement was out): through PRRTE that completion takes
+// up to ~40 ms, so the survivors left the job up to 40 ms apart, and a
+// survivor still flushing toward one that had already gone printed
+// UCX's `error during flush: Connection reset by remote peer` in 7-11 of
+// 20 launches of `tests-c/peer_failure.c exit` at np3/np4 (0 of 20 on
+// main, whose survivors all exit within microseconds of the one event).
+// The survivors' simultaneous exit matters more than an early end of the
+// originator's drain.
+
+/// Environment variable bounding both halves of the global-exit window,
+/// in milliseconds (default [`DEFAULT_GLOBAL_EXIT_WINDOW_MS`], `0`
+/// restores the pre-#114 behavior: no drain, no deferral).
+pub const GLOBAL_EXIT_WINDOW_ENV: &str = "OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS";
+/// The default global-exit window: far above the event latency measured
+/// on Beast (about 40 ms) and PRRTE's teardown (SIGTERM within about
+/// 250 ms of `PMIx_Abort`), far below a job's patience.
+pub const DEFAULT_GLOBAL_EXIT_WINDOW_MS: u64 = 1_000;
+/// The largest accepted [`GLOBAL_EXIT_WINDOW_ENV`] value (60 s).
+const MAX_GLOBAL_EXIT_WINDOW_MS: u64 = 60_000;
+
+/// The window in milliseconds, set by [`init`] (the default before it).
+static GLOBAL_EXIT_WINDOW_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_GLOBAL_EXIT_WINDOW_MS);
+
+/// Set by [`global_exit`] before it notifies the job: this PE originated
+/// the exit. The handler then never exits it (the self-delivery rule of
+/// [`NOTIFYING`], kept even for a delivery that arrives after
+/// `notify_event` returned), and [`defer_to_global_exit`] does not wait.
+/// Never cleared: the process terminates.
+static ORIGINATOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the handler when a PEER's exit event arrived: the handler is
+/// terminating this process with [`EXIT_STATUS`].
+static EXIT_EVENT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The exit-once latch of [`terminate`].
+static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by [`note_sigterm`]: the runtime is tearing the job down.
+static SIGTERM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Parse a [`GLOBAL_EXIT_WINDOW_ENV`] value (`None` = unset).
+fn parse_global_exit_window(value: Option<&str>) -> Result<u64> {
+    let Some(text) = value else {
+        return Ok(DEFAULT_GLOBAL_EXIT_WINDOW_MS);
+    };
+    match text.trim().parse::<u64>() {
+        Ok(ms) if ms <= MAX_GLOBAL_EXIT_WINDOW_MS => Ok(ms),
+        _ => Err(Error::Usage(
+            "OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS must be a whole number of milliseconds \
+             in 0..=60000",
+        )),
+    }
+}
+
+/// Read [`GLOBAL_EXIT_WINDOW_ENV`]; a malformed value fails [`init`]
+/// before anything is connected (a typo must not silently change the
+/// exit behavior).
+fn global_exit_window_from_env() -> Result<u64> {
+    match std::env::var(GLOBAL_EXIT_WINDOW_ENV) {
+        Ok(text) => parse_global_exit_window(Some(&text)),
+        Err(std::env::VarError::NotPresent) => parse_global_exit_window(None),
+        Err(std::env::VarError::NotUnicode(_)) => parse_global_exit_window(Some("")),
+    }
+}
+
+fn global_exit_window() -> std::time::Duration {
+    std::time::Duration::from_millis(GLOBAL_EXIT_WINDOW_MS.load(Ordering::Acquire))
+}
+
+/// Terminate the process with `status`, once: every exit path of the
+/// global-exit machinery (the exit-event handler on PMIx's thread, the
+/// application thread's [`global_exit`]) goes through here, and a second
+/// caller parks instead of racing the first one's `exit` (two concurrent
+/// `exit` calls are undefined behavior in C).
+fn terminate(status: i32) -> ! {
+    if TERMINATING.swap(true, Ordering::AcqRel) {
+        loop {
+            std::thread::park();
+        }
+    }
+    std::process::exit(status)
+}
+
+/// The SIGTERM handler installed for the originator's drain: only
+/// records the signal (async-signal-safe); the drain loop then exits
+/// normally (stdio flushed, `atexit` handlers run) instead of dying by
+/// the signal.
+extern "C" fn note_sigterm(_signal: libc::c_int) {
+    SIGTERM_SEEN.store(true, Ordering::Release);
+}
+
+/// Install [`note_sigterm`]. Done right before `PMIx_Abort`, whose job
+/// teardown (PRRTE: SIGCONT, then SIGTERM, then SIGKILL) may reach this
+/// PE at once; the process never returns to the application afterwards,
+/// so a previous handler is not restored.
+fn install_sigterm_note() {
+    // SAFETY: a zeroed `sigaction` is a valid "no flags, empty mask"
+    // value once `sigemptyset` has run on its mask; the handler is an
+    // `extern "C" fn(c_int)` that only stores to an atomic.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = note_sigterm as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
+/// The originator's half of the global-exit window: stay alive — and
+/// idle — until the runtime's job teardown sends SIGTERM or the window
+/// expires. Under PRRTE the SIGTERM follows `PMIx_Abort` within about
+/// 250 ms (sooner when a survivor's exit wakes the teardown), and it
+/// reaches the survivors that are still running at the same moment, so
+/// this PE does not leave before them. A no-op with a zero window.
+///
+/// Alive is what a survivor needs until its event arrives: this PE's tcp
+/// listener and its shared-memory segments exist, so a survivor's
+/// (re)connect or send to it is accepted and merely stays pending
+/// instead of failing. The drain deliberately does NOT drive this PE's
+/// worker: progress here completed stale connection setups toward
+/// survivors that had already exited, and the originator then printed
+/// UCX errors itself (`connect(...) failed`, `mm_posix.c open(...)
+/// failed`) in 5 of 60 measured np2 launches; idle, 0 of 60. (The
+/// opt-in progress thread is already stopped — `global_exit` stops it
+/// first.)
+fn drain_peers_before_exit() {
+    let window = global_exit_window();
+    if window.is_zero() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let deadline = start + window;
+    let reason = loop {
+        if SIGTERM_SEEN.load(Ordering::Acquire) {
+            break "SIGTERM from the runtime";
+        }
+        if std::time::Instant::now() >= deadline {
+            break "window expired";
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    crate::env::debug(format_args!(
+        "global_exit: drained for {:?} ({reason})",
+        start.elapsed()
+    ));
+}
+
+/// The survivor's half of the global-exit window, for callers about to
+/// report `error` as fatal.
+///
+/// A communication error (see [`Error::is_communication_failure`]) can
+/// be the side effect of a `shmem_global_exit` by a peer whose exit
+/// event has not reached this PE yet. This waits up to the window
+/// ([`GLOBAL_EXIT_WINDOW_ENV`]) for that event and, if it arrives,
+/// NEVER RETURNS: the exit-event handler terminates the process quietly
+/// with the exiting PE's status. It returns — at once for any other
+/// error or on the originator, or after the window with no event — when
+/// the error must be reported as before. It does not drive progress
+/// while it waits.
+///
+/// The C API calls it on every fatal path (`fatal`, the implicit
+/// finalize at exit); a Rust caller that turns a communication error
+/// into a job abort should call it first too.
+pub fn defer_to_global_exit(error: &Error) {
+    if !error.is_communication_failure() || ORIGINATOR.load(Ordering::Acquire) {
+        return;
+    }
+    let window = global_exit_window();
+    let deadline = std::time::Instant::now() + window;
+    while !EXIT_EVENT_SEEN.load(Ordering::Acquire) {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // The handler is terminating the process: `terminate` parks this
+    // thread (or, should it get there first, exits with the same status).
+    terminate(exit_status_or(1))
+}
+
+/// The published job exit status, or `fallback` when none was latched.
+fn exit_status_or(fallback: i32) -> i32 {
+    let latched = EXIT_STATUS.load(Ordering::Acquire);
+    if latched >= 0 { latched } else { fallback }
+}
+
 /// The `shmem_global_exit` PMIx event code family:
 /// [`EXIT_EVENT_BASE`] + exit status (`0..=255`). The base is derived
 /// from `PMIX_EXTERNAL_ERR_BASE` (below it = user/implementation
@@ -752,6 +964,47 @@ mod exit_event_tests {
             assert_eq!(exit_event_status(foreign), None, "{foreign}");
         }
     }
+
+    #[test]
+    fn global_exit_window_parses_milliseconds_and_rejects_garbage() {
+        assert_eq!(
+            parse_global_exit_window(None),
+            Ok(DEFAULT_GLOBAL_EXIT_WINDOW_MS)
+        );
+        assert_eq!(parse_global_exit_window(Some("0")), Ok(0));
+        assert_eq!(parse_global_exit_window(Some(" 250 ")), Ok(250));
+        assert_eq!(parse_global_exit_window(Some("60000")), Ok(60_000));
+        for bad in ["", "60001", "-1", "1s", "0x10", "1.5"] {
+            match parse_global_exit_window(Some(bad)) {
+                Err(Error::Usage(message)) => assert!(
+                    message.starts_with(GLOBAL_EXIT_WINDOW_ENV),
+                    "the error must name the variable: {message}"
+                ),
+                other => panic!("{bad:?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_communication_failures_are_deferred_to_a_global_exit() {
+        assert!(Error::Pmix(pmix::PmixError::ErrPartialSuccess).is_communication_failure());
+        #[cfg(feature = "ucx")]
+        assert!(Error::Ucx(ucx_sys::Status::ENDPOINT_TIMEOUT).is_communication_failure());
+        for local in [
+            Error::Usage("x"),
+            Error::HeapExhausted,
+            Error::NotInitialized,
+            Error::AlreadyInitialized,
+            Error::Internal("x"),
+        ] {
+            assert!(!local.is_communication_failure(), "{local:?}");
+        }
+        // And a local error returns from the deferral at once, even with
+        // a nonzero window (it never waits for an event).
+        let start = std::time::Instant::now();
+        defer_to_global_exit(&Error::Usage("x"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
 }
 
 /// The exit-event handler, registered on every PE at init and run on
@@ -769,10 +1022,12 @@ mod exit_event_tests {
 ///   handler observes [`is_exiting`] and skips the collective
 ///   finalize). That is the 1.3 `shmem_global_exit` contract ("normal
 ///   termination of all PEs with flushing of standard I/O") — the
-///   runtime's abort path (SIGKILL) cannot provide it.
-/// - The **originator** (self-delivery while [`NOTIFYING`] is set)
-///   returns instead: the application thread is still inside
-///   `notify_event` and continues to its own `PMIx_Abort` / `exit`.
+///   runtime's abort path (SIGKILL) cannot provide it. The exit goes
+///   through the exit-once latch ([`terminate`], #114).
+/// - The **originator** (self-delivery while [`NOTIFYING`] is set, or
+///   any delivery once [`ORIGINATOR`] is) returns instead: the
+///   application thread is inside or past `notify_event` and continues
+///   to its own `PMIx_Abort` / drain / `exit`.
 /// - A foreign code (provisional-window delivery) passes through.
 #[allow(clippy::too_many_arguments)] // the pmix-rs EventNotificationFn ABI
 unsafe fn exit_event_handler(
@@ -803,21 +1058,25 @@ unsafe fn exit_event_handler(
     let Some(exit_status) = exit_status else {
         return; // a foreign code: chain completed, nothing to do
     };
-    if NOTIFYING.load(Ordering::Acquire) {
-        // Self-delivery: the application thread is inside notify_event
-        // (or about to abort/exit); IT performs the termination.
+    if NOTIFYING.load(Ordering::Acquire) || ORIGINATOR.load(Ordering::Acquire) {
+        // Self-delivery (or this PE is itself global-exiting): the
+        // application thread is inside notify_event or past it, on its
+        // way to abort/drain/exit; IT performs the termination.
         return;
     }
     // A peer: latch the aborting PE's status (first exit wins), stop the
     // opt-in progress thread without touching the lifecycle mutex (the
-    // application thread may hold it), and terminate cleanly.
+    // application thread may hold it), and terminate cleanly — through
+    // the exit-once latch, so an application thread on a fatal path
+    // parks instead of calling `exit` concurrently (#114).
     if EXIT_STATUS.load(Ordering::Acquire) < 0 {
         EXIT_STATUS.store(exit_status, Ordering::Release);
     }
     DYING.store(true, Ordering::Release);
+    EXIT_EVENT_SEEN.store(true, Ordering::Release);
     #[cfg(feature = "progress-thread")]
     crate::progress::request_stop_from_event_thread();
-    std::process::exit(exit_status);
+    terminate(exit_status);
 }
 
 /// Register [`exit_event_handler`] for the whole exit-code family.
@@ -860,6 +1119,18 @@ fn register_exit_event_handler(_client: &PmixClient) -> Option<pmix::events::Eve
 /// [`NOTIFYING`] makes the handler ignore that self-delivery so this
 /// thread can proceed to its own abort/exit (the pass-2 review of #65).
 ///
+/// (3) Then it DRAINS (#114, [`drain_peers_before_exit`]): it stays
+/// alive, idle, until the runtime's job teardown sends it SIGTERM or the
+/// global-exit window ([`GLOBAL_EXIT_WINDOW_ENV`], default 1 s) expires,
+/// and only then exits. On a connection-based transport (UCX `tcp`) a
+/// peer whose event is still in flight would otherwise reconnect to a PE
+/// that is gone and report the refused connection as a failure. The
+/// drain comes AFTER `PMIx_Abort`: a peer that exits before the job is
+/// marked aborted is an "exit without finalize" to PRRTE, which then
+/// rewrites a 0 status to 1. The added latency is bounded by the window;
+/// under PRRTE the teardown's SIGTERM bounds it at about 250 ms
+/// (measured 1-290 ms on Beast).
+///
 /// If the job is already dying (a peer aborted first) the notification
 /// is skipped and the process exits with the status the aborting PE
 /// published ([`EXIT_STATUS`]) — a survivor's exit must not override the
@@ -889,6 +1160,9 @@ pub fn global_exit(status: i32) -> ! {
         Ok(())
     });
     if !already_dying && is_initialized() {
+        // Before the notification can reach anyone: from here on this
+        // PE never exits from the handler.
+        ORIGINATOR.store(true, Ordering::Release);
         let notified = with_state_mut(|state| {
             let Some(proc) = state.client.proc() else {
                 return Err(Error::Internal("the PMIx client is not live"));
@@ -912,26 +1186,36 @@ pub fn global_exit(status: i32) -> ! {
             result
         });
         if let Err(error) = notified {
-            eprintln!(
+            let line = format!(
                 "openshmem: shmem_global_exit: could not notify the peers to exit cleanly \
-                 ({error}); falling back to the runtime's abort path"
+                 ({error}); falling back to the runtime's abort path\n"
             );
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        }
+        // Drain only when there are peers to serve (a 1-PE job exits at
+        // once, as before).
+        let peers = with_hot(|hot| Ok(hot.size.saturating_sub(1))).unwrap_or(0);
+        let drain = peers > 0 && !global_exit_window().is_zero();
+        if drain {
+            install_sigterm_note();
         }
         let _ = pmix::process_mgmt::abort(
             pmix::PmixStatus::from_raw(status),
             Some("shmem_global_exit"),
             None,
         );
+        if drain {
+            drain_peers_before_exit();
+        }
     }
     // A survivor reacting to a dying job exits with the aborting PE's
     // status, not its own.
     let exit_status = if already_dying {
-        let latched = EXIT_STATUS.load(Ordering::Acquire);
-        if latched >= 0 { latched } else { status }
+        exit_status_or(status)
     } else {
         status
     };
-    std::process::exit(exit_status)
+    terminate(exit_status)
 }
 
 /// Finalize the PMIx session.

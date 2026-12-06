@@ -302,7 +302,16 @@ The audit fails on any of these:
 - **`shmem_global_exit`** notifies every PE first (a PMIx event whose
   handler on each PE exits cleanly with the caller's status — stdio
   flushed, `atexit` handlers run), then falls back to the runtime's
-  abort path for any PE the event did not reach.
+  abort path for any PE the event did not reach. The calling PE then
+  stays alive, idle, until the runtime's job teardown sends it SIGTERM
+  (it then exits normally) or
+  `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` (default 1000; `0` disables)
+  expires, and only then exits (#114). On a connection-based transport
+  (UCX `tcp`) a survivor whose event is still in flight would otherwise
+  reconnect to a PE that is gone. In the same window a survivor defers
+  a communication error it sees before its event arrives: if the event
+  comes, it exits quietly with the caller's status; if not, the error
+  is reported as usual (`tools/peer_failure_check.sh` checks both sides).
 - **`shmem_*_wait` / `shmem_*_wait_until`** poll `ivar` with an atomic
   acquire load and drive one transport progress round per poll (one
   worker-lock acquisition per poll under `progress-thread`), so a waiting

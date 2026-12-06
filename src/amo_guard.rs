@@ -122,6 +122,11 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "process-private global-exit latch",
     ),
     (
+        "src/init.rs",
+        "TERMINATING.swap(",
+        "process-private exit-once latch (global-exit termination, #114)",
+    ),
+    (
         "src/coll.rs",
         "state.seq.fetch_add(",
         "process-private collective sequence counter",
