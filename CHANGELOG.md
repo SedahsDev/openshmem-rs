@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **OpenSHMEM 1.3 C-language conformance statement (#58).**
+  `docs/CONFORMANCE.md` states the claim: `libopenshmem` conforms to
+  OpenSHMEM 1.3 with respect to the C language in two configurations, the
+  default build on UCX offload transports (C1) and the `progress-thread`
+  build on UCX `tcp,self` (C2). It also covers the not-conformant
+  configuration (default build without offload, N1), libfabric's exclusion
+  (#59), and the evidence run of record (`docs/conformance/9a8adbd...`,
+  every gated row OK). It lists the one ignored spec example, the 25
+  out-of-scope SOS unit tests and the all-out-of-scope SOS 1.4.5
+  spec-example suite, each with its reason, the implementation-defined
+  behaviour, and the 1.4+ features that are not part of the claim (the 1.3
+  portion of #32). The top-level and `openshmem-c` READMEs now carry the
+  statement, and the Rust crate is described as OpenSHMEM-style with no
+  conformance claim.
+
 - **Conformance evidence matrix, part 1 (#58).**
   `openshmem-c/tools/conformance_run.sh` runs the symbol audit,
   `spec_examples.sh`, both SOS suites and `dvm_smoke.sh` at np 2/3/4 for

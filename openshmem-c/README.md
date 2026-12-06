@@ -7,13 +7,17 @@ arguments and calls the crate, so the Rust and C surfaces share one
 implementation (the exceptions: the deprecated cache-management no-ops,
 and the C combine helper of the `long double` / complex reductions).
 
-**Target:** OpenSHMEM **1.3**, **C language conformance**. No Fortran
-bindings are provided, and the specification's *Language Bindings and
-Conformance* section allows a C-only claim when it is documented.
-Progress is tracked in #51. `spec/expected-missing.txt` is empty: the
-library exports every 1.3 C routine (see the symbol audit below).
-Exporting is not conformance: see the progress caveat below and the
-expected-fail lists (`spec/expected-fail-*.txt`).
+**Conformance:** `libopenshmem` **conforms to OpenSHMEM 1.3 with respect to
+the C language** in two configurations: the default build on UCX transports
+with one-sided offload (sm/cma), and the `progress-thread` build on UCX
+`tcp,self`. No Fortran or C++ bindings are provided. The specification's
+*Language Bindings and Conformance* section allows a C-only claim when it is
+documented. The claim, its conditions, the evidence run of record and the
+ignored or out-of-scope tests are in
+[`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md). The default build on a
+transport without offload (e.g. UCX `tcp`) is **not** conformant: see the
+progress caveat below. `spec/expected-missing.txt` and every
+`spec/expected-fail-*.txt` list are empty.
 
 ## Conformance and progress (read this)
 

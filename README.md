@@ -1,7 +1,15 @@
 # openshmem-rs
 
 An OpenSHMEM-style PGAS library for Rust, built on the SedahsDev `pmix-rs`,
-`ucx-rs`, `libfabric-rs`, and optional `ucc-rs` bindings.
+`ucx-rs`, `libfabric-rs`, and optional `ucc-rs` bindings, plus an OpenSHMEM
+1.3 C library (`openshmem-c`, see below).
+
+The Rust API is OpenSHMEM-*style*: one job-wide team, no communication
+contexts and no thread-level API. It makes no claim of conformance to any
+OpenSHMEM version. The conformance claim belongs to the C library, and it is
+for OpenSHMEM **1.3**. Teams, contexts, `shmem_init_thread` and the other 1.4+
+features are not provided (see
+[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md#not-part-of-a-13-claim)).
 
 ## The compile-time transport option: UCX or libfabric
 
@@ -27,20 +35,25 @@ The libfabric backend serves the private-heap mode
 `collectives` feature are UCX-only and refuse under `libfabric` with clear
 errors.
 
-## C API (OpenSHMEM 1.3, in progress)
+## C API (OpenSHMEM 1.3)
 
 The `openshmem-c` workspace member builds `libopenshmem.{so,a}` with a
-spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers. The
-target is OpenSHMEM 1.3 C-language conformance (no Fortran). Progress is
-tracked in #51, and the symbol audit currently reports 226/226 routines.
-See [`openshmem-c/README.md`](openshmem-c/README.md).
+spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers.
+**`libopenshmem` conforms to OpenSHMEM 1.3 with respect to the C language**
+(no Fortran) in two configurations: the default build on UCX transports with
+one-sided offload, and the `progress-thread` build on UCX `tcp`. The claim,
+its conditions and the evidence run are in
+[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md). Usage is described in
+[`openshmem-c/README.md`](openshmem-c/README.md).
 
 **Progress.** Without hardware one-sided offload (e.g. UCX `tcp`), the
 default build does **not** conform to OpenSHMEM 1.3 §Progress: a PE that
 computes without calling the library does not serve its peers. The opt-in
 `progress-thread` feature adds a per-PE progress thread that fixes this,
 at the cost of a worker mutex per operation. It is UCX only and **not the
-default**. Offload transports (UCX sm/cma, rc/dc) conform without it.
+default**. Offload transports conform without it: UCX sm/cma is measured,
+and rc/dc should behave the same way but is not yet measured (the evidence
+is one host).
 
 ## Native libraries
 
