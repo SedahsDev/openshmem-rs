@@ -114,6 +114,49 @@ to its own addressing:
 - UCX: the region's base plus the offset, with that region's rkey.
 - libfabric: the region's job-wide MR key, with the offset taken directly.
 
+## Teardown sequence (`init::finalize`)
+
+`finalize` is the full SHMEM teardown, not just `PMIx_Finalize`. It runs in
+this order (`src/init.rs`, `pub fn finalize`):
+
+1. **Completion barrier.** `barrier_all_oob` runs while every PE's worker
+   is still serving its peers. 1.3 `shmem_finalize` must complete pending
+   communication, and a PE that blocked later would strand a peer that is
+   still completing its own flush.
+2. **Detach the hot snapshot.** After this, per-operation calls report
+   `NotInitialized`, so nothing races the teardown. Calling `finalize` with
+   no state (never initialized, or already finalized) returns `Ok(())`, so
+   finalize is idempotent.
+3. **Request drain.** Outstanding non-blocking requests must drain within
+   `FINALIZE_REQUEST_DRAIN_TIMEOUT` (5 s). Otherwise `finalize` returns
+   `Error::Usage` with **nothing torn down**: the snapshot and the state are
+   restored, and the library keeps working (#42).
+4. **Committed teardown:**
+   1. Stop and join the progress thread, if there is one (#61).
+   2. Drop the UCC runtime. It holds this worker's endpoint handles.
+   3. `Transport::close_peers`: flush and close every peer endpoint. The
+      flush completes every outstanding operation remotely, an implicit
+      quiet for posted AMOs.
+   4. PMIx fence (`fence_nb` plus a loop that keeps driving the worker).
+      No PE destroys its worker before every PE has closed its endpoints.
+      On UCX tcp, a peer's close handshake needs this PE's progress. If the
+      fence fails, the state is put back and a retried `finalize` re-attempts
+      it.
+   5. Release resources in order: peer rkeys, peers, heap, data segment,
+      transport. The leaked snapshot keeps the UCX context or libfabric
+      domain alive until process exit, so the heap unmap happens before the
+      domain is destroyed.
+   6. Deregister the `shmem_global_exit` event handler, then call
+      `client.disconnect`, the PMIx disconnect, **last**.
+
+`openshmem-c/examples/finalize_put.c`, run by `tools/dvm_smoke.sh`, is the
+end-to-end regression test of steps 1 and 4.4. PE 0 puts to PE 1 and calls
+`shmem_finalize` with no `shmem_quiet` or barrier of its own. The job must
+finish cleanly, with no hang, fault or teardown noise. The target does not
+read the payload after `shmem_finalize`, because the heap has been released
+by then. Remote visibility before finalize returns is carried by the step-1
+barrier, which is a 1.3 completion point.
+
 ## Native libs
 
 System PMIx 5.0.7, system UCX 1.19.0, **no system UCC**. PMIx daemon/DVM tests need
