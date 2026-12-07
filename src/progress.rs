@@ -2,10 +2,12 @@
 //!
 //! OpenSHMEM 1.3 §Execution Model ("Progress of OpenSHMEM Operations")
 //! requires that peers can complete communication with a PE that is
-//! computing and makes NO library calls. On a transport with hardware
-//! one-sided offload (UCX sm/cma, rc/dc) the NIC/kernel serves remote
-//! RMA without the target's help. On a transport without it (UCX `tcp`,
-//! where RMA is emulated over active messages) the target's worker must
+//! computing and makes NO library calls. On a transport with one-sided
+//! offload the NIC or kernel serves remote RMA without the target's help
+//! (measured for UCX's one-host `sysv`/`posix` + `cma` selection, C1 in
+//! `docs/CONFORMANCE.md`; expected, not measured, for UCX rc/dc). On a
+//! transport without it (UCX `tcp`, where RMA is emulated over active
+//! messages) the target's worker must
 //! be progressed, and the crate's default build only does that inside
 //! library calls — so a compute-bound target stalls its peers' `quiet`.
 //!

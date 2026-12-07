@@ -509,7 +509,26 @@ pub(crate) trait Transport: private::Sealed {
     /// and BEFORE the PMIx fence, with the peer endpoints moved out of
     /// the Arc-shared connections (the leaked snapshot keeps the
     /// shells alive; nothing re-drops them).
-    fn close_peers(&self, peers: Vec<Self::Ep>);
+    ///
+    /// The backend prints nothing: every failure comes back as a
+    /// [`TeardownFailure`], and `finalize` reports them through the
+    /// global-exit deferral (#117), because a peer that is gone may be a
+    /// `shmem_global_exit` whose event has not reached this PE yet.
+    #[must_use = "the teardown failures must be reported"]
+    fn close_peers(&self, peers: Vec<Self::Ep>) -> Vec<TeardownFailure>;
+}
+
+/// One failure of [`Transport::close_peers`], handed back to `finalize`
+/// instead of printed by the backend (#117).
+#[derive(Debug)]
+pub(crate) struct TeardownFailure {
+    /// What failed. Whether it is a communication failure
+    /// ([`crate::error::Error::is_communication_failure`]) decides
+    /// whether the report first waits for a peer's exit event.
+    pub(crate) error: crate::error::Error,
+    /// The diagnostic line, newline-terminated, written with one
+    /// `write_all`.
+    pub(crate) line: String,
 }
 
 /// The capabilities required by the phase-0 transport bootstrap.

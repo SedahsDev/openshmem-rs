@@ -25,7 +25,7 @@ import sys
 CONFIGS = {
     "H": ("harness", "default", "UCX, UCX_TLS unset", True,
           "tools/sos_tests_negative.sh: the SOS harness's refusal and verdict rules"),
-    "C1": ("claim", "default", "UCX, UCX_TLS unset (sm/cma on one host)", True, ""),
+    "C1": ("claim", "default", "UCX, UCX_TLS unset (sysv/posix + cma on one host)", True, ""),
     "C2": ("claim", "progress-thread", "UCX, UCX_TLS=tcp,self", True, ""),
     "C3": ("claim", "libfabric + progress-thread",
            "libfabric, FI_PROVIDER='tcp;ofi_rxm' (MANUAL provider progress, library progress thread)", True, ""),

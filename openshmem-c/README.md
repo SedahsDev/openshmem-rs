@@ -647,12 +647,14 @@ passive-progress test's designed status. None of the suites above has a PE
 compute outside the library while a peer waits on it, so P is the evidence
 for N1's and N2's non-conformance, and its progress-thread and
 `FI_PROGRESS=auto` rows (with their `remote_completion.c` rows) are the
-§Progress evidence for C2, C3 and C4. Each suite runs with
-`OSHMEM_LIBDIR` set to its configuration's build, because `oshcc` fixes
-the library in each binary's RUNPATH at link time. Afterwards every
+§Progress evidence for C2, C3 and C4. Each matrix suite, and H, runs
+with `OSHMEM_LIBDIR` set to its configuration's build, because `oshcc`
+fixes the library in each binary's RUNPATH at link time. Afterwards every
 binary the suite built is checked with `readelf -d` and `ldd`, and a
 binary that resolves `libopenshmem.so` anywhere else fails the suite.
-Each library is also checked to be the build it claims to be.
+Each library the matrix suites and H use is also checked to be the build
+it claims to be. P is the exception to all three: it builds and links its
+own libraries, so its row records no linkage (`-`).
 The results go to `docs/conformance/<sha>.{tsv,json,md}`, named by the
 HEAD commit, and the worktree must be clean outside `docs/conformance/`
 (`ALLOW_DIRTY=1` runs anyway and labels the results `<sha>-dirty`). The

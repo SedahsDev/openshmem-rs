@@ -2290,11 +2290,19 @@ impl Transport for FiTransport {
     /// prevent — so the young path deliberately does NOT close it;
     /// that is the documented gap (no graceful per-peer disconnect
     /// exists to sequence yet).
-    fn close_peers(&self, peers: Vec<Self::Ep>) {
-        if let Err(error) = self.complete_remote() {
-            eprintln!("openshmem: libfabric teardown completion failed: {error:?}");
-        }
+    ///
+    /// A failed completion is returned, not printed (#117): `finalize`
+    /// reports it after the global-exit deferral.
+    fn close_peers(&self, peers: Vec<Self::Ep>) -> Vec<super::TeardownFailure> {
+        let failures = match self.complete_remote() {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![super::TeardownFailure {
+                line: format!("openshmem: libfabric teardown completion failed: {error:?}\n"),
+                error,
+            }],
+        };
         drop(peers);
+        failures
     }
 }
 
@@ -3292,6 +3300,43 @@ mod tests {
             assert_eq!(std::ptr::read_volatile((base + 128) as *const u8), 0x5A);
             assert_eq!(std::ptr::read_volatile((base + 256) as *const u64), 7);
         }
+    }
+
+    /// `close_peers` hands a failed teardown completion back to
+    /// `finalize` instead of printing it (#117: `finalize` reports it
+    /// after the global-exit deferral). The failure is the read-fence
+    /// fault flag, as in the test above.
+    #[test]
+    fn close_peers_returns_a_failed_completion_instead_of_printing_it() {
+        let lb = loopback_with(
+            config(DataProgress::Manual, QuietRequest::ReadFence),
+            64 * 1024,
+        )
+        .expect("loopback");
+        let t = &lb.transport;
+        if !on_rxm(t) {
+            return;
+        }
+        assert!(t.close_peers(Vec::new()).is_empty(), "nothing to complete");
+        t.put_blocking(&lb.peer, &[0x5A; 16], SymAddr::heap(128))
+            .expect("put");
+        t.fail_next_fence_wait.set(true);
+        let failures = t.close_peers(Vec::new());
+        assert!(!t.fail_next_fence_wait.get(), "the fence wait ran");
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            matches!(failures[0].error, Error::Internal(_)),
+            "{:?}",
+            failures[0].error
+        );
+        assert!(
+            failures[0]
+                .line
+                .starts_with("openshmem: libfabric teardown completion failed: ")
+                && failures[0].line.ends_with('\n'),
+            "{:?}",
+            failures[0].line
+        );
     }
 
     /// `OPENSHMEM_RS_FI_PROGRESS=auto` on `tcp;ofi_rxm`: AUTO is granted

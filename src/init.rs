@@ -319,14 +319,17 @@ pub fn init() -> Result<()> {
     // malformed SMA_SYMMETRIC_SIZE fails every PE here, before any PE can
     // block in PMIx waiting for a peer that already failed.
     let heap_config = crate::symheap::HeapConfig::from_env()?;
-    // And the global-exit window (#114).
+    // And the global-exit window (#114). It is stored before PMIx is
+    // contacted (#117): a connect failure below is fatal in the C API,
+    // whose `fatal` defers it for this window, so
+    // `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS=0` must already apply there.
     let exit_window = global_exit_window_from_env()?;
+    GLOBAL_EXIT_WINDOW_MS.store(exit_window, Ordering::Release);
 
     let client = PmixClient::connect_new(None).map_err(Error::from)?;
     let rank = client.require_rank();
     crate::env::set_debug_pe(rank);
     crate::env::print_startup(rank);
-    GLOBAL_EXIT_WINDOW_MS.store(exit_window, Ordering::Release);
     // Register the shmem_global_exit notification handler before anything
     // else can fail (post-merge review of #60, blocker 3): a PE that
     // aborts must leave its peers terminating cleanly — stdio flushed,
@@ -851,7 +854,18 @@ extern "C" fn note_sigterm(_signal: libc::c_int) {
 /// teardown (PRRTE: SIGCONT, then SIGTERM, then SIGKILL) may reach this
 /// PE at once; the process never returns to the application afterwards,
 /// so a previous handler is not restored.
-fn install_sigterm_note() {
+///
+/// Fails when `sigaction` does (#117): SIGTERM then keeps its previous
+/// disposition (by default it kills the process with status 143 and no
+/// `exit` flush), so the caller must not drain; see [`plan_drain`].
+fn install_sigterm_note() -> std::io::Result<()> {
+    install_note_handler(libc::SIGTERM)
+}
+
+/// Install [`note_sigterm`] for `signal`, or return `sigaction`'s error
+/// (a separate function so a test can make it fail with a signal that
+/// cannot be caught).
+fn install_note_handler(signal: libc::c_int) -> std::io::Result<()> {
     // SAFETY: a zeroed `sigaction` is a valid "no flags, empty mask"
     // value once `sigemptyset` has run on its mask; the handler is an
     // `extern "C" fn(c_int)` that only stores to an atomic.
@@ -859,7 +873,38 @@ fn install_sigterm_note() {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = note_sigterm as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        if libc::sigaction(signal, &action, std::ptr::null_mut()) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+/// Whether [`global_exit`] drains: only with peers to serve (a 1-PE job
+/// exits at once, as before), a nonzero window, and the SIGTERM note
+/// installed (`install`, called only when the first two hold). Without
+/// the note the runtime's SIGTERM would kill the draining PE (status 143,
+/// no flush), so a failed install falls back to the no-drain exit of a
+/// zero window (#117), with one diagnostic line.
+fn plan_drain(
+    peers: usize,
+    window: std::time::Duration,
+    install: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    if peers == 0 || window.is_zero() {
+        return false;
+    }
+    match install() {
+        Ok(()) => true,
+        Err(error) => {
+            let line = format!(
+                "openshmem: shmem_global_exit: could not install the SIGTERM handler \
+                 ({error}); exiting without the global-exit drain\n"
+            );
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            false
+        }
     }
 }
 
@@ -916,13 +961,18 @@ fn drain_peers_before_exit() {
 /// while it waits.
 ///
 /// The C API calls it on every fatal path (`fatal`, the implicit
-/// finalize at exit); a Rust caller that turns a communication error
-/// into a job abort should call it first too.
+/// finalize at exit), and [`finalize`] runs its endpoint-teardown
+/// failures through the same wait (#117); a Rust caller that turns a
+/// communication error into a job abort should call it first too.
 pub fn defer_to_global_exit(error: &Error) {
+    defer_for(error, global_exit_window());
+}
+
+/// [`defer_to_global_exit`] with an explicit window.
+fn defer_for(error: &Error, window: std::time::Duration) {
     if !error.is_communication_failure() || ORIGINATOR.load(Ordering::Acquire) {
         return;
     }
-    let window = global_exit_window();
     let deadline = std::time::Instant::now() + window;
     while !EXIT_EVENT_SEEN.load(Ordering::Acquire) {
         if std::time::Instant::now() >= deadline {
@@ -933,6 +983,36 @@ pub fn defer_to_global_exit(error: &Error) {
     // The handler is terminating the process: `terminate` parks this
     // thread (or, should it get there first, exits with the same status).
     terminate(exit_status_or(1))
+}
+
+/// Report `finalize`'s endpoint-teardown failures
+/// ([`crate::transport::TeardownFailure`], #117) through the survivor's
+/// half of the global-exit window: when any of them is a communication
+/// failure, wait for a peer's exit event first ([`defer_for`], which
+/// never returns when the event arrives), then write every line with one
+/// `write` each. Without this the backends printed `endpoint close failed
+/// at finalize` at once, from inside `finalize`, before the C API's
+/// `finalize_at_exit` reached [`defer_to_global_exit`].
+fn report_teardown_failures(
+    failures: &[crate::transport::TeardownFailure],
+    window: std::time::Duration,
+    write: &mut dyn FnMut(&str),
+) {
+    if let Some(failure) = failures
+        .iter()
+        .find(|failure| failure.error.is_communication_failure())
+    {
+        defer_for(&failure.error, window);
+    }
+    for failure in failures {
+        write(&failure.line);
+    }
+}
+
+/// Write one diagnostic line to stderr with ONE `write_all` (see
+/// [`crate::env`]: `prterun --output tag` misattributes multi-write lines).
+fn write_stderr_line(line: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
 }
 
 /// The published job exit status, or `fallback` when none was latched.
@@ -1018,6 +1098,156 @@ mod exit_event_tests {
         let start = std::time::Instant::now();
         defer_to_global_exit(&Error::Usage("x"));
         assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    /// `finalize`'s endpoint-teardown failures (#117) wait out the
+    /// global-exit window before they are written when one of them is a
+    /// communication failure (a late exit event would have ended the
+    /// process quietly in that time), and are written at once otherwise.
+    /// The backends used to `eprintln!` them from inside `close_peers`.
+    #[test]
+    fn teardown_failures_are_reported_after_the_global_exit_window() {
+        use crate::transport::TeardownFailure;
+        use std::time::{Duration, Instant};
+        let window = Duration::from_millis(300);
+        let report = |failures: &[TeardownFailure]| {
+            let start = Instant::now();
+            let mut written: Vec<(Duration, String)> = Vec::new();
+            report_teardown_failures(failures, window, &mut |line| {
+                written.push((start.elapsed(), line.to_owned()));
+            });
+            written
+        };
+        let communication = || TeardownFailure {
+            error: Error::Pmix(pmix::PmixError::ErrUnreach),
+            line: "openshmem: endpoint close failed at finalize: x\n".to_owned(),
+        };
+        let local = || TeardownFailure {
+            error: Error::Internal("x"),
+            line: "openshmem: libfabric teardown completion failed: y\n".to_owned(),
+        };
+
+        // A communication failure (with a local one before it): nothing
+        // is written until the window has passed with no event, then
+        // every line, in order.
+        let written = report(&[local(), communication()]);
+        let lines: Vec<&str> = written.iter().map(|(_, line)| line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "openshmem: libfabric teardown completion failed: y\n",
+                "openshmem: endpoint close failed at finalize: x\n"
+            ]
+        );
+        for (at, line) in &written {
+            assert!(
+                *at >= window,
+                "{line:?} was written after {at:?}, before the {window:?} window"
+            );
+            assert!(
+                *at < window * 3,
+                "{line:?} waited {at:?}: more than one window"
+            );
+        }
+
+        // Local failures only: written at once.
+        let written = report(&[local()]);
+        assert_eq!(written.len(), 1);
+        assert!(
+            written[0].0 < Duration::from_millis(100),
+            "{:?}",
+            written[0].0
+        );
+
+        // Nothing failed: nothing written, no wait.
+        let start = Instant::now();
+        assert!(report(&[]).is_empty());
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    /// `shmem_global_exit`'s drain needs the SIGTERM note (#117): when
+    /// `sigaction` fails, the runtime's SIGTERM would kill the draining
+    /// PE with status 143 and no `exit` flush, so it must not drain.
+    /// SIGKILL cannot be caught, so `sigaction` refuses it (EINVAL): that
+    /// is the real failure path, not a stub.
+    #[test]
+    fn global_exit_drains_only_with_the_sigterm_note_installed() {
+        let window = std::time::Duration::from_millis(1_000);
+        let refused = install_note_handler(libc::SIGKILL);
+        assert_eq!(
+            refused.as_ref().map_err(std::io::Error::raw_os_error),
+            Err(Some(libc::EINVAL)),
+            "sigaction(SIGKILL) must fail"
+        );
+        assert!(
+            !plan_drain(1, window, || install_note_handler(libc::SIGKILL)),
+            "a failed sigaction must fall back to the no-drain exit"
+        );
+        assert!(plan_drain(3, window, || Ok(())), "installed: drain");
+        // The install is not attempted when there is nothing to drain.
+        let never = || -> std::io::Result<()> { panic!("installed without a drain") };
+        assert!(!plan_drain(0, window, never));
+        assert!(!plan_drain(1, std::time::Duration::ZERO, never));
+    }
+
+    /// The child half of
+    /// [`zero_window_applies_to_a_pmix_connect_failure`]: run alone, in a
+    /// process of its own, with the window set to 0 and no PMIx server.
+    #[test]
+    #[ignore = "child process of zero_window_applies_to_a_pmix_connect_failure"]
+    fn zero_window_connect_failure_child() {
+        let error = init().expect_err("init must fail without a PMIx server");
+        assert!(
+            error.is_communication_failure(),
+            "the connect failure must be one the C API's fatal path defers: {error:?}"
+        );
+        assert_eq!(
+            global_exit_window(),
+            std::time::Duration::ZERO,
+            "OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS=0 was not applied before the connect"
+        );
+        let start = std::time::Instant::now();
+        defer_to_global_exit(&error);
+        let waited = start.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(100),
+            "the connect failure was deferred for {waited:?} with a zero window"
+        );
+        println!("ZERO-WINDOW-CONNECT-FAILURE-CHILD-OK");
+    }
+
+    /// `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS=0` covers a failed PMIx
+    /// connect (#117): `init` stored the parsed window only after
+    /// `connect_new` succeeded, so the C API's `fatal` deferred a connect
+    /// failure for the 1000 ms default. Runs the check in a child process
+    /// (the window is process-global, and the child must see no PMIx
+    /// server) and requires its marker line.
+    #[test]
+    fn zero_window_applies_to_a_pmix_connect_failure() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut command = std::process::Command::new(exe);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "init::exit_event_tests::zero_window_connect_failure_child",
+            ])
+            .env(GLOBAL_EXIT_WINDOW_ENV, "0");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("PMIX_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command.output().expect("spawn the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("ZERO-WINDOW-CONNECT-FAILURE-CHILD-OK"),
+            "child failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -1142,8 +1372,9 @@ fn register_exit_event_handler(_client: &PmixClient) -> Option<pmix::events::Eve
 /// drain comes AFTER `PMIx_Abort`: a peer that exits before the job is
 /// marked aborted is an "exit without finalize" to PRRTE, which then
 /// rewrites a 0 status to 1. The added latency is bounded by the window;
-/// under PRRTE the teardown's SIGTERM bounds it at about 250 ms
-/// (measured 1-290 ms on Beast).
+/// under PRRTE the teardown's SIGTERM bounds it at about 250 ms (the
+/// drain measured 1.1-251 ms on Beast, median 38 ms, over 136 #114
+/// launches).
 ///
 /// If the job is already dying (a peer aborted first) the notification
 /// is skipped and the process exits with the status the aborting PE
@@ -1207,12 +1438,9 @@ pub fn global_exit(status: i32) -> ! {
             let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
         }
         // Drain only when there are peers to serve (a 1-PE job exits at
-        // once, as before).
+        // once, as before) and the SIGTERM note is in place (#117).
         let peers = with_hot(|hot| Ok(hot.size.saturating_sub(1))).unwrap_or(0);
-        let drain = peers > 0 && !global_exit_window().is_zero();
-        if drain {
-            install_sigterm_note();
-        }
+        let drain = plan_drain(peers, global_exit_window(), install_sigterm_note);
         let _ = pmix::process_mgmt::abort(
             pmix::PmixStatus::from_raw(status),
             Some("shmem_global_exit"),
@@ -1438,7 +1666,13 @@ pub fn finalize() -> Result<()> {
             unsafe { std::ptr::read(std::ptr::addr_of!(peer.ep)) }
         })
         .collect();
-    shmem_state.transport.close_peers(endpoints);
+    let failures = shmem_state.transport.close_peers(endpoints);
+    // Reported after the global-exit deferral, not by the backend
+    // (#117). This PE holds the lifecycle lock here; if the exit event
+    // arrives, its handler exits the process and the C API's
+    // `finalize_at_exit` returns early on `is_exiting`, never taking the
+    // lock.
+    report_teardown_failures(&failures, global_exit_window(), &mut write_stderr_line);
     crate::env::debug(format_args!("finalize: peer endpoints closed"));
 
     // Out-of-band barrier: every PE has closed its endpoints before any

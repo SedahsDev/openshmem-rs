@@ -78,8 +78,10 @@ device = []
 # not allow; this feature closes that gap with a background thread at the
 # cost of one worker mutex per operation on UCX (on libfabric it drives a
 # libfabric-rs `ProgressHandle` under a granted FI_THREAD_SAFE domain and
-# adds no crate lock, #59). Offload transports (UCX sm/cma, rc/dc;
-# libfabric CXI/verbs) conform without it.
+# adds no crate lock, #59). With one-sided offload the default build
+# conforms without it: measured for UCX's one-host sysv/posix + cma
+# selection (C1, docs/CONFORMANCE.md); expected, not measured, for UCX
+# rc/dc and libfabric CXI/verbs.
 progress-thread = []
 
 [dev-dependencies]
