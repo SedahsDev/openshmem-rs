@@ -247,9 +247,11 @@ pub(crate) const ENV_FI_PROGRESS: &str = "OPENSHMEM_RS_FI_PROGRESS";
 pub(crate) const ENV_FI_QUIET: &str = "OPENSHMEM_RS_FI_QUIET";
 
 /// How long the `auto` self-test watches its own heap word with plain
-/// loads and no libfabric call. rxm's AUTO thread lands the loopback
-/// write in 11.6-13.4 ms on Beast (first operation, connection set-up
-/// included); plain `tcp`'s granted-but-absent AUTO never lands it.
+/// loads and no libfabric call. In the backend, rxm's AUTO thread lands
+/// the loopback write in about 8-12 µs on Beast (the `SMA_DEBUG` line);
+/// the campaign's raw C probe measured 11.6-13.4 ms for a first operation
+/// with connection set-up inside the window. Plain `tcp`'s
+/// granted-but-absent AUTO never lands it.
 pub(crate) const AUTO_SELF_TEST_BUDGET: Duration = Duration::from_millis(200);
 
 /// The pattern the `auto` self-test writes (nonzero: the heap starts
