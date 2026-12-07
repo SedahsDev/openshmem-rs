@@ -27,24 +27,31 @@ CONFIGS = {
           "tools/sos_tests_negative.sh: the SOS harness's refusal and verdict rules"),
     "C1": ("claim", "default", "UCX, UCX_TLS unset (sm/cma on one host)", True, ""),
     "C2": ("claim", "progress-thread", "UCX, UCX_TLS=tcp,self", True, ""),
-    "P": ("progress evidence", "default + progress-thread (its own builds)",
-          "UCX default TLS and UCX_TLS=tcp,self", True,
+    "C3": ("claim", "libfabric + progress-thread",
+           "libfabric, FI_PROVIDER='tcp;ofi_rxm' (MANUAL provider progress, library progress thread)", True, ""),
+    "C4": ("claim", "libfabric", "libfabric, FI_PROVIDER='tcp;ofi_rxm', OPENSHMEM_RS_FI_PROGRESS=auto "
+           "(verified provider progress)", True, ""),
+    "P": ("progress evidence", "UCX default + progress-thread, libfabric default + progress-thread (its own builds)",
+          "UCX default TLS and UCX_TLS=tcp,self; libfabric FI_PROVIDER='tcp;ofi_rxm'", True,
           "tools/progress_matrix.sh: each row must match its expected verdict"),
     "N1": ("documented non-conformant", "default", "UCX, UCX_TLS=tcp,self", False,
            "recorded, not gated (§Execution Model, progress without offload)"),
-    "L1": ("smoke only (excluded from the claim)", "libfabric",
-           "libfabric, FI_PROVIDER='tcp;ofi_rxm'", True, "build + dvm_smoke.sh only"),
+    "N2": ("documented non-conformant", "libfabric", "libfabric, FI_PROVIDER='tcp;ofi_rxm', "
+           "OPENSHMEM_RS_FI_PROGRESS unset (MANUAL progress)", False,
+           "recorded, not gated (§Execution Model, progress without offload)"),
 }
 SUITES = {
     "sos_negative": "SOS harness negative checks",
     "progress_matrix": "passive progress (tests-c/passive_progress.c, tools/progress_matrix.sh)",
+    "init_mode": "libfabric init mode (examples/hello.c with SMA_DEBUG=1)",
     "symbols": "symbol audit (tools/symbol_audit.py)",
     "spec_examples": "OpenSHMEM 1.3 specification example_code (74902a8, tools/spec_examples.sh)",
     "sos_unit": "SOS v1.3.5 test/unit (tools/sos_tests.sh)",
     "sos_spec_example": "SOS v1.4.5 test/spec-example (SOS_SUITE=spec-example tools/sos_tests.sh)",
     "smoke": "openshmem-c/examples (tools/dvm_smoke.sh)",
 }
-ORDER = ["sos_negative", "progress_matrix", "symbols", "spec_examples", "sos_unit", "sos_spec_example", "smoke"]
+ORDER = ["sos_negative", "progress_matrix", "init_mode", "symbols", "spec_examples", "sos_unit",
+         "sos_spec_example", "smoke"]
 
 RUN_RE = re.compile(r"^(PASS|FAIL|SKIP)\s+np(\d+)\s+(\S+)\s*(.*)$")
 VERDICT_RE = re.compile(r"^(pass|xfail|STALE|FAIL|ignored|skip|NOTE)\s+(\S+)\s*(.*)$")
@@ -128,7 +135,7 @@ def parse_suite(suite, log, out):
         t = tests.get("symbol_audit")
         if t:
             t["verdict"] = "FAIL" if "FAIL:" in t["detail"] else "pass"
-    if suite in ("smoke", "progress_matrix"):
+    if suite in ("smoke", "progress_matrix", "init_mode"):
         for t in tests.values():
             if t["verdict"] is None:
                 bad = [np for np, res, _ in t["runs"] if res != "PASS"]
@@ -167,7 +174,7 @@ def main():
         # and the tool's final "<tool>: OK" (the result column has it).
         summary = re.sub(r"\s*\([^)]*\)", "", clean(summary, out))
         summary = re.sub(r"\s*(spec_examples|sos_tests): (OK|FAIL)", "", summary).strip()
-        if suite in ("smoke", "sos_negative", "progress_matrix") and tests:
+        if suite in ("smoke", "sos_negative", "progress_matrix", "init_mode") and tests:
             # These tools print no count line: count their per-test verdicts.
             npass = sum(1 for t in tests.values() if t["verdict"] == "pass")
             summary = "%d/%d %s" % (npass, len(tests), "checks hold" if suite == "sos_negative" else "pass")
@@ -210,10 +217,11 @@ def main():
     w("")
     w("| | |")
     w("|---|---|")
-    for k in ("commit", "date", "host", "nps", "lf_nps", "launcher", "cc", "rustc",
-              "lib_default", "lib_progress-thread", "lib_libfabric"):
+    for k in (["commit", "date", "host", "nps", "launcher", "cc", "rustc", "fi_info",
+               "lib_default", "lib_progress-thread", "lib_libfabric", "lib_libfabric-progress-thread"]
+              + ["init_mode_" + c for c in CONFIGS]):
         if k in meta:
-            w("| %s | `%s` |" % (k, clean(meta[k], out)))
+            w("| %s | `%s` |" % (k, clean(meta[k], out).replace("|", "\\|")))
     w("")
     w("## Configurations")
     w("")

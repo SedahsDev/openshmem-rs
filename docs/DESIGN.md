@@ -132,7 +132,7 @@ the hardware or kernel serves it. Without offload (UCX `tcp`, libfabric
 | provider progress | none | `OPENSHMEM_RS_FI_PROGRESS=auto`: `FI_PROGRESS_AUTO` must be granted AND pass an init self-test (a loopback write must land within 200 ms with no libfabric call; plain `tcp` grants AUTO and never progresses). Cost on `tcp;ofi_rxm`: about 2.5x per blocking op, 35-60 % of a core under load, 0 % idle |
 | `progress-thread` feature | thread runs `ucp_worker_progress` on a `Serialized` worker; every op takes the worker mutex | thread calls `fi_cntr_read` on the RX counter through libfabric-rs's `ProgressHandle`, which exists only under a granted `FI_THREAD_SAFE` domain (else init fails); the provider serializes, so the hot path takes NO crate lock. The thread never reads a CQ. Not started when a verified `auto` grant exists |
 | runtime switch | `OPENSHMEM_RS_PROGRESS_THREAD=0`, `OPENSHMEM_RS_PROGRESS_INTERVAL_US` (default 100) | the same two variables |
-| conformance | default build without offload: not conformant (N1); `progress-thread` on `tcp,self`: claimed (C2) | default build: not conformant on `tcp;ofi_rxm` (the same decision); `auto` and `progress-thread` provide §Progress (`tools/progress_matrix.sh`) but are not part of the claim yet |
+| conformance | default build without offload: not conformant (N1); `progress-thread` on `tcp,self`: claimed (C2) | default build: not conformant on `tcp;ofi_rxm` (N2, the same decision); on `tcp;ofi_rxm`, the `progress-thread` build (C3) and the default build with `OPENSHMEM_RS_FI_PROGRESS=auto` (C4) are claimed (`docs/CONFORMANCE.md`) |
 
 Why the libfabric thread needs no crate lock when the UCX one does: the UCX
 progress thread and the application share one worker whose Serialized mode

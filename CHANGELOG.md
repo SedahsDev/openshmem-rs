@@ -8,6 +8,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **libfabric conformance claim configurations C3 and C4; N2 recorded.**
+  The OpenSHMEM 1.3 C-language claim (`docs/CONFORMANCE.md`) now covers
+  four measured configurations, on one host under PRRTE: C1 and C2 (UCX,
+  unchanged), C3 = the `libfabric,progress-thread` build on libfabric
+  1.22.0 `FI_PROVIDER='tcp;ofi_rxm'`, and C4 = the libfabric default build
+  on `tcp;ofi_rxm` with `OPENSHMEM_RS_FI_PROGRESS=auto`. N2 (the libfabric
+  default build on `tcp;ofi_rxm` with manual progress) is recorded and
+  documented NOT conformant for the same §Progress reason as N1; it
+  replaces the smoke-only L1 (`LF_NPS` is gone). `conformance_run.sh`
+  runs the full suites at np 2 3 4 for all six configurations, adds a
+  gated `init_mode` suite to the libfabric ones (every PE's `SMA_DEBUG`
+  init lines must show the configuration's progress and quiet mode; PE 0's
+  lines go into the metadata), checks the `libfabric-progress-thread`
+  build's identity, records libfabric's version from `fi_info`, and runs
+  `progress_matrix.sh` with both transports as the one gated P row. Run of
+  record: `docs/conformance/6a4f0ff...` (every gated row OK, 2856 rows).
+  libfabric CXI, verbs and other providers are expected, not claimed. The
+  openshmem-c blocking-put rustdoc (`shmem_putmem`, the `rma` module) now
+  names §shmem_quiet as the spec's completion point and says a granted
+  `FI_DELIVERY_COMPLETE` already makes the blocking put's completion
+  delivery-complete.
+
 - **libfabric passive progress: `OPENSHMEM_RS_FI_PROGRESS` and the
   progress thread (#59).** `OPENSHMEM_RS_FI_PROGRESS=manual|auto`
   (default `manual`, Matthew's decision; an unknown value is a fatal init
@@ -26,8 +48,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   put after the writer's quiet) and libfabric rows in
   `tools/progress_matrix.sh` (`FI_PROVIDER='tcp;ofi_rxm'`: default FAIL,
   `auto` PASS, `progress-thread` PASS, runtime-off FAIL) are the evidence.
-  libfabric stays outside the conformance claim; its claim configuration
-  is a follow-up. Requires libfabric-rs main 856f36e or later.
+  libfabric was outside the conformance claim when this landed; its claim
+  configurations (C3, C4) are the entry above. Requires libfabric-rs main
+  856f36e or later.
 
 - **OpenSHMEM 1.3 C-language conformance statement (#58).**
   `docs/CONFORMANCE.md` states the claim: `libopenshmem` conforms to

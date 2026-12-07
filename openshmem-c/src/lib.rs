@@ -327,15 +327,17 @@ pub unsafe extern "C" fn shfree(ptr: *mut c_void) {
 /// `void shmem_putmem(void *dest, const void *source, size_t nelems, int pe)`.
 ///
 /// Blocking put of `nelems` bytes: `source` may be reused when this
-/// returns (§shmem_put, local completion). Remote completion — the value
-/// being visible at `dest` on `pe` — is guaranteed only at `shmem_quiet` /
-/// `shmem_barrier_all` (§shmem_quiet). The core's blocking put waits for
-/// transport completion; the spec requires only local completion. UCX
+/// returns (§shmem_put, local completion). The specification's completion
+/// point for remote visibility — the value being visible at `dest` on
+/// `pe` — is `shmem_quiet` / `shmem_barrier_all` (§shmem_quiet); that is
+/// the portable guarantee. The core's blocking put waits for transport
+/// completion; the spec requires only local completion. UCX
 /// `ucp_put_nbx` request completion means the source buffer may be reused
 /// (remote completion needs a flush). A libfabric `fi_write` completion is
 /// delivery-complete when the provider granted `FI_DELIVERY_COMPLETE`
-/// (`tcp;ofi_rxm` does) and origin-complete in read-fence mode, where
-/// remote visibility comes at `shmem_quiet`. The
+/// (`tcp;ofi_rxm` does), so the put's own completion already puts the
+/// value at `dest` when this returns; in read-fence mode it is
+/// origin-complete, and remote visibility comes at `shmem_quiet`. The
 /// same shim as the sized/typed puts (`rma::put_elems`, 1-byte elements),
 /// so a length past `isize::MAX` is a fatal usage error.
 ///

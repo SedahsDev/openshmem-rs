@@ -24,65 +24,117 @@ Rust interface and is **not** part of this claim (see
 |---|---|---|---|
 | **C1** | default (`cargo build -p openshmem-c --release`) | UCX, default transport selection with `UCX_TLS` unset: on one host UCX selects its shared-memory transports (`sysv`/`posix`, with `cma` as the RMA lane) | **conformant** (claim) |
 | **C2** | `--features progress-thread` | UCX, `UCX_TLS=tcp,self` (no one-sided offload) | **conformant** (claim) |
+| **C3** | `--no-default-features --features libfabric,progress-thread` | libfabric, `FI_PROVIDER='tcp;ofi_rxm'` (no one-sided offload; the provider grants `FI_PROGRESS_MANUAL`, and the library's progress thread serves peers); `OPENSHMEM_RS_FI_PROGRESS` and `OPENSHMEM_RS_PROGRESS_THREAD` unset | **conformant** (claim) |
+| **C4** | `--no-default-features --features libfabric` | libfabric, `FI_PROVIDER='tcp;ofi_rxm'`, `OPENSHMEM_RS_FI_PROGRESS=auto` (the provider's own progress, `FI_PROGRESS_AUTO`, verified by an init self-test) | **conformant** (claim) |
 | N1 | default | UCX, `UCX_TLS=tcp,self` | **not conformant**: recorded, never gated |
-| L1 | `--no-default-features --features libfabric` | libfabric, `FI_PROVIDER='tcp;ofi_rxm'` | outside the claim: build + smoke only |
+| N2 | `--no-default-features --features libfabric` | libfabric, `FI_PROVIDER='tcp;ofi_rxm'`, `OPENSHMEM_RS_FI_PROGRESS` unset (manual progress, the default) | **not conformant**: recorded, never gated |
 
-Why N1 is not conformant: OpenSHMEM 1.3 §Execution Model, *Progress of
-OpenSHMEM Operations*, requires that a PE's operations complete even while
+Why N1 and N2 are not conformant: OpenSHMEM 1.3 §Execution Model, *Progress
+of OpenSHMEM Operations*, requires that a PE's operations complete even while
 the target PE computes without calling the library. Without one-sided
-offload, the default build serves its peers only from inside library calls.
-N1 passes every suite below, because none of those programs computes outside
-the library while a peer waits on it. The passive-progress matrix (row P) is
-the evidence that N1 fails §Progress: its default-build `tcp,self` row must
-**fail** with the test's designed no-progress status, and it does. The opt-in
-progress thread (C2) is what makes the no-offload case conformant. Details:
+offload, the default build serves its peers only from inside library calls:
+on UCX `tcp` and, with manual progress (the libfabric default, #59), on
+libfabric `tcp;ofi_rxm`. N1 and N2 pass every suite below, because none of
+those programs computes outside the library while a peer waits on it. The
+passive-progress matrix (row P) is the evidence that they fail §Progress:
+its default-build `UCX_TLS=tcp,self` row (N1) and its default-build libfabric
+`tcp;ofi_rxm` row (N2) must **fail** with the test's designed no-progress
+status, and they do. What makes the no-offload case conformant is the opt-in
+progress thread (C2 on UCX, C3 on libfabric) or, on libfabric, the verified
+provider progress of `OPENSHMEM_RS_FI_PROGRESS=auto` (C4). Details:
 [`openshmem-c/README.md` → Conformance and progress](../openshmem-c/README.md#conformance-and-progress-read-this).
 
-Why libfabric is outside the claim: when the claim was made, its
-`shmem_quiet` was origin-side completion on `tcp;ofi_rxm`, not remote
-completion, and there was no libfabric progress thread (#59). #59 has since
-landed: `shmem_quiet` on libfabric is remote completion
-(`FI_DELIVERY_COMPLETE`, or a read-fence fallback), and passive progress is
-available through `OPENSHMEM_RS_FI_PROGRESS=auto` or the `progress-thread`
-build. The claim above is unchanged; a libfabric claim configuration (with
-its own evidence run) is a follow-up.
+Conditions of the libfabric configurations, as checked at `shmem_init` and
+as the run measured them:
+
+- `shmem_quiet` is remote completion: `FI_DELIVERY_COMPLETE` when the
+  provider grants it (`tcp;ofi_rxm` does), else a read-fence fallback, else
+  `shmem_init` fails. Every PE of every C3, C4 and N2 launch of the run's
+  `init_mode` suite reports `quiet = FI_DELIVERY_COMPLETE`, so the claim
+  covers that mode (the read-fence fallback is not measured here).
+- C3: the progress thread needs an `FI_THREAD_SAFE` domain (`tcp;ofi_rxm`
+  grants it); without the grant `shmem_init` fails. Every PE of the run
+  reports data progress `Manual` and `progress thread started` (PE 0's
+  recorded line: `interval 100µs`, the default).
+- C4: `auto` requires the granted data progress to be `FI_PROGRESS_AUTO`
+  and then a loopback write into the PE's own heap to land within 200 ms
+  with no libfabric call; otherwise `shmem_init` fails. Every PE of the run
+  reports data progress `Auto` and `FI_PROGRESS_AUTO verified`, and no
+  progress thread (C4 is the default build).
+- N2: every PE reports data progress `Manual`, with neither line.
+
+Each run records which mode init actually selected: the `init_mode` suite
+runs `examples/hello.c` with `SMA_DEBUG=1` at np 2, 3 and 4. The suite
+fails unless every PE's init lines show that configuration's mode (a gated
+failure for C3 and C4), and PE 0's lines at np 2 are copied into the run's
+metadata table (`init_mode_C3`, `init_mode_C4`, `init_mode_N2`).
 
 ### What the evidence does and does not cover
 
 - **One host only.** Every run below is on one 16-CPU x86_64 host (Beast)
-  under PRRTE. Multi-node runs and RDMA NIC transports (UCX `rc`/`dc`, CXI)
-  are not part of this evidence. They are expected to behave like C1
-  (hardware one-sided offload), but that is not measured here.
+  under PRRTE. Multi-node runs and RDMA NIC transports are not part of this
+  evidence: UCX `rc`/`dc`, and libfabric CXI, verbs or any provider other
+  than `tcp;ofi_rxm`. Those with hardware one-sided offload are expected to
+  behave like C1, and libfabric providers that grant what C3 or C4 check
+  are expected to behave like them. That is expected, not claimed: none of
+  it is measured here.
 - **Toolchain of record:** PRRTE 4.1.0, OpenPMIx 6.1.0, UCX 1.20.1,
   libfabric 1.22.0, rustc 1.96.0, gcc 14.2.0, Linux x86_64. The run's
-  metadata table records the PRRTE, gcc and rustc versions and the library
-  paths. The OpenPMIx, UCX and libfabric versions were read from the
-  libraries those paths resolve to (`pmix_info`, `ucx_info -v`, `fi_info`).
+  metadata table records the PRRTE, gcc, rustc and libfabric (`fi_info
+  --version`) versions and the library paths. The OpenPMIx and UCX versions
+  were read from the libraries those paths resolve to (`pmix_info`,
+  `ucx_info -v`).
 
 ## Evidence
 
 The evidence run of record is
-[`docs/conformance/9a8adbdf236fae5ba9900b3a77db6b00196dce7d.md`](conformance/9a8adbdf236fae5ba9900b3a77db6b00196dce7d.md)
-(machine-readable: `.tsv`, `.json` next to it, 1498 rows). It was produced by
-`openshmem-c/tools/conformance_run.sh` on `main` at `9a8adbd`, from a clean
-tree (the label names exactly the code that ran). Every gated row is OK, and
-the report's "Tests that did not pass" section is empty.
+[`docs/conformance/6a4f0ff940b6e2f95ae956bbb6aeb23bcbca8bec.md`](conformance/6a4f0ff940b6e2f95ae956bbb6aeb23bcbca8bec.md)
+(machine-readable: `.tsv`, `.json` next to it, 2856 rows). It was produced by
+`openshmem-c/tools/conformance_run.sh` at `6a4f0ff` (the commit that added
+C3, C4 and N2), from a clean tree, so the label names exactly the code that
+ran. The commit that adds these results and this text on top of it changes
+only `docs/`, `README.md`, `openshmem-c/README.md` and `CHANGELOG.md`. Every
+gated row is OK, and the report's "Tests that did not pass" section is
+empty. Earlier runs of record stay in `docs/conformance/` (C1, C2 and N1,
+with the libfabric smoke row L1 this run replaces:
+[`9a8adbd`](conformance/9a8adbdf236fae5ba9900b3a77db6b00196dce7d.md)).
 
-| suite | C1 | C2 | N1 | L1 |
-|---|---|---|---|---|
-| symbol audit vs the 226-routine v1.3 inventory (`tools/symbol_audit.py`) | 226/226 | 226/226 | 226/226 | — |
-| 1.3 specification `example_code/`, unmodified (`tools/spec_examples.sh`), np 2 3 4 | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored | — |
-| Sandia OpenSHMEM v1.3.5 `test/unit`, unmodified (`tools/sos_tests.sh`), np 2 3 4 | 66/66 in scope | 66/66 in scope | 66/66 in scope | — |
-| Sandia OpenSHMEM v1.4.5 `test/spec-example` (`SOS_SUITE=spec-example`) | 0 in scope (16 out) | 0 in scope | 0 in scope | — |
-| `openshmem-c/examples` (`tools/dvm_smoke.sh`), np 2 3 4 (L1: np 2 3) | 23/23 | 23/23 | 23/23 | 23/23 |
+| suite | C1 | C2 | C3 | C4 | N1 | N2 |
+|---|---|---|---|---|---|---|
+| libfabric init mode (`examples/hello.c`, `SMA_DEBUG=1`), np 2 3 4 | — | — | 3/3 launches | 3/3 launches | — | 3/3 launches |
+| symbol audit vs the 226-routine v1.3 inventory (`tools/symbol_audit.py`) | 226/226 | 226/226 | 226/226 | 226/226 | 226/226 | 226/226 |
+| 1.3 specification `example_code/`, unmodified (`tools/spec_examples.sh`), np 2 3 4 | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored | 25/26 pass, 1 ignored |
+| Sandia OpenSHMEM v1.3.5 `test/unit`, unmodified (`tools/sos_tests.sh`), np 2 3 4 | 66/66 in scope | 66/66 in scope | 66/66 in scope | 66/66 in scope | 66/66 in scope | 66/66 in scope |
+| Sandia OpenSHMEM v1.4.5 `test/spec-example` (`SOS_SUITE=spec-example`) | 0 in scope (16 out) | 0 in scope | 0 in scope | 0 in scope | 0 in scope | 0 in scope |
+| `openshmem-c/examples` (`tools/dvm_smoke.sh`), np 2 3 4 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 |
+
+Some programs only run at some PE counts, the same in every configuration:
+3 spec examples (`shmem_barrier_example` at even np only; `shmem_fence_example`
+and `shmem_quiet_example` at np 3 or more) and 2 SOS tests
+(`micro_unit_shmem` and `strided_put`, np 2 only). Each of them passed at
+every np it runs at.
 
 Two rows outside the matrix, both OK:
 
 - **H**: `tools/sos_tests_negative.sh`, 17/17 checks. The SOS harness's
   refusal and verdict rules hold: a tampered, missing or unlisted test fails
   the run instead of being skipped.
-- **P**: `tools/progress_matrix.sh`, 5/5 rows match their expected verdicts,
-  including the designed FAIL of the default build on `tcp,self`.
+- **P**: `tools/progress_matrix.sh` with its UCX and libfabric rows, at
+  np 2 3 4: 11/11 rows (33/33 launches) match their expected verdicts. P
+  builds its own four libraries, with the same features as the
+  configurations' builds.
+  - UCX: the default build passes on the default transport selection and
+    FAILs, as designed (rc 2, no passive progress), on `UCX_TLS=tcp,self`
+    (N1's evidence); the `progress-thread` build passes on both, and FAILs
+    as designed on `UCX_TLS=tcp,self` with the thread switched off at
+    runtime (`OPENSHMEM_RS_PROGRESS_THREAD=0`).
+  - libfabric `tcp;ofi_rxm`: the default build FAILs as designed (N2's
+    evidence); the default build with `OPENSHMEM_RS_FI_PROGRESS=auto` (C4)
+    and the `progress-thread` build (C3) pass; the `progress-thread` build
+    with the thread switched off at runtime FAILs as designed.
+  - `tests-c/remote_completion.c` (targets that make no library call find a
+    put in their memory once the writer's `shmem_quiet` has returned)
+    passes under C4's `auto` and C3's progress thread.
 
 Every binary in every suite is also checked to link against that
 configuration's `libopenshmem.so` (RUNPATH plus `ldd` resolution). Each
@@ -195,14 +247,15 @@ separately (#32).
 export LD_LIBRARY_PATH=<PRRTE/OpenPMIx lib dir>:<UCX lib dir>   # PRRTE's lib dir FIRST
 export PKG_CONFIG_PATH=<UCX>/lib/pkgconfig
 export OSHRUN_LAUNCHER=<PRRTE>/bin/prterun
-export FI_PREFIX=<libfabric 1.22 prefix>                       # L1 only
+export FI_PREFIX=<libfabric 1.22 prefix>                       # C3, C4, N2 and P's libfabric rows
 openshmem-c/tools/conformance_run.sh                           # exit 0 = every gated row OK
 ```
 
 It writes `docs/conformance/<sha>.{tsv,json,md}` for the checked-out commit,
 and refuses to run on a dirty tree unless `ALLOW_DIRTY=1` is set, which labels
-the results `<sha>-dirty`. `NPS`, `LF_NPS`, `CONFIGS` and `SUITE_TIMEOUT`
-narrow or bound the run (see the script's header). The SOS tarballs and the
+the results `<sha>-dirty`. `NPS`, `CONFIGS` and `SUITE_TIMEOUT`
+narrow or bound the run (see the script's header). The run of record took
+16 min 43 s of wall time on Beast, builds included. The SOS tarballs and the
 specification examples are pinned. Before anything is built, every file's
 sha256 must match the inspected per-test tables (`tools/sos_tests.tsv`,
 `tools/sos_spec_example.tsv`, `tools/spec_examples.tsv`).
@@ -212,9 +265,6 @@ sha256 must match the inspected per-test tables (`tools/sos_tests.tsv`,
 - #117: deferral gaps and test tightening from the #114 review
   (non-blocking).
 - #94: Wave A review follow-ups (documentation and tests).
-- libfabric claim configuration: #59 (remote-completion quiet, provider
-  auto progress, the progress thread on libfabric) has landed; libfabric
-  stays outside the claim until a claim configuration for it is added.
 - OpenPMIx 6.1.0 server assertion (`pmix_server.c:3833`, `_mdxcbfunc`):
   occasionally reproducible when a job is torn down while peers sit in a PMIx
   fence (#93 mode 1). Since the native barrier (#75) no PE waits in a PMIx
