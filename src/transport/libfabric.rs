@@ -133,7 +133,7 @@
 //!   (the provider's own thread): about 2.5x per blocking operation,
 //!   35-60 % of a core under load, 0 % idle.
 //! - **`progress-thread` feature** (MANUAL provider): the crate's
-//!   progress thread ([`crate::progress`]) calls libfabric-rs's
+//!   progress thread (`src/progress.rs`) calls libfabric-rs's
 //!   [`libfabric_rs::ProgressHandle::progress`] (`fi_cntr_read` on the RX counter) every
 //!   `OPENSHMEM_RS_PROGRESS_INTERVAL_US`. The feature build hints
 //!   `FI_THREAD_SAFE`, and `Domain::progress_handle` returns a handle only
