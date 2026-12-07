@@ -30,7 +30,8 @@
 #                      C1's sysv/posix + cma lane to a dead PE. With a
 #                      tcp-only UCX_TLS such a survivor is "quiet" and
 #                      fails the row (#117): there the library must
-#                      report;
+#                      report. (A libfabric build prints no UCX lines, so
+#                      the class never matches there either);
 #         and at least one survivor is "reported" or "transport". A
 #         survivor that exits quietly with no reporter, or exits 0, FAILs
 #         the row: that is the regression #114's deferral must not cause.
