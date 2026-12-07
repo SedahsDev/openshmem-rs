@@ -14,27 +14,48 @@
 #                 operations on a transport without one-sided offload).
 #                 Results are recorded, never gated; every launch runs under
 #                 the suites' own timeout(1) limits.
-#   L1  smoke     libfabric build, FI_PROVIDER='tcp;ofi_rxm': build plus
-#                 dvm_smoke.sh at $LF_NPS only (libfabric is excluded from the
-#                 claim; #59 made its quiet remote completion and added its
-#                 passive-progress modes, and a libfabric claim
-#                 configuration is a follow-up).
-# Suites per C1/C2/N1 configuration, each one an existing tool run unchanged:
+#   C3  claim     libfabric `progress-thread` build, FI_PROVIDER='tcp;ofi_rxm'
+#                 (the provider grants FI_PROGRESS_MANUAL; the library's
+#                 progress thread serves peers), OPENSHMEM_RS_FI_PROGRESS and
+#                 OPENSHMEM_RS_PROGRESS_THREAD unset.
+#   C4  claim     libfabric default build, FI_PROVIDER='tcp;ofi_rxm',
+#                 OPENSHMEM_RS_FI_PROGRESS=auto (provider progress, kept only
+#                 when init's self-test verifies it).
+#   N2  recorded  libfabric default build, FI_PROVIDER='tcp;ofi_rxm', MANUAL
+#                 progress (OPENSHMEM_RS_FI_PROGRESS unset): documented as NOT
+#                 conformant for the same §Progress reason as N1 (#59
+#                 decision). Recorded, never gated.
+# Suites per C1/C2/N1/C3/C4/N2 configuration, each one an existing tool run
+# unchanged:
 #   symbols           tools/symbol_audit.py <that build's libopenshmem.so>
 #   spec_examples     tools/spec_examples.sh $NPS
 #   sos_unit          tools/sos_tests.sh $NPS                    (SOS v1.3.5 test/unit)
 #   sos_spec_example  SOS_SUITE=spec-example tools/sos_tests.sh $NPS (SOS v1.4.5)
 #   smoke             tools/dvm_smoke.sh $NPS
+# The libfabric configurations (C3 C4 N2) first run one more suite,
+#   init_mode         examples/hello.c at $NPS with SMA_DEBUG=1: every PE's
+#                     init lines must show the progress and quiet mode the
+#                     configuration names (C3: data progress Manual + "progress
+#                     thread started"; C4: data progress Auto + "FI_PROGRESS_AUTO
+#                     verified", no thread; N2: data progress Manual, no thread,
+#                     no AUTO; all three: quiet = FI_DELIVERY_COMPLETE). PE 0's
+#                     lines at the first np are also recorded in the metadata
+#                     (init_mode_<config>), so the results name what really ran.
 # plus two rows outside the matrix:
 #   H  tools/sos_tests_negative.sh against the default build (the SOS
 #      harness's refusal and verdict rules still hold);
-#   P  tools/progress_matrix.sh $NPS (#61, its own two builds; run with
-#      TRANSPORTS=ucx, so only its UCX rows: the libfabric rows #59 added
-#      belong to the libfabric claim follow-up): the passive
-#      progress test, whose default-build UCX_TLS=tcp,self row must FAIL
-#      with the test's designed no-progress status. None of the suites
-#      above has a PE compute outside the library while a peer waits on
-#      it, so this row is the N1 non-conformance evidence.
+#   P  tools/progress_matrix.sh $NPS with TRANSPORTS="ucx libfabric" (#61,
+#      #59; its own four builds): one gated row, every one of its rows must
+#      match its expected verdict. The UCX rows run on this run's
+#      LD_LIBRARY_PATH; progress_matrix.sh itself prepends $FI_PREFIX/lib for
+#      its libfabric builds and rows. The default-build UCX_TLS=tcp,self row
+#      and the default-build libfabric tcp;ofi_rxm row must FAIL with the
+#      test's designed no-progress status. None of the suites above has a PE
+#      compute outside the library while a peer waits on it, so these two
+#      rows are the N1 and N2 non-conformance evidence, and the
+#      progress-thread / FI_PROGRESS=auto libfabric rows (plus their
+#      tests-c/remote_completion.c rows) are C3's and C4's §Progress and
+#      remote-completion evidence.
 #
 # Linkage. oshcc bakes OSHMEM_LIBDIR into each binary's RUNPATH at link time,
 # so every suite of a configuration runs with OSHMEM_LIBDIR set to that
@@ -43,14 +64,19 @@
 # suite's own LD_LIBRARY_PATH, which outranks RUNPATH) must resolve
 # libopenshmem.so to the file in it. A binary that fails either check fails
 # the suite (LINKAGE). Each library is also checked to be the build it claims
-# to be: the progress-thread build contains the progress thread's spawn error
-# string and the default build does not; the UCX builds load libucp and the
-# libfabric build loads libfabric and not libucp.
+# to be: the progress-thread builds contain the progress thread's spawn error
+# string and the default builds do not; the UCX builds load libucp and the
+# libfabric builds load libfabric and not libucp.
 #
 # Builds (cargo build -p openshmem-c --release):
 #   default           $CARGO_TARGET_DIR (default <repo>/target)
 #   progress-thread   $CARGO_TARGET_DIR/conformance-progress-thread
-#   libfabric         $CARGO_TARGET_DIR/conformance-libfabric  (FI_PREFIX)
+#   libfabric         $CARGO_TARGET_DIR/conformance-libfabric  (FI_PREFIX;
+#                     --no-default-features --features libfabric)
+#   libfabric-progress-thread
+#                     $CARGO_TARGET_DIR/conformance-libfabric-progress-thread
+#                     (FI_PREFIX; --no-default-features
+#                     --features libfabric,progress-thread)
 # A failed build stops that configuration (BUILD FAIL), so no suite can run
 # against a library left over from an earlier build.
 #
@@ -66,18 +92,23 @@
 # $TMPDIR/oshmem-conformance/<label>), not in the results.
 #
 # Environment: OSHRUN_LAUNCHER, LD_LIBRARY_PATH (PRRTE lib dir FIRST),
-# PKG_CONFIG_PATH for UCX, FI_PREFIX (default ~/opt/libfabric), NPS (default
-# "2 3 4"), LF_NPS (default "2 3"), CONFIGS (default "C1 C2 N1 L1"),
-# SUITE_TIMEOUT (seconds per suite run, default 5400; a suite that hits it is
-# recorded as TIMEOUT), OUT, RESULTS_DIR, ALLOW_DIRTY. OSHMEM_LIBDIR and
-# UCX_TLS from the caller's environment are ignored: each row sets its own.
+# PKG_CONFIG_PATH for UCX, FI_PREFIX (default ~/opt/libfabric; its lib dir is
+# prepended to LD_LIBRARY_PATH for the libfabric builds and rows), NPS
+# (default "2 3 4", every configuration), CONFIGS (default
+# "C1 C2 N1 C3 C4 N2"), SUITE_TIMEOUT (seconds per suite run, default 5400; a
+# suite that hits it is recorded as TIMEOUT), OUT, RESULTS_DIR, ALLOW_DIRTY.
+# OSHMEM_LIBDIR and UCX_TLS from the caller's environment are ignored: each
+# row sets its own; the libfabric rows also set FI_PROVIDER and their own
+# OPENSHMEM_RS_FI_PROGRESS / OPENSHMEM_RS_FI_QUIET /
+# OPENSHMEM_RS_PROGRESS_THREAD (unset unless the configuration names it).
+#
+# Gated rows: H, P, C1, C2, C3, C4 (N1 and N2 are recorded only).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$here/.." && pwd)
 read -r -a nps <<< "${NPS:-2 3 4}"
-read -r -a lf_nps <<< "${LF_NPS:-2 3}"
-read -r -a configs <<< "${CONFIGS:-C1 C2 N1 L1}"
+read -r -a configs <<< "${CONFIGS:-C1 C2 N1 C3 C4 N2}"
 suite_timeout=${SUITE_TIMEOUT:-5400}
 fi_prefix=${FI_PREFIX:-$HOME/opt/libfabric}
 unset OSHMEM_LIBDIR UCX_TLS
@@ -115,10 +146,10 @@ echo "conformance run $label -> $out (results: $results)"
     echo "date	$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "host	$(uname -n) $(uname -m) Linux $(uname -r), $(nproc) cpus"
     echo "nps	${nps[*]}"
-    echo "lf_nps	${lf_nps[*]}"
     echo "launcher	${OSHRUN_LAUNCHER:-prterun} ($("${OSHRUN_LAUNCHER:-prterun}" --version 2>&1 | grep -m1 .))"
     echo "cc	$(${CC:-cc} --version 2>&1 | head -1)"
     echo "rustc	$(rustc --version 2>&1)"
+    echo "fi_info	$fi_prefix/bin/fi_info ($("$fi_prefix/bin/fi_info" --version 2>&1 | grep -m1 '^libfabric:'))"
     echo "ld_library_path	${LD_LIBRARY_PATH:-}"
 } > "$out/meta.tsv"
 
@@ -148,7 +179,10 @@ identity() {
     case $name in
         default) [ "$marker" -eq 0 ] && grep -q libucp <<< "$deps" ;;
         progress-thread) [ "$marker" -gt 0 ] && grep -q libucp <<< "$deps" ;;
-        libfabric) grep -q libfabric <<< "$deps" && ! grep -q libucp <<< "$deps" ;;
+        libfabric) [ "$marker" -eq 0 ] && grep -q libfabric <<< "$deps" && ! grep -q libucp <<< "$deps" ;;
+        libfabric-progress-thread)
+            [ "$marker" -gt 0 ] && grep -q libfabric <<< "$deps" && ! grep -q libucp <<< "$deps" ;;
+        *) false ;;
     esac || { echo "IDENTITY FAIL $name: $lib (progress-thread marker=$marker)"; return 1; }
     echo "identity $name: progress-thread marker=$marker; $(grep -oE '(libucp|libfabric)[^ ]* => [^ ]*' <<< "$deps" | head -1)"
     echo "lib_$name	$lib; $(grep -oE '(libucp|libfabric)[^ ]* => [^ ]*' <<< "$deps" | head -1)" >> "$out/meta.tsv"
@@ -213,6 +247,66 @@ matrix_suites() { # <config> <libdir> <ld path>
     suite "$cfg" smoke "$lib" "$ldp" "$here/tools/dvm_smoke.sh" "${nps[@]}"
 }
 
+# init_mode_probe <here> <expect> <np...>: the libfabric configurations'
+# init_mode suite (run by `suite` under timeout, with OUT, OSHMEM_LIBDIR,
+# LD_LIBRARY_PATH and the configuration's environment exported). Builds
+# examples/hello.c, runs it with SMA_DEBUG=1 at every np, and requires every
+# PE's init lines to show the expected mode:
+#   thread  data progress Manual, "progress thread started", no AUTO line
+#   auto    data progress Auto, "FI_PROGRESS_AUTO verified", no thread line
+#   manual  data progress Manual, neither line
+# and, in every mode, quiet = FI_DELIVERY_COMPLETE. Prints each PE's lines as
+# "MODE np<N> <line>" and one "PASS|FAIL np<N> init_mode <PE 0's lines,
+# joined with ' // '>".
+init_mode_probe() {
+    local here=$1 expect=$2 np pe log rc lines ok fail=0 detail
+    shift 2
+    "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$OUT/hello" "$here/examples/hello.c" ||
+        { echo "BUILD FAIL hello"; return 1; }
+    for np in "$@"; do
+        log=$OUT/hello.np$np.log
+        SMA_DEBUG=1 timeout 120 "$here/bin/oshrun" -np "$np" "$OUT/hello" > "$log" 2>&1 < /dev/null
+        rc=$?
+        ok=$([ "$rc" -eq 0 ] && echo 1 || echo 0)
+        detail=""
+        for ((pe = 0; pe < np; pe++)); do
+            lines=$(sed -n "s/^.*openshmem\[debug\] pe $pe: \(init: \(libfabric provider\|FI_PROGRESS_AUTO verified\|progress thread\).*\)$/\1/p" "$log")
+            while IFS= read -r l; do [ -n "$l" ] && echo "MODE np$np pe$pe: $l"; done <<< "$lines"
+            grep -q 'quiet = FI_DELIVERY_COMPLETE,' <<< "$lines" || ok=0
+            case $expect in
+                thread)
+                    grep -q 'data progress Manual (OPENSHMEM_RS_FI_PROGRESS=manual)' <<< "$lines" &&
+                        grep -q '^init: progress thread started' <<< "$lines" &&
+                        ! grep -q 'FI_PROGRESS_AUTO verified' <<< "$lines" || ok=0 ;;
+                auto)
+                    grep -q 'data progress Auto (OPENSHMEM_RS_FI_PROGRESS=auto)' <<< "$lines" &&
+                        grep -q '^init: FI_PROGRESS_AUTO verified' <<< "$lines" &&
+                        ! grep -q '^init: progress thread started' <<< "$lines" || ok=0 ;;
+                manual)
+                    grep -q 'data progress Manual (OPENSHMEM_RS_FI_PROGRESS=manual)' <<< "$lines" &&
+                        ! grep -q 'FI_PROGRESS_AUTO verified\|^init: progress thread' <<< "$lines" || ok=0 ;;
+                *) ok=0 ;;
+            esac
+            [ "$pe" -eq 0 ] && detail=$(awk 'NR > 1 { printf " // " } { printf "%s", $0 }' <<< "$lines")
+        done
+        [ "$ok" -eq 1 ] || fail=1
+        echo "$([ "$ok" -eq 1 ] && echo PASS || echo FAIL) np$np init_mode rc=$rc expect=$expect: $detail"
+    done
+    return "$fail"
+}
+export -f init_mode_probe
+
+# lf_config <config> <libdir> <expect>: the init_mode suite, then the matrix
+# suites, in the caller's (subshell's) libfabric environment; PE 0's init
+# lines at the first np go into the metadata as init_mode_<config>.
+lf_config() {
+    local cfg=$1 lib=$2 expect=$3 m
+    suite "$cfg" init_mode "$lib" "$lf_ldp" bash -c 'init_mode_probe "$@"' init_mode "$here" "$expect" "${nps[@]}"
+    m=$(sed -n "s/^[A-Z]* np${nps[0]} init_mode //p" "$out/$cfg/init_mode.log" | head -1)
+    echo "init_mode_$cfg	${m:-(no init_mode line)}" >> "$out/meta.tsv"
+    matrix_suites "$cfg" "$lib" "$lf_ldp"
+}
+
 ucx_ldp=${LD_LIBRARY_PATH:-}
 lf_ldp=$fi_prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 declare -A libdir_of
@@ -230,11 +324,19 @@ if want C2; then
         libdir_of[progress-thread]=$libdir
     fi
 fi
-if want L1; then
+if want C4 || want N2; then
     if FI_PREFIX=$fi_prefix LD_LIBRARY_PATH=$lf_ldp build libfabric "$base_target/conformance-libfabric" \
         --no-default-features --features libfabric &&
         identity libfabric "$libdir/libopenshmem.so" "$lf_ldp"; then
         libdir_of[libfabric]=$libdir
+    fi
+fi
+if want C3; then
+    if FI_PREFIX=$fi_prefix LD_LIBRARY_PATH=$lf_ldp build libfabric-progress-thread \
+        "$base_target/conformance-libfabric-progress-thread" \
+        --no-default-features --features libfabric,progress-thread &&
+        identity libfabric-progress-thread "$libdir/libopenshmem.so" "$lf_ldp"; then
+        libdir_of[libfabric-progress-thread]=$libdir
     fi
 fi
 
@@ -246,8 +348,10 @@ else
     row H sos_negative BUILDFAIL - - - - "default build failed"
 fi
 
-echo "== P passive-progress matrix"
-(unset UCX_TLS; export TRANSPORTS=ucx; suite P progress_matrix - "$ucx_ldp" "$here/tools/progress_matrix.sh" "${nps[@]}")
+echo "== P passive-progress matrix (UCX and libfabric rows)"
+(unset UCX_TLS FI_PROVIDER OPENSHMEM_RS_FI_PROGRESS OPENSHMEM_RS_FI_QUIET OPENSHMEM_RS_PROGRESS_THREAD
+ export TRANSPORTS="ucx libfabric" FI_PREFIX=$fi_prefix
+ suite P progress_matrix - "$ucx_ldp" "$here/tools/progress_matrix.sh" "${nps[@]}")
 
 for cfg in "${configs[@]}"; do
     case $cfg in
@@ -265,12 +369,25 @@ for cfg in "${configs[@]}"; do
             [ -n "$lib" ] || { row C2 build BUILDFAIL "$out/build-progress-thread.log" - - - "progress-thread build failed"; continue; }
             echo "== C2 progress-thread build, UCX_TLS=tcp,self"
             (export UCX_TLS=tcp,self; unset OPENSHMEM_RS_PROGRESS_THREAD; matrix_suites C2 "$lib" "$ucx_ldp") ;;
-        L1)
-            lib=${libdir_of[libfabric]:-}
-            [ -n "$lib" ] || { row L1 build BUILDFAIL "$out/build-libfabric.log" - - - "libfabric build failed"; continue; }
-            echo "== L1 libfabric build, FI_PROVIDER='tcp;ofi_rxm'"
+        C3)
+            lib=${libdir_of[libfabric-progress-thread]:-}
+            [ -n "$lib" ] || { row C3 build BUILDFAIL "$out/build-libfabric-progress-thread.log" - - - "libfabric progress-thread build failed"; continue; }
+            echo "== C3 libfabric progress-thread build, FI_PROVIDER='tcp;ofi_rxm'"
             (export FI_PROVIDER='tcp;ofi_rxm'
-             suite L1 smoke "$lib" "$lf_ldp" "$here/tools/dvm_smoke.sh" "${lf_nps[@]}") ;;
+             unset OPENSHMEM_RS_FI_PROGRESS OPENSHMEM_RS_FI_QUIET OPENSHMEM_RS_PROGRESS_THREAD
+             lf_config C3 "$lib" thread) ;;
+        C4|N2)
+            lib=${libdir_of[libfabric]:-}
+            [ -n "$lib" ] || { row "$cfg" build BUILDFAIL "$out/build-libfabric.log" - - - "libfabric build failed"; continue; }
+            echo "== $cfg libfabric build, FI_PROVIDER='tcp;ofi_rxm', OPENSHMEM_RS_FI_PROGRESS=$([ "$cfg" = C4 ] && echo auto || echo '(unset: manual)')"
+            (export FI_PROVIDER='tcp;ofi_rxm'
+             unset OPENSHMEM_RS_FI_PROGRESS OPENSHMEM_RS_FI_QUIET OPENSHMEM_RS_PROGRESS_THREAD
+             if [ "$cfg" = C4 ]; then
+                 export OPENSHMEM_RS_FI_PROGRESS=auto
+                 lf_config C4 "$lib" auto
+             else
+                 lf_config N2 "$lib" manual
+             fi) ;;
         *) echo "FAIL: unknown configuration '$cfg' in CONFIGS"; exit 2 ;;
     esac
 done
@@ -278,10 +395,10 @@ done
 # ------------------------------------------------------------ the report
 python3 "$here/tools/conformance_report.py" "$out" "$results" || { echo "FAIL: report generation"; exit 2; }
 
-# Gated rows: H, P, C1, C2, L1 (N1 is recorded only).
+# Gated rows: H, P, C1, C2, C3, C4 (N1 and N2 are recorded only).
 fail=0
 while IFS=$'\t' read -r cfg name result _; do
-    [ "$cfg" = N1 ] && continue
+    case $cfg in N1|N2) continue ;; esac
     [ "$result" = OK ] || { fail=1; echo "gated row not OK: $cfg $name $result"; }
 done < "$matrix"
 [ "$fail" -eq 0 ] && echo "conformance_run: OK ($label)" || echo "conformance_run: FAIL ($label)"

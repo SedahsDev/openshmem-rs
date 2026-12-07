@@ -448,8 +448,9 @@ jobs:
       - name: test (gups_smoke, libfabric)
         run: cargo test --no-default-features --features libfabric --test gups_smoke
 
-      # The C API builds on the libfabric transport too (D4: libfabric
-      # must build + pass smoke; the conformance gate is UCX).
+      # The C API builds on the libfabric transport too. Its conformance
+      # evidence (C3/C4 on tcp;ofi_rxm) needs PRRTE, so it comes from
+      # openshmem-c/tools/conformance_run.sh on a host, not from CI.
       - name: "C API: clippy (openshmem-c, libfabric)"
         run: cargo clippy -p openshmem-c --all-targets --no-default-features --features libfabric -- -D warnings
       - name: "C API: build libopenshmem (release, libfabric)"

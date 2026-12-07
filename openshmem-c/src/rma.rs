@@ -40,13 +40,18 @@
 //!   libfabric the core posts `fi_write` from the source and waits for its
 //!   completion (delivery-complete under a granted `FI_DELIVERY_COMPLETE`,
 //!   origin-complete in read-fence mode; the default build's
-//!   passive-progress limit (#59) applies). Remote visibility is
-//!   guaranteed at `shmem_quiet` /
-//!   `shmem_barrier_all` (§shmem_quiet), which flush every endpoint.
+//!   passive-progress limit (#59) applies). The specification's
+//!   completion point for remote visibility is `shmem_quiet` /
+//!   `shmem_barrier_all` (§shmem_quiet), which flush every endpoint; that
+//!   is the portable guarantee. When the libfabric provider granted
+//!   `FI_DELIVERY_COMPLETE`, the blocking put's own completion is already
+//!   delivery-complete, so the data is at the target when the routine
+//!   returns (stricter than §shmem_put requires).
 //! - **`shmem_<T>_p` (§shmem_p)** is the same blocking put of one element.
 //!   It returns only after that transport completion, which §shmem_p
-//!   permits (it does not require an earlier return); delivery is
-//!   guaranteed only at quiet, as for put.
+//!   permits (it does not require an earlier return); as for put, the
+//!   spec's completion point is quiet, and a granted
+//!   `FI_DELIVERY_COMPLETE` makes the return itself delivery-complete.
 //! - **Get / `_g` (§shmem_get, §shmem_g):** return with the data in the
 //!   local array / as the return value (the core's blocking get waits for
 //!   the transport's get completion before copying out).
