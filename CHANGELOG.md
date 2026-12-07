@@ -562,11 +562,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   kind the fence took (a peer whose read did complete costs one extra
   round trip). A unit test injects the wait failure through a
   `cfg(test)`-only flag and checks that the retried `quiet` re-posts both
-  fence reads. Also: the rustdoc of `rma.rs`, the libfabric backend,
-  `barrier.rs`, `collective.rs` and `lock.rs` no longer describes
-  libfabric `quiet` as a transmit-counter wait or as origin-side
-  completion only; it is the CQ drain-count wait plus, in read-fence
-  mode, the read fence (#59).
+  fence reads. Also: the rustdoc of `rma.rs`, `reduction.rs`, the
+  libfabric backend, `barrier.rs`, `collective.rs` and `lock.rs`, and the
+  C API's `shmem_putmem` / blocking-put docs (`openshmem-c/src/lib.rs`,
+  `openshmem-c/src/rma.rs`), no longer describe libfabric `quiet` as a
+  transmit-counter wait or as origin-side completion only; it is the CQ
+  drain-count wait (remote under the granted `FI_DELIVERY_COMPLETE`)
+  plus, in read-fence mode, the read fence (#59).
 
 - **libfabric `shmem_quiet` is remote completion (#59).** It waited only
   for origin-side transmit completions, which on `tcp;ofi_rxm` arrive

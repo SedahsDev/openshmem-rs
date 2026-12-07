@@ -38,8 +38,10 @@
 //!   `ucp_put_nbx` note: "the completion of a put operation signals the
 //!   local buffer can be reused"; remote completion needs a flush). On
 //!   libfabric the core posts `fi_write` from the source and waits for its
-//!   completion (origin-complete; the passive-progress limits of #59
-//!   apply). Remote visibility is guaranteed at `shmem_quiet` /
+//!   completion (delivery-complete under a granted `FI_DELIVERY_COMPLETE`,
+//!   origin-complete in read-fence mode; the default build's
+//!   passive-progress limit (#59) applies). Remote visibility is
+//!   guaranteed at `shmem_quiet` /
 //!   `shmem_barrier_all` (§shmem_quiet), which flush every endpoint.
 //! - **`shmem_<T>_p` (§shmem_p)** is the same blocking put of one element.
 //!   It returns only after that transport completion, which §shmem_p

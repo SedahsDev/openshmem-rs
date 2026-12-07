@@ -1299,8 +1299,10 @@ fn check_in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -
 ///   continues inside UCX), and `quiet`'s per-endpoint
 ///   `ucp_ep_flush_nbx` completes it at the origin and the target.
 /// - **libfabric:** `fi_write` from `source` with a NULL context; `quiet`
-///   waits its completion out with every other transmit (origin
-///   completion — the backend's quiet contract, with the #59 caveat).
+///   waits its completion out with every other transmit: the CQ
+///   drain-count wait, which is remote completion under the granted
+///   `FI_DELIVERY_COMPLETE`, plus the read fence when that flag was not
+///   granted (the backend's module docs, *Remote completion*).
 ///
 /// A zero `len` is a no-op after the PE and address checks.
 ///
@@ -1574,8 +1576,9 @@ pub fn atomic_cswap<T: AtomicValue>(
 // family maps onto the backend's fire-and-forget post surface (UCX:
 // `ucp_atomic_post` — since UCX 1.13 libucp internally waits for the
 // operation's LOCAL completion before returning, exactly OSHMEM's own
-// per-op mechanism; libfabric: a context-less `fi_atomic` the FI_SEND
-// counter counts): the operand travels BY VALUE (no operand slots to
+// per-op mechanism; libfabric: a context-less `fi_atomic`, counted in the
+// backend's posted count and waited out by quiet's CQ drain count): the
+// operand travels BY VALUE (no operand slots to
 // keep alive), no request handle exists, and remote completion stays
 // where SHMEM puts it — the next `quiet`/`quiet_pe`, whose backend
 // mechanism completes every outstanding posted operation (see the
@@ -1771,8 +1774,10 @@ pub fn fence() -> Result<()> {
 /// `ucp_ep_flush_nbx` + wait, which completes every outstanding
 /// operation at the origin AND the target — the posted-AMO completion
 /// point; libfabric: the TX-CQ drain count waited out to the posted
-/// count — see the backend's docs for why it is a drain count and not
-/// the bound counter). It is also the completion point of
+/// count, which is remote completion under the granted
+/// `FI_DELIVERY_COMPLETE`, plus one read fence per dirty peer when that
+/// flag was not granted — see the backend's docs for why it is a drain
+/// count and not the bound counter). It is also the completion point of
 /// [`putmem_nbi`] / [`getmem_nbi`] (§shmem_quiet). In contrast,
 /// [`fence`] only orders RMA before and
 /// after the call. Use quiet before observing remote results or
