@@ -110,9 +110,7 @@
 //! computes without calling the library may delay delivery of its last
 //! signal until its next call — the passive-progress gap of the default
 //! build (#59, out of scope here), which the opt-in `progress-thread`
-//! feature closes. Likewise libfabric's `quiet` is origin-side completion
-//! only (#59), so the visibility half of the contract on that backend is
-//! only as strong as its `quiet`.
+//! feature closes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

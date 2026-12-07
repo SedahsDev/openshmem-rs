@@ -120,9 +120,6 @@
 //! transports without one-sided offload a sender that leaves and then
 //! computes may delay its last signal until its next library call — the
 //! default build's passive-progress gap (#59, out of scope here).
-//! Likewise libfabric's `fence`/`quiet` are origin-side completion only
-//! (#59), so on that backend the put-before-signal delivery order is
-//! only as strong as its fence.
 //!
 //! ## How to add a collective
 //!

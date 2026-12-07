@@ -62,10 +62,12 @@
 //! are no operand buffers to keep alive — and no per-operation wait
 //! runs (UCX's `ucp_atomic_post` completes locally inside the call,
 //! exactly OSHMEM's own per-op mechanism; libfabric's `fi_atomic`
-//! queues the operation onto the FI_SEND counter `quiet` waits out).
-//! Remote visibility is guaranteed at `quiet`/`quiet_pe`: the backend's
-//! completion mechanism there (UCX: the `ucp_ep_flush_nbx` + wait each
-//! endpoint performs; libfabric: the transmit-counter wait) completes
+//! queues the operation; its completion advances the CQ drain count
+//! `quiet` waits out). Remote visibility is guaranteed at
+//! `quiet`/`quiet_pe`: the backend's completion mechanism there (UCX:
+//! the `ucp_ep_flush_nbx` + wait each endpoint performs; libfabric: the
+//! wait for the CQ drain count to cover every posted operation, plus the
+//! read fence when the provider lacks `FI_DELIVERY_COMPLETE`) completes
 //! every outstanding posted operation, so after quiet returns every
 //! posted AMO is remotely complete. There is nothing to track, poll,
 //! or drain: no request ledger, no high-water bound, and `finalize`
@@ -1742,15 +1744,17 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// This is the backend's fence: UCX's worker-scoped `ucp_worker_fence`
 /// (ucx-rs exposes no per-endpoint fence wrapper — process-wide
 /// ordering, stronger than per-PE ordering); libfabric's
-/// transmit-counter wait (strictly stronger than ordering — a
-/// completion wait implies order; see the backend's docs). OpenSHMEM
-/// defines `shmem_fence` on the default context, so this process-wide
-/// ordering is the honest mapping. It is not a completion operation:
-/// use [`quiet`] when remote data must be complete before proceeding.
+/// remote-completion wait (the CQ drain-count wait plus, without
+/// `FI_DELIVERY_COMPLETE`, the read fence: strictly stronger than
+/// ordering — a completion wait implies order; see the backend's docs).
+/// OpenSHMEM defines `shmem_fence` on the default context, so this
+/// process-wide ordering is the honest mapping. It is not a completion
+/// operation: use [`quiet`] when remote data must be complete before
+/// proceeding.
 ///
 /// Every call drives at least one backend progress round (#102): UCX runs
 /// one non-blocking `ucp_worker_progress` round after `ucp_worker_fence`;
-/// libfabric's counter wait drains the CQ before its first check.
+/// libfabric's drain-count wait drains the CQ before its first check.
 ///
 /// Snapshot read + the backend fence call. In the default build no lock
 /// is taken anywhere (the single-thread contract replaces the old
@@ -1792,9 +1796,10 @@ pub fn quiet() -> Result<()> {
 /// As [`quiet`], this is the completion point for AMOs posted to `pe`.
 /// The backend scopes the wait to that peer where its mechanism allows
 /// (UCX: the per-endpoint flush waits only on that endpoint's
-/// outstanding set); libfabric's shared transmit counter cannot be
-/// scoped per peer, so its `quiet_ep` waits a SUPERSET (all posted
-/// transmits) — strictly stricter than the scoped contract, and the
+/// outstanding set); libfabric's CQ drain count is shared by every
+/// peer and cannot be scoped per peer, so its `quiet_ep` waits a
+/// SUPERSET (all posted transmits, every read-fence-dirty peer) —
+/// strictly stricter than the scoped contract, and the
 /// documented limitation of that young path (see the backend's docs).
 ///
 /// Lock cost: as [`quiet`] — one snapshot read, zero locks.

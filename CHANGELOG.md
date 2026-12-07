@@ -553,6 +553,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A failed libfabric read fence keeps its peers dirty (#120).** The
+  read-fence `quiet` (`OPENSHMEM_RS_FI_QUIET=read-fence`, or a provider
+  without `FI_DELIVERY_COMPLETE`) took the dirty peers off its list before
+  posting the fence reads, and put them back only when a post failed: an
+  error from the wait for those reads dropped them, so a retried `quiet`
+  returned `Ok` without fencing. Every failure now re-marks every peer and
+  kind the fence took (a peer whose read did complete costs one extra
+  round trip). A unit test injects the wait failure through a
+  `cfg(test)`-only flag and checks that the retried `quiet` re-posts both
+  fence reads. Also: the rustdoc of `rma.rs`, the libfabric backend,
+  `barrier.rs`, `collective.rs` and `lock.rs` no longer describes
+  libfabric `quiet` as a transmit-counter wait or as origin-side
+  completion only; it is the CQ drain-count wait plus, in read-fence
+  mode, the read fence (#59).
+
 - **libfabric `shmem_quiet` is remote completion (#59).** It waited only
   for origin-side transmit completions, which on `tcp;ofi_rxm` arrive
   before the target holds the data. Init now requests

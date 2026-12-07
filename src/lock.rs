@@ -88,7 +88,7 @@
 //!    outside the library applies the arrivals pending at it only at its
 //!    next library call, in the order it then reads them, so wall-clock
 //!    call order and arrival order can differ there; the opt-in
-//!    `progress-thread` feature closes that gap (UCX).
+//!    `progress-thread` feature closes that gap (UCX and libfabric).
 //! 4. **No lost wakeup.** If a release's cswap fails, some acquire's swap
 //!    followed the releaser's arrival, and the FIRST such swap returned the
 //!    releaser's id: that PE links itself into the releaser's `next`, for
@@ -121,9 +121,7 @@
 //! [`clear_lock`] calls [`crate::rma::quiet`] — completing every put and
 //! AMO this PE issued, to every PE — and a `SeqCst` fence (this PE's
 //! plain local stores) BEFORE the AMO that releases the lock, so the next
-//! holder, which can only acquire after that AMO, observes them. On
-//! libfabric that is only as strong as the backend's `quiet`, which is
-//! origin-side completion (#59, out of scope here).
+//! holder, which can only acquire after that AMO, observes them.
 //!
 //! ## Progress and locking
 //!
