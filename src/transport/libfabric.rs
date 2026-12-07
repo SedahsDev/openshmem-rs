@@ -3315,26 +3315,64 @@ mod tests {
 
     /// Why the self-test exists (probe S1): plain `tcp` RDM GRANTS
     /// `FI_PROGRESS_AUTO` but never progresses without calls, so its
-    /// loopback write cannot land inside the window. The positive control
-    /// on `tcp;ofi_rxm` with AUTO lands (rxm's provider thread), and MANUAL
-    /// rxm does not: the window discriminates on real providers.
+    /// loopback write cannot land inside the window. Plain `tcp` must be
+    /// probed in a FRESH process: libfabric reads `FI_PROVIDER` once, at
+    /// its first `fi_getinfo`, and every `FiTransport` in this test
+    /// process sets it to `tcp;ofi_rxm` (which filters plain `tcp` out).
+    /// So this test re-runs the test binary on [`plain_tcp_window_child`]
+    /// alone, with `FI_PROVIDER` removed, and checks its verdict.
     #[test]
-    fn self_test_window_discriminates_real_auto_from_a_granted_fake() {
-        match raw_self_test_window("tcp", Progress::Auto) {
-            Some(landed) => assert_eq!(
-                landed, None,
-                "plain tcp's granted AUTO landed the write without calls"
-            ),
-            None => eprintln!("SKIP: no plain tcp provider granting FI_PROGRESS_AUTO"),
+    fn self_test_window_fails_on_plain_tcps_granted_auto() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "transport::libfabric::tests::plain_tcp_window_child",
+            ])
+            .env_remove("FI_PROVIDER")
+            .env(PLAIN_TCP_CHILD_ENV, "1")
+            .output()
+            .expect("spawn the plain-tcp child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("plain-tcp-window: did not land"),
+            "plain tcp child failed or did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// The child process of the test above (ignored, and a no-op unless
+    /// that test spawned it).
+    const PLAIN_TCP_CHILD_ENV: &str = "OPENSHMEM_RS_TEST_PLAIN_TCP_CHILD";
+
+    #[test]
+    #[ignore = "spawned in a fresh process by self_test_window_fails_on_plain_tcps_granted_auto"]
+    fn plain_tcp_window_child() {
+        if std::env::var_os(PLAIN_TCP_CHILD_ENV).is_none() {
+            return;
         }
-        match raw_self_test_window(DEFAULT_PROVIDER, Progress::Auto) {
-            Some(landed) => assert!(landed.is_some(), "rxm AUTO did not land the write"),
-            None => eprintln!("SKIP: no {DEFAULT_PROVIDER} AUTO grant"),
-        }
-        match raw_self_test_window(DEFAULT_PROVIDER, Progress::Manual) {
-            Some(landed) => assert_eq!(landed, None, "rxm MANUAL landed without calls"),
-            None => eprintln!("SKIP: no {DEFAULT_PROVIDER} MANUAL grant"),
-        }
+        let landed = raw_self_test_window("tcp", Progress::Auto)
+            .expect("plain tcp RDM granting FI_PROGRESS_AUTO (libfabric 1.22.0 offers it)");
+        assert_eq!(
+            landed, None,
+            "plain tcp's granted AUTO landed the write without calls"
+        );
+        println!("plain-tcp-window: did not land");
+    }
+
+    /// The window discriminates on real providers: `tcp;ofi_rxm` with
+    /// AUTO lands the write (rxm's provider thread), MANUAL rxm does not.
+    #[test]
+    fn self_test_window_discriminates_rxm_auto_from_manual() {
+        let auto = raw_self_test_window(DEFAULT_PROVIDER, Progress::Auto)
+            .expect("rxm grants FI_PROGRESS_AUTO");
+        assert!(auto.is_some(), "rxm AUTO did not land the write");
+        let manual = raw_self_test_window(DEFAULT_PROVIDER, Progress::Manual)
+            .expect("rxm grants FI_PROGRESS_MANUAL");
+        assert_eq!(manual, None, "rxm MANUAL landed without calls");
     }
 
     /// The `progress-thread` build on libfabric: with the thread running
