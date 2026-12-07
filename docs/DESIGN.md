@@ -114,6 +114,41 @@ to its own addressing:
 - UCX: the region's base plus the offset, with that region's rkey.
 - libfabric: the region's job-wide MR key, with the offset taken directly.
 
+## Completion and progress (UCX and libfabric)
+
+`quiet` is remote completion on both transports, and every blocking library
+call drives progress (`src/lib.rs`, *Progress guarantee*). What differs is
+how a PE that computes without calling the library (OpenSHMEM 1.3
+§Execution Model, *Progress of OpenSHMEM Operations*) gets served. On a
+transport with one-sided offload (UCX sm/cma, rc/dc; libfabric CXI/verbs)
+the hardware or kernel serves it. Without offload (UCX `tcp`, libfabric
+`tcp;ofi_rxm`) the options are:
+
+| | UCX | libfabric (#59) |
+|---|---|---|
+| `quiet` | `ucp_worker_flush`/`ucp_ep_flush` (remote by UCX's contract) | CQ drain of every posted op, sent with `FI_DELIVERY_COMPLETE` as the tx default when the provider grants it (`tcp;ofi_rxm` does); else drain + one 8-byte read (puts) / atomic read (AMOs) per peer written since the last quiet, which needs a granted `RMA_RAW\|RMA_WAW\|ATOMIC_RAW` msg_order; else init fails, naming the provider and both grants. `OPENSHMEM_RS_FI_QUIET=read-fence` forces the fallback |
+| `fence` | `ucp_worker_fence` | DC: the same drain (every earlier op delivered). Read fence: the full quiet (no granted bit orders RMA against AMO) |
+| default build | progress only inside library calls (`ThreadMode::Single`, no lock) | `FI_PROGRESS_MANUAL`: progress only inside library calls (no lock) |
+| provider progress | none | `OPENSHMEM_RS_FI_PROGRESS=auto`: `FI_PROGRESS_AUTO` must be granted AND pass an init self-test (a loopback write must land within 200 ms with no libfabric call; plain `tcp` grants AUTO and never progresses). Cost on `tcp;ofi_rxm`: about 2.5x per blocking op, 35-60 % of a core under load, 0 % idle |
+| `progress-thread` feature | thread runs `ucp_worker_progress` on a `Serialized` worker; every op takes the worker mutex | thread calls `fi_cntr_read` on the RX counter through libfabric-rs's `ProgressHandle`, which exists only under a granted `FI_THREAD_SAFE` domain (else init fails); the provider serializes, so the hot path takes NO crate lock. The thread never reads a CQ. Not started when a verified `auto` grant exists |
+| runtime switch | `OPENSHMEM_RS_PROGRESS_THREAD=0`, `OPENSHMEM_RS_PROGRESS_INTERVAL_US` (default 100) | the same two variables |
+| conformance | default build without offload: not conformant (N1); `progress-thread` on `tcp,self`: claimed (C2) | default build: not conformant on `tcp;ofi_rxm` (the same decision); `auto` and `progress-thread` provide §Progress (`tools/progress_matrix.sh`) but are not part of the claim yet |
+
+Why the libfabric thread needs no crate lock when the UCX one does: the UCX
+progress thread and the application share one worker whose Serialized mode
+requires the caller to serialize, so the crate holds a mutex. The libfabric
+thread shares no crate state at all: it reads a counter that is leaked for
+the process lifetime (as is the domain), and `FI_THREAD_SAFE` makes the
+provider serialize that read against the application's posts and CQ reads.
+
+The first operation to a peer this PE has not contacted yet pays rxm's lazy
+connection setup: 1-20 ms on Beast, scaling with
+`FI_OFI_RXM_CM_PROGRESS_INTERVAL` (default 10 ms). It is connection setup,
+not an atomic-path cost: a first get pays it the same way, and an AMO after
+that get is cheap. The first `shmem_barrier_all` connects each PE with its
+dissemination partners (at np <= 4 that is every peer). There is no eager
+all-peer warm-up at init: it would open O(npes) connections per PE.
+
 ## Teardown sequence (`init::finalize`)
 
 `finalize` is the full SHMEM teardown, not just `PMIx_Finalize`. It runs in
@@ -132,7 +167,10 @@ this order (`src/init.rs`, `pub fn finalize`):
    `Error::Usage` with **nothing torn down**: the snapshot and the state are
    restored, and the library keeps working (#42).
 4. **Committed teardown:**
-   1. Stop and join the progress thread, if there is one (#61).
+   1. Stop and join the progress thread, if there is one (#61; on libfabric
+      since #59 the thread holds a progress handle on the leaked RX
+      counter, so the join keeps provider progress from running inside the
+      teardown, while the counter itself is never closed).
    2. Drop the UCC runtime. It holds this worker's endpoint handles.
    3. `Transport::close_peers`: flush and close every peer endpoint. The
       flush completes every outstanding operation remotely, an implicit

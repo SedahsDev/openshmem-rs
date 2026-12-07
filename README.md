@@ -51,11 +51,14 @@ its conditions and the evidence run are in
 default build does **not** conform to OpenSHMEM 1.3 §Progress: a PE that
 computes without calling the library does not serve its peers. The opt-in
 `progress-thread` feature adds a per-PE progress thread that fixes this,
-at the cost of a worker mutex per operation. It is UCX only and **not the
-default**. Transports with one-sided offload satisfy §Progress without it,
+at the cost of a worker mutex per operation on UCX (on libfabric it adds no
+lock, #59). It is **not the default**. On libfabric,
+`OPENSHMEM_RS_FI_PROGRESS=auto` (provider progress, verified at init) is
+the other option. Transports with one-sided offload satisfy §Progress without it,
 but only UCX shared memory on one host is measured and part of the claim.
 UCX rc/dc and libfabric CXI/verbs are expected to behave the same way. They
-are not part of the claim (libfabric is excluded until #59).
+are not part of the claim (#59 landed; a libfabric claim configuration is a
+follow-up).
 
 ## Native libraries
 

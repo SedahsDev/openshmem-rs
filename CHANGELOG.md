@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **libfabric passive progress: `OPENSHMEM_RS_FI_PROGRESS` and the
+  progress thread (#59).** `OPENSHMEM_RS_FI_PROGRESS=manual|auto`
+  (default `manual`, Matthew's decision; an unknown value is a fatal init
+  error). `auto` asks for `FI_PROGRESS_AUTO`, requires the grant, and
+  verifies it with an init self-test: a loopback write into this PE's own
+  heap must land within 200 ms with no libfabric call (plain `tcp` grants
+  AUTO and never progresses, so a grant alone is not trusted). The
+  `progress-thread` feature now builds on libfabric (the `compile_error!`
+  is gone): `src/progress.rs`'s thread drives a libfabric-rs
+  `ProgressHandle` (`fi_cntr_read` on the endpoint's RX counter, never a
+  CQ) with the same `OPENSHMEM_RS_PROGRESS_THREAD` /
+  `OPENSHMEM_RS_PROGRESS_INTERVAL_US` knobs, takes no crate lock (the
+  handle exists only under a granted `FI_THREAD_SAFE` domain; without one
+  init fails), and is not started when a verified `auto` grant exists.
+  `tests-c/remote_completion.c` (targets that make no library call check a
+  put after the writer's quiet) and libfabric rows in
+  `tools/progress_matrix.sh` (`FI_PROVIDER='tcp;ofi_rxm'`: default FAIL,
+  `auto` PASS, `progress-thread` PASS, runtime-off FAIL) are the evidence.
+  libfabric stays outside the conformance claim; its claim configuration
+  is a follow-up. Requires libfabric-rs main 856f36e or later.
+
 - **OpenSHMEM 1.3 C-language conformance statement (#58).**
   `docs/CONFORMANCE.md` states the claim: `libopenshmem` conforms to
   OpenSHMEM 1.3 with respect to the C language in two configurations: the
@@ -531,6 +552,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   was collapsed.
 
 ### Fixed
+
+- **libfabric `shmem_quiet` is remote completion (#59).** It waited only
+  for origin-side transmit completions, which on `tcp;ofi_rxm` arrive
+  before the target holds the data. Init now requests
+  `FI_DELIVERY_COMPLETE` as the tx default and checks the grant (rxm
+  grants it). Without it, quiet falls back to a read fence (after the
+  drain, one 8-byte read or atomic read to each peer written since the
+  last quiet), which needs a granted `RMA_RAW|RMA_WAW|ATOMIC_RAW`
+  msg_order; with neither, init fails naming the provider and both
+  missing grants. `OPENSHMEM_RS_FI_QUIET=read-fence` forces the fallback.
+  `SMA_DEBUG` prints the selected mode. Cost of DC on rxm: blocking puts
+  about 2x latency, pipelined puts about +18 %, AMOs unchanged.
+- **The libfabric TX counter counts RMA and AMO completions (#59).** It was
+  bound `FI_SEND` only and never incremented; it is now bound
+  `FI_SEND|FI_WRITE|FI_READ` (libfabric-rs `endpoint_cntr_with`), pinned
+  by a unit test. The quiet ledger stays the CQ drain count.
 
 - **`shmem_global_exit` no longer makes the survivors report the exiting
   PE's disappearance on UCX `tcp` (#114).** The survivors printed

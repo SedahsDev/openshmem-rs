@@ -47,8 +47,8 @@
 //!
 //! ## Completion model
 //!
-//! One active endpoint (`fi_endpoint`) with a bound TX completion queue
-//! and two bound counters: the TX counter (bound `FI_SEND | FI_WRITE |
+//! One active endpoint (`fi_endpoint`) with bound TX and RX completion
+//! queues and two bound counters: the TX counter (bound `FI_SEND | FI_WRITE |
 //! FI_READ`, so it counts every RMA and AMO this endpoint initiates) and
 //! the RX counter (bound `FI_RECV`; the `progress-thread` build's handle,
 //! see *Progress* below):
@@ -99,10 +99,12 @@
 //!    one 8-byte `FI_ATOMIC_READ` fetch (AMO peers, ordered by
 //!    `ATOMIC_RAW`) of heap offset 0 on each dirty peer, and waits for
 //!    them: a read that completes after the earlier writes is proof they
-//!    landed. Fetching AMOs and gets need no fence (their result comes
-//!    back from the target). `fence` = `quiet` in this mode: no granted
-//!    bit orders an RMA write before a later AMO (or the reverse), so the
-//!    ordering-only call has to complete the earlier operations.
+//!    landed (the ordering is per endpoint pair, so a heap read also
+//!    covers writes into the peer's data segment). Fetching AMOs and gets
+//!    need no fence (their result comes back from the target). `fence` =
+//!    `quiet` in this mode: no granted bit orders an RMA write before a
+//!    later AMO (or the reverse), so the ordering-only call has to
+//!    complete the earlier operations.
 //!
 //! If neither DC nor the ordering is granted, init fails with an error
 //! that names the provider and both missing grants. The selected mode is
@@ -123,13 +125,13 @@
 //!   quiet towards such a target waits for its next library call.
 //! - **`OPENSHMEM_RS_FI_PROGRESS=auto`** hints `FI_PROGRESS_AUTO` data
 //!   progress, requires the GRANTED value to be `Auto`, and then proves
-//!   it at heap registration: a loopback delivery-complete write of a
-//!   known pattern into this PE's own heap, then plain volatile loads for
-//!   at most 200 ms with NO libfabric call. Plain `tcp` grants AUTO and
-//!   never progresses, so a grant alone is not trusted. A failed check is
-//!   a loud init error. Measured cost on `tcp;ofi_rxm` (the provider's
-//!   own thread): about 2.5x per blocking operation, 35-60 % of a core
-//!   under load, 0 % idle.
+//!   it at heap registration: a loopback write (delivery-complete when
+//!   granted) of a known pattern into this PE's own heap, then plain
+//!   volatile loads for at most 200 ms with NO libfabric call. Plain `tcp`
+//!   grants AUTO and never progresses, so a grant alone is not trusted. A
+//!   failed check is a loud init error. Measured cost on `tcp;ofi_rxm`
+//!   (the provider's own thread): about 2.5x per blocking operation,
+//!   35-60 % of a core under load, 0 % idle.
 //! - **`progress-thread` feature** (MANUAL provider): the crate's
 //!   progress thread ([`crate::progress`]) calls libfabric-rs's
 //!   [`libfabric_rs::ProgressHandle::progress`] (`fi_cntr_read` on the RX counter) every
@@ -140,6 +142,17 @@
 //!   thread correlates). With a VERIFIED `auto` grant the thread is not
 //!   started: the provider already progresses, and a second poller only
 //!   burns CPU.
+//!
+//! ## First contact with a peer
+//!
+//! rxm connects lazily: the first operation to a peer this PE has not
+//! talked to yet (an AMO or anything else) waits for the connection
+//! handshake, 1-20 ms on Beast, scaling with rxm's
+//! `FI_OFI_RXM_CM_PROGRESS_INTERVAL` (default 10 ms). It is not an
+//! atomic-path cost: a first get pays the same, and an AMO after it is
+//! cheap. The first `shmem_barrier_all` connects each PE with its
+//! dissemination partners. There is deliberately no eager all-peer
+//! warm-up at init: it would open O(npes) connections per PE.
 //!
 //! ## Threading
 //!
@@ -1381,7 +1394,7 @@ impl FiTransport {
     }
 
     /// The `OPENSHMEM_RS_FI_PROGRESS=auto` self-test (module docs,
-    /// *Progress*): one delivery-complete loopback write of a known
+    /// *Progress*): one loopback write (delivery-complete when granted) of a known
     /// pattern into the first word of this PE's own heap (`heap_base`,
     /// zeroed and not yet published), then plain volatile loads of that
     /// word for at most [`AUTO_SELF_TEST_BUDGET`] with NO libfabric call.
