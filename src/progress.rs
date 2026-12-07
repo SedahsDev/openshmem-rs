@@ -10,12 +10,25 @@
 //! library calls — so a compute-bound target stalls its peers' `quiet`.
 //!
 //! This module closes that gap: one background thread per PE, spawned at
-//! the end of [`crate::init::init`], that calls the worker's `progress()`
-//! every `OPENSHMEM_RS_PROGRESS_INTERVAL_US` microseconds (default
-//! [`DEFAULT_INTERVAL_US`]; `0` = spin with `yield_now`). It is stopped
-//! and joined at the start of [`crate::init::finalize`]'s committed
-//! teardown, before any endpoint, rkey, registration, or the worker
-//! itself is released.
+//! the end of [`crate::init::init`], that runs one progress burst of the
+//! backend's [`ProgressSource`] every `OPENSHMEM_RS_PROGRESS_INTERVAL_US`
+//! microseconds (default [`DEFAULT_INTERVAL_US`]; `0` = spin with
+//! `yield_now`). It is stopped and joined at the start of
+//! [`crate::init::finalize`]'s committed teardown, before any endpoint,
+//! rkey, registration, counter or the worker itself is released.
+//!
+//! The two backends hand it different sources (#59 added libfabric):
+//!
+//! - **UCX**: a clone of the Serialized-mode `MtWorker`; a burst is
+//!   `ucp_worker_progress` until it reports no more work.
+//! - **libfabric**: libfabric-rs's `ProgressHandle` over the endpoint's
+//!   RX counter; a burst is one `fi_cntr_read`, which runs the provider's
+//!   progress engine for every endpoint bound to that counter. The handle
+//!   exists only for a GRANTED `FI_THREAD_SAFE` domain. It never reads a
+//!   CQ (a second CQ reader would consume the completions the application
+//!   thread correlates). With a verified `OPENSHMEM_RS_FI_PROGRESS=auto`
+//!   grant the thread is not started (the provider progresses on its own;
+//!   see the libfabric backend's module docs).
 //!
 //! ## Why it is not the default
 //!
@@ -23,23 +36,39 @@
 //! behind ucx-rs's `MtWorker` mutex instead of the lock-free
 //! `ThreadMode::Single` `StWorker` handle: every RMA/AMO/quiet takes that
 //! mutex, and the progress thread contends for it every interval. The
-//! default build pays none of this.
+//! default build pays none of this. On libfabric the feature adds no crate
+//! lock (see *Soundness*), but the provider's own `FI_THREAD_SAFE` locks
+//! are then contended by the thread, and the thread costs CPU (about 1 %
+//! of a core idle at the default interval, about half a core under load,
+//! measured on `tcp;ofi_rxm`).
 //!
 //! ## Runtime switch
 //!
 //! `OPENSHMEM_RS_PROGRESS_THREAD=0` (or `off`/`false`/`no`) leaves the
-//! thread unspawned in a feature build — the worker stays Serialized and
-//! locked, so this isolates the thread's own cost from the lock's.
+//! thread unspawned in a feature build — the UCX worker stays Serialized
+//! and locked, so this isolates the thread's own cost from the lock's.
 //!
 //! ## Soundness
 //!
-//! The thread owns one clone of the transport's `MtWorker` (ucx-rs's
-//! audited `Send + Sync` Serialized-mode handle) and touches nothing else:
-//! not the endpoints, not the rkeys, not the crate's state. Every ucp call
-//! the backend makes already runs inside the worker's `with` closure,
-//! which under this feature holds the same mutex — so the thread's
-//! `ucp_worker_progress` and the application thread's operations are
-//! serialized, which is exactly what `ThreadMode::Serialized` requires.
+//! - **UCX**: the thread owns one clone of the transport's `MtWorker`
+//!   (ucx-rs's audited `Send + Sync` Serialized-mode handle) and touches
+//!   nothing else: not the endpoints, not the rkeys, not the crate's state.
+//!   Every ucp call the backend makes already runs inside the worker's
+//!   `with` closure, which under this feature holds the same mutex — so the
+//!   thread's `ucp_worker_progress` and the application thread's operations
+//!   are serialized, which is exactly what `ThreadMode::Serialized`
+//!   requires.
+//! - **libfabric**: the thread owns a `ProgressHandle` (libfabric-rs's one
+//!   `Send` type, constructed only under a checked `FI_THREAD_SAFE` grant)
+//!   and touches nothing else. The application thread's posts and CQ reads
+//!   and the thread's `fi_cntr_read` are serialized INSIDE the provider,
+//!   which is what `FI_THREAD_SAFE` promises (fi_domain(3)). The crate's
+//!   own state (the inbox, the ledger, the read-fence set) stays
+//!   single-thread, so the libfabric hot path takes no crate lock in this
+//!   build either. The handle's counter is leaked for the process lifetime
+//!   (as is the domain it lives on), which is what makes the handle
+//!   `'static` for `std::thread::spawn`.
+//!
 //! The application-facing contract (SHMEM_THREAD_SINGLE: one application
 //! thread per PE) is unchanged.
 
@@ -65,6 +94,34 @@ pub(crate) const DEFAULT_INTERVAL_US: u64 = 100;
 /// and an unbounded `u64` cannot be represented by `Instant` at all —
 /// so it is a usage error, not a silent cap (post-merge review of #62).
 pub(crate) const MAX_INTERVAL_US: u64 = 60_000_000;
+
+/// What the progress thread drives: one transport's cross-thread
+/// progress handle (see the module docs for the two backends).
+pub(crate) trait ProgressSource: Send + 'static {
+    /// One progress burst: everything the transport has ready, then
+    /// return (the thread parks for its interval afterwards).
+    fn progress_burst(&self);
+}
+
+#[cfg(feature = "ucx")]
+impl ProgressSource for ucx_sys::worker::MtWorker {
+    fn progress_burst(&self) {
+        // DRAIN, then park: one `progress()` call is one
+        // `uct_worker_progress` round, so a burst of completions needs
+        // them all before sleeping.
+        while self.progress() {}
+    }
+}
+
+#[cfg(feature = "libfabric")]
+impl ProgressSource for libfabric_rs::ProgressHandle<'static> {
+    fn progress_burst(&self) {
+        // One `fi_cntr_read`: rxm's counter read runs the progress engine
+        // of every endpoint bound to the counter. The value is only
+        // informational (libfabric-rs docs).
+        let _ = self.progress();
+    }
+}
 
 /// The thread configuration read from the environment at init.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +213,9 @@ pub(crate) struct ProgressThread {
 }
 
 impl ProgressThread {
-    /// Spawn the thread over `worker` (a clone of the transport's
-    /// Serialized-mode `MtWorker`; the thread holds it until joined).
-    pub(crate) fn spawn(worker: ucx_sys::worker::MtWorker, interval: Duration) -> Result<Self> {
+    /// Spawn the thread over `source` (the backend's cross-thread
+    /// progress handle; the thread holds it until joined).
+    pub(crate) fn spawn<S: ProgressSource>(source: S, interval: Duration) -> Result<Self> {
         let stop = Arc::new(StopSignal {
             flag: std::sync::atomic::AtomicBool::new(false),
             lock: std::sync::Mutex::new(()),
@@ -178,7 +235,7 @@ impl ProgressThread {
                 // is load-bearing for 1.3 passive progress, and a dead
                 // progress thread is a silent conformance failure — so
                 // contain the unwind and abort the process loudly
-                // (post-merge review of #62). (`worker` is not UnwindSafe
+                // (post-merge review of #62). (`source` is not UnwindSafe
                 // by construction; the thread owns it exclusively and the
                 // process aborts before any observer could see a torn
                 // state.)
@@ -187,10 +244,7 @@ impl ProgressThread {
                         if signal.flag.load(Ordering::Acquire) {
                             break;
                         }
-                        // DRAIN, then park: one `progress()` call is one
-                        // `uct_worker_progress` round, so a burst of
-                        // completions needs them all before sleeping.
-                        while worker.progress() {}
+                        source.progress_burst();
                         if signal.flag.load(Ordering::Acquire) {
                             break;
                         }
@@ -217,9 +271,10 @@ impl ProgressThread {
                     eprintln!("openshmem: the progress thread panicked; aborting the process");
                     std::process::abort();
                 }
-                // `worker` (the MtWorker clone) drops HERE, on this
+                // `source` (the progress handle) drops HERE, on this
                 // thread, before `join` returns — so the transport's
                 // teardown never races the thread's last reference.
+                drop(source);
             })
             .map_err(|_| Error::Internal("could not spawn the progress thread"))?;
         Ok(Self {
@@ -296,18 +351,36 @@ mod tests {
         assert!(Config::parse(None, Some(&MAX_INTERVAL_US.to_string())).is_ok());
     }
 
+    /// A live progress source of the selected backend, plus the transport
+    /// that owns it (kept alive for the test).
+    #[cfg(feature = "ucx")]
+    fn live_source() -> (impl Sized, impl ProgressSource) {
+        let transport =
+            crate::transport::ucx::UcxTransport::new(1).expect("UCX context and worker");
+        let source = transport.progress_handle();
+        (transport, source)
+    }
+
+    /// The libfabric source: the `FI_THREAD_SAFE` progress handle over
+    /// the transport's (leaked) RX counter.
+    #[cfg(feature = "libfabric")]
+    fn live_source() -> (impl Sized, impl ProgressSource) {
+        let transport = crate::transport::libfabric::FiTransport::new(1).expect("libfabric stack");
+        let source = transport
+            .progress_handle()
+            .expect("tcp;ofi_rxm grants FI_THREAD_SAFE, so the handle exists");
+        (transport, source)
+    }
+
     /// `stop` wakes a parked sleeper: with a 60 s interval the join must
     /// return in milliseconds, not wait out the park (post-merge review
     /// of #62).
     #[test]
     fn stop_wakes_a_parked_sleeper() {
-        let transport =
-            crate::transport::ucx::UcxTransport::new(1).expect("UCX context and worker");
-        let mut thread = ProgressThread::spawn(
-            transport.progress_handle(),
-            Duration::from_secs(MAX_INTERVAL_US / 1_000_000),
-        )
-        .expect("spawn");
+        let (_transport, source) = live_source();
+        let mut thread =
+            ProgressThread::spawn(source, Duration::from_secs(MAX_INTERVAL_US / 1_000_000))
+                .expect("spawn");
         std::thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
         thread.stop();
@@ -319,16 +392,13 @@ mod tests {
         assert!(thread.handle.is_none());
     }
 
-    /// Spawn over a real Serialized worker, let it progress, then stop:
-    /// the join returns (the loop observes the flag) and a second stop
-    /// is a no-op.
+    /// Spawn over a real progress source (a Serialized worker, or a
+    /// libfabric progress handle), let it progress, then stop: the join
+    /// returns (the loop observes the flag) and a second stop is a no-op.
     #[test]
     fn spawns_progresses_and_joins() {
-        let transport =
-            crate::transport::ucx::UcxTransport::new(1).expect("UCX context and worker");
-        let mut thread =
-            ProgressThread::spawn(transport.progress_handle(), Duration::from_micros(10))
-                .expect("spawn");
+        let (_transport, source) = live_source();
+        let mut thread = ProgressThread::spawn(source, Duration::from_micros(10)).expect("spawn");
         std::thread::sleep(Duration::from_millis(20));
         thread.stop();
         assert!(thread.handle.is_none());

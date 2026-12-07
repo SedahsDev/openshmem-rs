@@ -411,16 +411,14 @@ jobs:
           grep -q "no transport backend selected" /tmp/gate_none.log
           echo "gate fired as expected"
 
-      - name: "Feature gate: progress-thread+libfabric must fail"
-        shell: bash -eo pipefail {0}
-        run: |
-          set +e
-          cargo check --lib --no-default-features --features libfabric,progress-thread > /tmp/gate_pt.log 2>&1
-          rc=$?
-          set -e
-          [ "$rc" -ne 0 ] || { echo "gate did NOT fire"; exit 1; }
-          grep -q "progress-thread.*not supported on the.*libfabric" /tmp/gate_pt.log
-          echo "gate fired as expected"
+      # #59 removed the progress-thread+libfabric compile_error!: the
+      # feature now drives a libfabric-rs ProgressHandle on this
+      # transport, so the combination is linted and unit-tested instead.
+      - name: "clippy (libfabric, progress-thread)"
+        run: cargo clippy --all-targets --no-default-features --features libfabric,progress-thread -- -D warnings
+
+      - name: "test (lib, libfabric, progress-thread)"
+        run: cargo test --lib --no-default-features --features libfabric,progress-thread -- --test-threads=1
 
       - name: "Feature gate: collectives+libfabric must fail"
         shell: bash -eo pipefail {0}

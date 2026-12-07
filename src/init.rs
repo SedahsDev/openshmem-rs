@@ -452,20 +452,34 @@ pub fn init() -> Result<()> {
     // SHMEM_THREAD_SINGLE contract.
     #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
-    // The opt-in progress thread (#61) starts once every endpoint exists:
-    // from here on a compute-bound PE still serves its peers' RMA.
+    // The opt-in progress thread (#61; libfabric since #59) starts once
+    // every endpoint exists: from here on a compute-bound PE still serves
+    // its peers' RMA. The backend picks the source (`Ok(None)` = not
+    // needed: a verified libfabric FI_PROGRESS_AUTO grant) or refuses
+    // (libfabric without an FI_THREAD_SAFE grant).
     #[cfg(feature = "progress-thread")]
     let progress = if progress_config.enabled {
-        match crate::progress::ProgressThread::spawn(
-            transport.progress_handle(),
-            progress_config.interval,
-        ) {
-            Ok(thread) => {
+        let spawned = transport.progress_source().and_then(|source| {
+            source
+                .map(|source| {
+                    crate::progress::ProgressThread::spawn(source, progress_config.interval)
+                })
+                .transpose()
+        });
+        match spawned {
+            Ok(Some(thread)) => {
                 crate::env::debug(format_args!(
                     "init: progress thread started, interval {:?}",
                     progress_config.interval
                 ));
                 Some(thread)
+            }
+            Ok(None) => {
+                crate::env::debug(format_args!(
+                    "init: progress thread not started: the provider's verified \
+                     FI_PROGRESS_AUTO already progresses without library calls"
+                ));
+                None
             }
             Err(error) => {
                 let _ = client.disconnect(None);

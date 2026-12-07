@@ -50,24 +50,36 @@ complete puts, gets, and AMOs that target it.
   next call, and it never sees data that arrives while it spins on a plain
   load.
 - **The opt-in progress thread makes the no-offload case conformant.**
-  Build with `--features progress-thread` (UCX transport only for now).
-  Each PE gets a background thread that progresses the UCX worker every
+  Build with `--features progress-thread` (UCX or, since #59, libfabric).
+  Each PE gets a background thread that progresses the transport every
   `OPENSHMEM_RS_PROGRESS_INTERVAL_US` microseconds (default 100; `0` spins
-  with `yield`). `OPENSHMEM_RS_PROGRESS_THREAD=0` switches the thread off
-  at runtime in such a build.
+  with `yield`): the UCX worker, or, on libfabric, the provider's progress
+  engine through a counter read (`fi_cntr_read`). `OPENSHMEM_RS_PROGRESS_THREAD=0`
+  switches the thread off at runtime in such a build.
 - **The progress thread is not the default** because the UCX worker then
   runs in `ThreadMode::Serialized` behind a mutex: every RMA/AMO/quiet
   takes that lock, and the thread contends for it. The default build keeps
   the lock-free single-thread hot path. In practice, production systems
   have offload and programs synchronize through the library, so this
-  option is for the rare case that needs it.
-- **libfabric:** `progress-thread` + `libfabric` is a compile error for
-  now. libfabric-rs does not yet expose the FI_THREAD_SAFE threading hint
-  or a thread-safe progress handle.
+  option is for the rare case that needs it. On libfabric the thread adds
+  no library lock (the provider must grant `FI_THREAD_SAFE`, or `shmem_init`
+  fails), but it costs CPU: about 1 % of a core idle at the default
+  interval, about half a core under load.
+- **libfabric:** `shmem_quiet` is remote completion (`FI_DELIVERY_COMPLETE`,
+  which `tcp;ofi_rxm` grants; else a read fence; `shmem_init` fails if the
+  provider offers neither). Besides the progress thread, the default build
+  can use the provider's own progress with `OPENSHMEM_RS_FI_PROGRESS=auto`
+  (see *Environment variables*). The default stays manual progress, so the
+  default libfabric build is not conformant on `tcp;ofi_rxm`, the same
+  decision as UCX `tcp`. Neither libfabric option is part of the
+  conformance claim yet (a follow-up adds a libfabric claim configuration).
 
 `tools/progress_matrix.sh` demonstrates all of the above with
 `tests-c/passive_progress.c`. In that test PE 0 spins on a local flag with
-no library calls while its peers put data and quiet.
+no library calls while its peers put data and quiet. Its libfabric rows
+also run `tests-c/remote_completion.c`, in which the targets check, with
+plain loads and no library calls, that a put is in their memory once the
+writer's `shmem_quiet` has returned.
 
 ## Build
 
@@ -79,7 +91,7 @@ cargo build -p openshmem-c --release \
 
 The transport is a compile-time choice, the same option the core crate
 offers. Pick exactly one. For the opt-in passive-progress thread, add
-`--features progress-thread` (UCX only; see *Conformance and progress*).
+`--features progress-thread` (UCX or libfabric; see *Conformance and progress*).
 
 ## Compile and run a C program
 
@@ -339,7 +351,8 @@ The audit fails on any of these:
   AMOs. On transports without passive-target progress (UCX `tcp`,
   libfabric `tcp;ofi_rxm`; #59) a PE 0 computing outside the library
   applies them only at its next call, so that order can differ from
-  wall-clock call order; the `progress-thread` build closes the gap on UCX.
+  wall-clock call order; the `progress-thread` build closes the gap (on
+  libfabric `OPENSHMEM_RS_FI_PROGRESS=auto` does too).
   A transport error inside a lock routine terminates the job (the lock
   state could not be repaired).
 - **Strided RMA** (`shmem_*_iput` / `shmem_*_iget`, `shmem_iput*` /
@@ -416,6 +429,23 @@ core crate, so the Rust and C surfaces read them identically:
 suffix, rounding, precedence, the alias, the default, the abort cases
 (it checks every rank's exit status and stderr), and the three
 informational variables.
+
+The library's own variables (not 1.3 names; read at `shmem_init`, and a
+malformed value is a fatal `shmem_init` usage error naming the variable):
+
+| Variable | Value | Effect |
+|---|---|---|
+| `OPENSHMEM_RS_PROGRESS_THREAD` | `0`/`off`/`false`/`no` | `progress-thread` builds (UCX or libfabric): do not start the progress thread (any other value, or unset: start it) |
+| `OPENSHMEM_RS_PROGRESS_INTERVAL_US` | 0..60000000 | the progress thread's interval (default 100; `0` spins with `yield`) |
+| `OPENSHMEM_RS_FI_PROGRESS` | `manual` (default) / `auto` | libfabric only. `auto` asks the provider for `FI_PROGRESS_AUTO`, requires the grant, and runs an init self-test (a loopback write must land in this PE's heap within 200 ms with no libfabric call); either failing is a fatal init error. Costs on `tcp;ofi_rxm`: about 2.5x per blocking op, 35-60 % of a core under load, 0 % idle. In a `progress-thread` build a verified `auto` grant leaves the thread unstarted |
+| `OPENSHMEM_RS_FI_QUIET` | `auto` (default) / `read-fence` | libfabric only. `auto`: `FI_DELIVERY_COMPLETE` when granted, else the read-fence quiet; `read-fence` forces the fallback (for testing it on a provider that grants DC) |
+| `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` | non-negative integer | how long a `shmem_global_exit` caller stays alive for the runtime's teardown (default 1000; `0` = exit at once) |
+| `FI_PROVIDER` | libfabric provider list | libfabric's own variable; when unset the library selects `tcp;ofi_rxm` |
+
+With `SMA_DEBUG` set, the libfabric init line names the provider, the
+negotiated quiet mode (`FI_DELIVERY_COMPLETE` or the read fence), the
+granted data progress and threading, and whether the progress thread
+started.
 
 ## Local DVM smoke
 

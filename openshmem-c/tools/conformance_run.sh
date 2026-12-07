@@ -16,7 +16,9 @@
 #                 the suites' own timeout(1) limits.
 #   L1  smoke     libfabric build, FI_PROVIDER='tcp;ofi_rxm': build plus
 #                 dvm_smoke.sh at $LF_NPS only (libfabric is excluded from the
-#                 claim; its quiet is origin-side completion until #59).
+#                 claim; #59 made its quiet remote completion and added its
+#                 passive-progress modes, and a libfabric claim
+#                 configuration is a follow-up).
 # Suites per C1/C2/N1 configuration, each one an existing tool run unchanged:
 #   symbols           tools/symbol_audit.py <that build's libopenshmem.so>
 #   spec_examples     tools/spec_examples.sh $NPS
@@ -26,7 +28,9 @@
 # plus two rows outside the matrix:
 #   H  tools/sos_tests_negative.sh against the default build (the SOS
 #      harness's refusal and verdict rules still hold);
-#   P  tools/progress_matrix.sh $NPS (#61, its own two builds): the passive
+#   P  tools/progress_matrix.sh $NPS (#61, its own two builds; run with
+#      TRANSPORTS=ucx, so only its UCX rows: the libfabric rows #59 added
+#      belong to the libfabric claim follow-up): the passive
 #      progress test, whose default-build UCX_TLS=tcp,self row must FAIL
 #      with the test's designed no-progress status. None of the suites
 #      above has a PE compute outside the library while a peer waits on
@@ -243,7 +247,7 @@ else
 fi
 
 echo "== P passive-progress matrix"
-(unset UCX_TLS; suite P progress_matrix - "$ucx_ldp" "$here/tools/progress_matrix.sh" "${nps[@]}")
+(unset UCX_TLS; export TRANSPORTS=ucx; suite P progress_matrix - "$ucx_ldp" "$here/tools/progress_matrix.sh" "${nps[@]}")
 
 for cfg in "${configs[@]}"; do
     case $cfg in

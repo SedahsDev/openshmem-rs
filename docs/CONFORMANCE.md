@@ -38,9 +38,14 @@ the evidence that N1 fails §Progress: its default-build `tcp,self` row must
 progress thread (C2) is what makes the no-offload case conformant. Details:
 [`openshmem-c/README.md` → Conformance and progress](../openshmem-c/README.md#conformance-and-progress-read-this).
 
-Why libfabric is outside the claim: its `shmem_quiet` is origin-side completion
-on `tcp;ofi_rxm`, not remote completion, and there is no libfabric progress
-thread yet (#59).
+Why libfabric is outside the claim: when the claim was made, its
+`shmem_quiet` was origin-side completion on `tcp;ofi_rxm`, not remote
+completion, and there was no libfabric progress thread (#59). #59 has since
+landed: `shmem_quiet` on libfabric is remote completion
+(`FI_DELIVERY_COMPLETE`, or a read-fence fallback), and passive progress is
+available through `OPENSHMEM_RS_FI_PROGRESS=auto` or the `progress-thread`
+build. The claim above is unchanged; a libfabric claim configuration (with
+its own evidence run) is a follow-up.
 
 ### What the evidence does and does not cover
 
@@ -207,8 +212,9 @@ sha256 must match the inspected per-test tables (`tools/sos_tests.tsv`,
 - #117: deferral gaps and test tightening from the #114 review
   (non-blocking).
 - #94: Wave A review follow-ups (documentation and tests).
-- #59: libfabric remote-completion quiet and progress thread. libfabric is
-  outside the claim until it lands.
+- libfabric claim configuration: #59 (remote-completion quiet, provider
+  auto progress, the progress thread on libfabric) has landed; libfabric
+  stays outside the claim until a claim configuration for it is added.
 - OpenPMIx 6.1.0 server assertion (`pmix_server.c:3833`, `_mdxcbfunc`):
   occasionally reproducible when a job is torn down while peers sit in a PMIx
   fence (#93 mode 1). Since the native barrier (#75) no PE waits in a PMIx
