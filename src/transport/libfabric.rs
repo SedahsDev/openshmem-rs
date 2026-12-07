@@ -104,7 +104,9 @@
 //!    need no fence (their result comes back from the target). `fence` =
 //!    `quiet` in this mode: no granted bit orders an RMA write before a
 //!    later AMO (or the reverse), so the ordering-only call has to
-//!    complete the earlier operations.
+//!    complete the earlier operations. A fence that fails (a refused
+//!    post, or an error from the wait) leaves every peer it took dirty,
+//!    so a retried `quiet` fences them again (#120).
 //!
 //! If neither DC nor the ordering is granted, init fails with an error
 //! that names the provider and both missing grants. The selected mode is
@@ -877,6 +879,12 @@ pub struct FiTransport {
     fence_peers: RefCell<Vec<FencePeer>>,
     dirty: RefCell<Vec<u8>>,
     dirty_list: RefCell<Vec<u32>>,
+    /// Test-only fault injection (#120): when set, the next read
+    /// fence's drain-count wait reports an error (after the wait itself
+    /// ran), so the unit tests can drive [`Self::read_fence`]'s error
+    /// path. Not compiled outside `cfg(test)`.
+    #[cfg(test)]
+    fail_next_fence_wait: Cell<bool>,
     /// The heap record (key + base), set by `register_heap`; the
     /// bootstrap's call order guarantees it exists before
     /// `packed_address`.
@@ -1101,6 +1109,8 @@ impl FiTransport {
             fence_peers: RefCell::new(Vec::new()),
             dirty: RefCell::new(Vec::new()),
             dirty_list: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            fail_next_fence_wait: Cell::new(false),
             heap: RefCell::new(None),
             packed: std::cell::OnceCell::new(),
             posted: Cell::new(0),
@@ -1301,8 +1311,12 @@ impl FiTransport {
     /// (after puts; `FI_ORDER_RMA_RAW` orders it after them) and/or one
     /// 8-byte `FI_ATOMIC_READ` fetch (after non-fetching AMOs;
     /// `FI_ORDER_ATOMIC_RAW`), all pipelined, then the drain-count wait
-    /// for them. The values read are discarded. On any failure the peers
-    /// not yet fenced are marked again, so a retried quiet fences them.
+    /// for them. The values read are discarded. On any failure — a post
+    /// refused partway through, or the wait reporting an error — every
+    /// `(peer, kind)` taken from the dirty set is marked again, so a
+    /// retried quiet fences them all (re-fencing a peer whose read did
+    /// complete costs only an extra round trip; a peer left unmarked
+    /// would let the retry return `Ok` with nothing fenced, #120).
     fn read_fence(&self) -> Result<()> {
         let list = std::mem::take(&mut *self.dirty_list.borrow_mut());
         if list.is_empty() {
@@ -1378,9 +1392,6 @@ impl FiTransport {
                 Ok(())
             };
             if let Err(error) = post() {
-                for (&index, &kind) in list[n..].iter().zip(&kinds[n..]) {
-                    self.mark_dirty_index(index, kind);
-                }
                 outcome = Err(error);
                 break;
             }
@@ -1388,8 +1399,17 @@ impl FiTransport {
         drop(peers);
         if outcome.is_ok() {
             outcome = self.wait_posted();
+            #[cfg(test)]
+            if outcome.is_ok() && self.fail_next_fence_wait.take() {
+                outcome = Err(Error::Internal("injected read-fence wait failure (test)"));
+            }
         }
         if outcome.is_err() {
+            // Put back everything taken above (the slots were zeroed,
+            // so each index is pushed onto the list once).
+            for (&index, &kind) in list.iter().zip(&kinds) {
+                self.mark_dirty_index(index, kind);
+            }
             std::mem::forget(sinks);
         }
         outcome
@@ -2048,8 +2068,8 @@ impl Transport for FiTransport {
 
     /// Post AMO with SHMEM semantics: `fi_atomic` with a NULL context
     /// (fire-and-forget — its completion is dropped by the progress
-    /// drain instead of flooding the inbox; the FI_SEND counter still
-    /// counts it, which is what `quiet`/`quiet_ep` wait out). No
+    /// drain instead of flooding the inbox; draining it still advances
+    /// the CQ drain count, which is what `quiet`/`quiet_ep` wait out). No
     /// per-operation wait runs: the operand travels by value and the
     /// deferred completion is the SHMEM "complete at quiet" contract.
     ///
@@ -3206,6 +3226,72 @@ mod tests {
             .put_blocking(&dc.peer, &[1; 8], SymAddr::heap(0))
             .expect("put");
         assert!(dc.transport.dirty_list.borrow().is_empty());
+    }
+
+    /// A read fence whose drain-count wait fails must leave its peers
+    /// dirty (#120): the fence took them off the dirty list, so if the
+    /// error path does not put them back, a retried `quiet` sees
+    /// `completed >= posted` and an empty list and returns `Ok` without
+    /// fencing anything. The failure is the test-only
+    /// `fail_next_fence_wait` flag (a real provider error is not
+    /// injectable here: a fence read under a corrupted key is dropped by
+    /// the tcp target with no origin-side error completion, so the wait
+    /// would spin forever). The retried `quiet` must post the RMA read
+    /// and the atomic read again and leave the dirty set clear.
+    #[test]
+    fn read_fence_wait_error_keeps_peers_dirty_for_the_retry() {
+        let lb = loopback_with(
+            config(DataProgress::Manual, QuietRequest::ReadFence),
+            64 * 1024,
+        )
+        .expect("loopback");
+        let t = &lb.transport;
+        if !on_rxm(t) {
+            return;
+        }
+        assert_eq!(t.quiet_mode(), QuietMode::ReadFence);
+        let index = lb.peer.index as usize;
+        t.put_blocking(&lb.peer, &[0x5A; 16], SymAddr::heap(128))
+            .expect("put");
+        t.amo_post(
+            &lb.peer,
+            AmoPostOp::Add,
+            AmoWidth::W64,
+            7,
+            SymAddr::heap(256),
+        )
+        .expect("posted amo");
+        assert_eq!(t.dirty.borrow()[index], DIRTY_RMA | DIRTY_AMO);
+
+        t.fail_next_fence_wait.set(true);
+        let before = t.posted.get();
+        let failed = t.quiet(&[&lb.peer]);
+        assert!(!t.fail_next_fence_wait.get(), "the fence wait ran");
+        assert!(failed.is_err(), "the injected fence-wait error surfaces");
+        assert_eq!(t.posted.get() - before, 2, "both fence reads were posted");
+        assert_eq!(
+            *t.dirty_list.borrow(),
+            vec![index as u32],
+            "a failed fence wait must re-mark the peer"
+        );
+        assert_eq!(t.dirty.borrow()[index], DIRTY_RMA | DIRTY_AMO);
+
+        // The retry re-fences.
+        let before = t.posted.get();
+        t.quiet(&[&lb.peer]).expect("retried quiet");
+        assert_eq!(
+            t.posted.get() - before,
+            2,
+            "the retried quiet must post the RMA read and the atomic read again"
+        );
+        assert!(t.dirty_list.borrow().is_empty());
+        assert_eq!(t.dirty.borrow()[index], 0);
+        let base = lb.heap.local_base() as usize;
+        // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile((base + 128) as *const u8), 0x5A);
+            assert_eq!(std::ptr::read_volatile((base + 256) as *const u64), 7);
+        }
     }
 
     /// `OPENSHMEM_RS_FI_PROGRESS=auto` on `tcp;ofi_rxm`: AUTO is granted

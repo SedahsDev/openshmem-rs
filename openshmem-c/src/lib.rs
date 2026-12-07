@@ -330,10 +330,12 @@ pub unsafe extern "C" fn shfree(ptr: *mut c_void) {
 /// returns (§shmem_put, local completion). Remote completion — the value
 /// being visible at `dest` on `pe` — is guaranteed only at `shmem_quiet` /
 /// `shmem_barrier_all` (§shmem_quiet). The core's blocking put waits for
-/// transport completion, which is local on both backends: UCX
+/// transport completion; the spec requires only local completion. UCX
 /// `ucp_put_nbx` request completion means the source buffer may be reused
-/// (remote completion needs a flush), and libfabric `fi_write` is
-/// origin-complete, with remote visibility further limited by #59. The
+/// (remote completion needs a flush). A libfabric `fi_write` completion is
+/// delivery-complete when the provider granted `FI_DELIVERY_COMPLETE`
+/// (`tcp;ofi_rxm` does) and origin-complete in read-fence mode, where
+/// remote visibility comes at `shmem_quiet`. The
 /// same shim as the sized/typed puts (`rma::put_elems`, 1-byte elements),
 /// so a length past `isize::MAX` is a fatal usage error.
 ///

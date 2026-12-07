@@ -89,9 +89,9 @@
 //! `pWrk` and `pSync` are accepted by the C API and never touched: the
 //! scratch is the framework's reserved block. Waits are
 //! [`crate::collective::Team::wait`] (one progress round per poll; under
-//! `progress-thread` the worker lock per iteration only). The #59
-//! passive-progress and libfabric fence caveats of the framework apply
-//! unchanged.
+//! `progress-thread` the worker lock per iteration only). The
+//! framework's passive-progress caveat for the default build (#59)
+//! applies unchanged.
 //!
 //! ### Cost
 //!
