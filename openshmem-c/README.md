@@ -8,14 +8,18 @@ implementation (the exceptions: the deprecated cache-management no-ops,
 and the C combine helper of the `long double` / complex reductions).
 
 **Conformance:** `libopenshmem` **conforms to OpenSHMEM 1.3 with respect to
-the C language** in two configurations: the default build with UCX's
-default transport selection on one host (shared memory: `sysv`/`posix` +
-`cma`), and the `progress-thread` build on UCX `UCX_TLS=tcp,self`. No Fortran or C++ bindings are provided. The specification's
+the C language** in four configurations, measured on one host: the default
+build with UCX's default transport selection (shared memory: `sysv`/`posix`
++ `cma`; C1), the `progress-thread` build on UCX `UCX_TLS=tcp,self` (C2),
+the libfabric `progress-thread` build on libfabric 1.22.0
+`FI_PROVIDER='tcp;ofi_rxm'` (C3), and the libfabric default build on
+`tcp;ofi_rxm` with `OPENSHMEM_RS_FI_PROGRESS=auto` (C4). No Fortran or C++ bindings are provided. The specification's
 *Language Bindings and Conformance* section allows a C-only claim when it is
 documented. The claim, its conditions, the evidence run of record and the
 ignored or out-of-scope tests are in
 [`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md). The default build on a
-transport without offload (e.g. UCX `tcp`) is **not** conformant: see the
+transport without offload (UCX `tcp`, or libfabric `tcp;ofi_rxm` with its
+default manual progress) is **not** conformant: see the
 progress caveat below. `spec/expected-missing.txt` and every
 `spec/expected-fail-*.txt` list are empty.
 
@@ -31,8 +35,7 @@ complete puts, gets, and AMOs that target it.
   serves remote RMA without the target's help. Only UCX shared memory on one
   host (`sysv`/`posix` + `cma`) is measured and part of the conformance claim.
   UCX rc/dc (InfiniBand/RoCE) and libfabric CXI (Slingshot) and verbs are
-  expected to satisfy it too, but they are **not** part of the claim. For
-  libfabric, see #59 and
+  expected to satisfy it too, but they are **not** part of the claim. See
   [`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md#configurations).
 - **Transports without offload are NOT 1.3-conformant in the default
   build.** Examples are UCX `tcp` (RMA emulated over active messages) and
@@ -49,7 +52,8 @@ complete puts, gets, and AMOs that target it.
   calling the library, however, stalls a peer's `shmem_quiet` until its
   next call, and it never sees data that arrives while it spins on a plain
   load.
-- **The opt-in progress thread makes the no-offload case conformant.**
+- **The opt-in progress thread makes the no-offload case conformant**
+  (measured: C2 on UCX `tcp,self`, C3 on libfabric `tcp;ofi_rxm`).
   Build with `--features progress-thread` (UCX or, since #59, libfabric).
   Each PE gets a background thread that progresses the transport every
   `OPENSHMEM_RS_PROGRESS_INTERVAL_US` microseconds (default 100; `0` spins
@@ -70,9 +74,12 @@ complete puts, gets, and AMOs that target it.
   provider offers neither). Besides the progress thread, the default build
   can use the provider's own progress with `OPENSHMEM_RS_FI_PROGRESS=auto`
   (see *Environment variables*). The default stays manual progress, so the
-  default libfabric build is not conformant on `tcp;ofi_rxm`, the same
-  decision as UCX `tcp`. Neither libfabric option is part of the
-  conformance claim yet (a follow-up adds a libfabric claim configuration).
+  default libfabric build is not conformant on `tcp;ofi_rxm` (N2), the same
+  decision as UCX `tcp` (N1). Both libfabric options are claim
+  configurations on `tcp;ofi_rxm`: the `progress-thread` build (C3) and the
+  default build with `OPENSHMEM_RS_FI_PROGRESS=auto` (C4). Other libfabric
+  providers are expected to behave like them when they grant what C3/C4
+  check at init; that is expected, not claimed.
 
 `tools/progress_matrix.sh` demonstrates all of the above with
 `tests-c/passive_progress.c`. In that test PE 0 spins on a local flag with
@@ -605,27 +612,42 @@ Tag v1.4.0 and later target 1.4.
 ```sh
 export LD_LIBRARY_PATH=$HOME/projects/prrte/scratch/install/lib:$HOME/.local/ucx/lib
 export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
-openshmem-c/tools/conformance_run.sh      # NPS="2 3 4" CONFIGS="C1 C2 N1 L1"
+export FI_PREFIX=$HOME/opt/libfabric       # the libfabric configurations
+openshmem-c/tools/conformance_run.sh      # NPS="2 3 4" CONFIGS="C1 C2 N1 C3 C4 N2"
 ```
 
-`tools/conformance_run.sh` (#58) builds the library three times (default,
-`progress-thread`, libfabric) and runs the existing tools unchanged. The
-symbol audit, `spec_examples.sh`, `sos_tests.sh` (both suites) and
-`dvm_smoke.sh` run at np 2, 3 and 4 in each of these configurations:
+`tools/conformance_run.sh` (#58) builds the library four times (default,
+`progress-thread`, libfabric, libfabric + `progress-thread`) and runs the
+existing tools unchanged. The symbol audit, `spec_examples.sh`,
+`sos_tests.sh` (both suites) and `dvm_smoke.sh` run at np 2, 3 and 4 in each
+of these configurations:
 
 | id | build | transport | role |
 |---|---|---|---|
 | C1 | default | UCX, `UCX_TLS` unset (shared memory on one host: `sysv`/`posix` + `cma`) | claim, gated |
 | C2 | `progress-thread` | `UCX_TLS=tcp,self` | claim, gated |
 | N1 | default | `UCX_TLS=tcp,self` | documented non-conformant: recorded, not gated |
-| L1 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'` | build + `dvm_smoke.sh 2 3` only, not part of the claim |
+| C3 | libfabric + `progress-thread` | `FI_PROVIDER='tcp;ofi_rxm'` | claim, gated |
+| C4 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'`, `OPENSHMEM_RS_FI_PROGRESS=auto` | claim, gated |
+| N2 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'`, manual progress (env unset) | documented non-conformant: recorded, not gated |
+
+The libfabric configurations first run an `init_mode` suite:
+`examples/hello.c` with `SMA_DEBUG=1` at the same nps, where every PE's init
+lines must show the configuration's progress and quiet mode (C3: manual
+data progress + "progress thread started"; C4: auto data progress +
+"FI_PROGRESS_AUTO verified"; N2: manual, neither; all:
+`quiet = FI_DELIVERY_COMPLETE`). PE 0's lines go into the run's metadata.
 
 Two rows run outside the matrix and are gated too. H is
-`sos_tests_negative.sh`. P is `tools/progress_matrix.sh` at the same nps.
-P has its own two builds, and its default-build `UCX_TLS=tcp,self` row
-must fail with the passive-progress test's designed status. None of the
-suites above has a PE compute outside the library while a peer waits on
-it, so P is the evidence for N1's non-conformance. Each suite runs with
+`sos_tests_negative.sh`. P is `tools/progress_matrix.sh` at the same nps
+with both transports (`TRANSPORTS="ucx libfabric"`), one gated row. P has
+its own four builds; its default-build `UCX_TLS=tcp,self` row and its
+default-build libfabric `tcp;ofi_rxm` row must fail with the
+passive-progress test's designed status. None of the suites above has a PE
+compute outside the library while a peer waits on it, so P is the evidence
+for N1's and N2's non-conformance, and its progress-thread and
+`FI_PROGRESS=auto` rows (with their `remote_completion.c` rows) are the
+§Progress evidence for C2, C3 and C4. Each suite runs with
 `OSHMEM_LIBDIR` set to its configuration's build, because `oshcc` fixes
 the library in each binary's RUNPATH at link time. Afterwards every
 binary the suite built is checked with `readelf -d` and `ldd`, and a
@@ -637,5 +659,5 @@ HEAD commit, and the worktree must be clean outside `docs/conformance/`
 TSV has one row per suite, per test verdict and per launch. The markdown
 (`tools/conformance_report.py`) has the suite matrix, every test that did
 not pass with its failing launches, and a per-test pass list. The script
-exits 0 only when every H, P, C1, C2 and L1 row is OK. Full logs stay in
+exits 0 only when every H, P, C1, C2, C3 and C4 row is OK. Full logs stay in
 `OUT` (default `${TMPDIR:-/tmp}/oshmem-conformance/<sha>`).

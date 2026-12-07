@@ -40,25 +40,29 @@ errors.
 The `openshmem-c` workspace member builds `libopenshmem.{so,a}` with a
 spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers.
 **`libopenshmem` conforms to OpenSHMEM 1.3 with respect to the C language**
-(no Fortran) in two configurations: the default build with UCX's default
-transport selection on one host (shared memory), and the `progress-thread`
-build on UCX `UCX_TLS=tcp,self`. The claim,
+(no Fortran) in four configurations, measured on one host: the default
+build with UCX's default transport selection (shared memory, C1), the
+`progress-thread` build on UCX `UCX_TLS=tcp,self` (C2), the libfabric
+`progress-thread` build on libfabric 1.22.0 `FI_PROVIDER='tcp;ofi_rxm'`
+(C3), and the libfabric default build on `tcp;ofi_rxm` with
+`OPENSHMEM_RS_FI_PROGRESS=auto` (C4). The claim,
 its conditions and the evidence run are in
 [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md). Usage is described in
 [`openshmem-c/README.md`](openshmem-c/README.md).
 
-**Progress.** Without hardware one-sided offload (e.g. UCX `tcp`), the
-default build does **not** conform to OpenSHMEM 1.3 §Progress: a PE that
-computes without calling the library does not serve its peers. The opt-in
-`progress-thread` feature adds a per-PE progress thread that fixes this,
-at the cost of a worker mutex per operation on UCX (on libfabric it adds no
-lock, #59). It is **not the default**. On libfabric,
-`OPENSHMEM_RS_FI_PROGRESS=auto` (provider progress, verified at init) is
-the other option. Transports with one-sided offload satisfy §Progress without it,
-but only UCX shared memory on one host is measured and part of the claim.
-UCX rc/dc and libfabric CXI/verbs are expected to behave the same way. They
-are not part of the claim (#59 landed; a libfabric claim configuration is a
-follow-up).
+**Progress.** Without hardware one-sided offload (e.g. UCX `tcp`, libfabric
+`tcp;ofi_rxm`), the default build does **not** conform to OpenSHMEM 1.3
+§Progress: a PE that computes without calling the library does not serve
+its peers. The opt-in `progress-thread` feature adds a per-PE progress
+thread that fixes this, at the cost of a worker mutex per operation on UCX
+(on libfabric it adds no lock, #59). It is **not the default**. On
+libfabric, `OPENSHMEM_RS_FI_PROGRESS=auto` (provider progress, verified at
+init) is the other option. Transports with one-sided offload satisfy
+§Progress without it, but only UCX shared memory on one host is measured
+and part of the claim. UCX rc/dc and libfabric CXI/verbs are expected to
+behave the same way, and libfabric providers other than `tcp;ofi_rxm` are
+expected to behave like C3/C4 when they grant what those configurations
+check at init; all of that is expected, not claimed.
 
 ## Native libraries
 
