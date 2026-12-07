@@ -47,59 +47,133 @@
 //!
 //! ## Completion model
 //!
-//! One active endpoint (`fi_endpoint`) with a bound FI_SEND transmit
-//! counter and a bound TX completion queue:
+//! One active endpoint (`fi_endpoint`) with a bound TX completion queue
+//! and two bound counters: the TX counter (bound `FI_SEND | FI_WRITE |
+//! FI_READ`, so it counts every RMA and AMO this endpoint initiates) and
+//! the RX counter (bound `FI_RECV`; the `progress-thread` build's handle,
+//! see *Progress* below):
 //!
 //! - **Per-op correlation** (blocking RMA, nb RMA windows, strict AMOs,
 //!   fetch AMOs): every op posts with a fresh heap-allocated context
-//!   pointer; one `FI_PROGRESS_MANUAL` progress round drains the TX CQ
-//!   into an inbox of completed contexts, and the op's wait/poll claims
-//!   its entry by pointer identity. An error completion is attributed
-//!   the same way (drained through `fi_cq_readerr`).
-//! - **`quiet`/`quiet_pe`**: the CQ drain count. The transport counts
-//!   every posted transmit (writes, reads, atomics — and the
+//!   pointer; one progress round drains the TX and RX CQs into an inbox
+//!   of completed contexts, and the op's wait/poll claims its entry by
+//!   pointer identity. An error completion is attributed the same way
+//!   (drained through `fi_cq_readerr`).
+//! - **The completion ledger** is the CQ drain count: the transport
+//!   counts every posted transmit (writes, reads, atomics, and the
 //!   fire-and-forget posted AMOs, which carry a NULL context so their
-//!   completions are dropped by the drain instead of flooding the
-//!   inbox), and the drain counts every completion it observes
-//!   (success and error alike); `quiet` waits until the drain count
-//!   covers the posted count. This is NOT the bound FI_SEND counter:
-//!   on the probed 1.22.0 `tcp;ofi_rxm` stack the bound counter never
-//!   increments while the CQ delivers every completion (libfabric-rs's
-//!   own counter coverage is sockets-only), so the drain is the honest
-//!   cross-provider mechanism. Record the count before, wait for the
-//!   delta — cheap and honest.
-//! - **`fence`**: libfabric has no worker-level fence, so this waits
-//!   the same transmit counter out to the posted count (all previously
-//!   posted ops complete at the origin). That is STRICTLY STRONGER than
-//!   the ordering-only contract (a completion wait implies order, and
-//!   per-peer delivery ordering is the provider's reliable-connection
-//!   guarantee), documented here instead of faking a UCX concept.
-//! - **`quiet_pe`**: the shared counter cannot be scoped per peer, so
-//!   this waits a SUPERSET (all posted transmits). Stricter than the
-//!   trait's scoped contract — a guarantee, not a violation — and the
-//!   honest statement of what the young path can do today.
+//!   completions are dropped by the drain instead of flooding the inbox),
+//!   and the drain counts every completion it observes (success and error
+//!   alike). The wait records the posted count and waits for the drain to
+//!   cover it. The CQ, not the TX counter, is the mechanism because the
+//!   CQ is also where error completions are attributed; the counter now
+//!   counts the same operations (a unit test pins `posted == counter`),
+//!   but nothing waits on it.
+//!
+//! ## Remote completion (`quiet`, #59)
+//!
+//! OpenSHMEM's `quiet` means the operations are complete AT THE TARGET.
+//! A libfabric transmit completion with the provider's default flags is
+//! local only: on 1.22.0 `tcp;ofi_rxm` it arrives while the target's
+//! memory does not yet hold the data (probed at every size from 8 B to
+//! 1 MiB). Init therefore negotiates one of two remote-completion modes
+//! and fails when neither is available:
+//!
+//! 1. **`FI_DELIVERY_COMPLETE`** (preferred): the hints request
+//!    `tx_attr.op_flags = FI_DELIVERY_COMPLETE` and init checks the GRANTED
+//!    `tx_op_flags`. Every write and AMO then completes only once it is
+//!    visible at the target, so the drain-count wait above IS remote
+//!    completion. `tcp;ofi_rxm` grants it. Cost: a blocking put waits one
+//!    round trip (about 2x the latency of a local completion); pipelined
+//!    puts about +18 %; nothing on AMOs (rxm AMOs are request/response).
+//!    `fence` = the drain-count wait: every earlier operation is
+//!    delivered before it returns, which orders it before every later one.
+//! 2. **Read fence** (fallback, or forced with `OPENSHMEM_RS_FI_QUIET=
+//!    read-fence`): only when the granted tx AND rx `msg_order` contain
+//!    `FI_ORDER_RMA_RAW | FI_ORDER_RMA_WAW | FI_ORDER_ATOMIC_RAW` (the
+//!    class bits; rxm with `FI_ATOMIC` refuses the generic `RAW|WAW` ones).
+//!    The backend remembers which peers it wrote (puts) or updated with a
+//!    non-fetching AMO since the last quiet (a per-peer bit plus a dirty
+//!    list, touched only on this thread). `quiet` drains the CQs, then
+//!    posts one 8-byte `fi_read` (written peers, ordered by `RMA_RAW`) and
+//!    one 8-byte `FI_ATOMIC_READ` fetch (AMO peers, ordered by
+//!    `ATOMIC_RAW`) of heap offset 0 on each dirty peer, and waits for
+//!    them: a read that completes after the earlier writes is proof they
+//!    landed. Fetching AMOs and gets need no fence (their result comes
+//!    back from the target). `fence` = `quiet` in this mode: no granted
+//!    bit orders an RMA write before a later AMO (or the reverse), so the
+//!    ordering-only call has to complete the earlier operations.
+//!
+//! If neither DC nor the ordering is granted, init fails with an error
+//! that names the provider and both missing grants. The selected mode is
+//! printed by `SMA_DEBUG` (`init: libfabric provider ..., quiet = ...`).
+//! `quiet_pe` waits a SUPERSET (all posted transmits and every dirty
+//! peer): stricter than the scoped contract, a guarantee, not a
+//! violation.
+//!
+//! ## Progress (`OPENSHMEM_RS_FI_PROGRESS`, `progress-thread`)
+//!
+//! - **Default: manual.** The backend does not ask for
+//!   `FI_PROGRESS_AUTO`, and `tcp;ofi_rxm` grants `FI_PROGRESS_MANUAL`:
+//!   the provider moves data only inside libfabric calls, which every
+//!   library call makes (see the crate's progress guarantee). A target
+//!   that computes without calling the library serves nothing, so the
+//!   default build is NOT OpenSHMEM 1.3 §Progress-conformant on this
+//!   provider (the same decision as UCX `tcp`, N1), and a remote-complete
+//!   quiet towards such a target waits for its next library call.
+//! - **`OPENSHMEM_RS_FI_PROGRESS=auto`** hints `FI_PROGRESS_AUTO` data
+//!   progress, requires the GRANTED value to be `Auto`, and then proves
+//!   it at heap registration: a loopback delivery-complete write of a
+//!   known pattern into this PE's own heap, then plain volatile loads for
+//!   at most 200 ms with NO libfabric call. Plain `tcp` grants AUTO and
+//!   never progresses, so a grant alone is not trusted. A failed check is
+//!   a loud init error. Measured cost on `tcp;ofi_rxm` (the provider's
+//!   own thread): about 2.5x per blocking operation, 35-60 % of a core
+//!   under load, 0 % idle.
+//! - **`progress-thread` feature** (MANUAL provider): the crate's
+//!   progress thread ([`crate::progress`]) calls libfabric-rs's
+//!   [`libfabric_rs::ProgressHandle::progress`] (`fi_cntr_read` on the RX counter) every
+//!   `OPENSHMEM_RS_PROGRESS_INTERVAL_US`. The feature build hints
+//!   `FI_THREAD_SAFE`, and `Domain::progress_handle` returns a handle only
+//!   for a GRANTED `FI_THREAD_SAFE` domain, so init fails loudly without
+//!   it. The thread never reads a CQ (it would steal the completions this
+//!   thread correlates). With a VERIFIED `auto` grant the thread is not
+//!   started: the provider already progresses, and a second poller only
+//!   burns CPU.
 //!
 //! ## Threading
 //!
-//! There is **no worker object** in libfabric: progress is the
-//! `FI_PROGRESS_MANUAL` CQ/counter drain the backend performs inline.
-//! [`Transport::with_worker`] therefore hands closures a
-//! [`FiWorker`] — a thin, `Arc`-shared handle to the transport's
-//! progress state whose `progress()` runs one drain round directly on
-//! the calling thread under the master-thread-only contract. No UCX
-//! worker concept is faked. The transport is `!Send + !Sync` (pinned
-//! by compile_fail doctests): every libfabric-rs handle it embeds is
-//! master-thread-only by the binding's own discipline, and the
+//! There is **no worker object** in libfabric: progress is the CQ drain
+//! the backend performs inline. [`Transport::with_worker`] therefore hands
+//! closures a [`FiWorker`]: a thin, `Arc`-shared handle to the
+//! transport's progress state whose `progress()` runs one drain round
+//! directly on the calling thread under the master-thread-only contract.
+//! No UCX worker concept is faked. The transport is `!Send + !Sync`
+//! (pinned by compile_fail doctests): every libfabric-rs handle it embeds
+//! is master-thread-only by the binding's own discipline, and the
 //! `SHMEM_THREAD_SINGLE` contract of this crate is the entire
-//! serialization story.
+//! serialization story for the crate's own state.
+//!
+//! **No crate lock in the `progress-thread` build.** Unlike UCX (where the
+//! progress thread and the application share a `Serialized` worker behind
+//! a mutex), the libfabric progress thread shares NO crate state: it owns
+//! a [`libfabric_rs::ProgressHandle`] over a leaked counter and calls only
+//! `fi_cntr_read`. The provider serializes that call against this
+//! thread's posts and CQ reads itself, because the granted threading is
+//! `FI_THREAD_SAFE` (fi_domain(3): any resource through any interface,
+//! without restriction). The inbox, ledger and dirty set stay
+//! single-thread `Cell`/`RefCell` state, so the hot path keeps zero crate
+//! locks in both builds.
 
 use std::cell::{Cell, RefCell};
 use std::os::raw::c_void;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use libfabric_rs::{
-    AtomicOp, Av, AvAttr, Cntr, CntrAttr, Cq, CqAttr, CqFormat, Domain, Ep, Error as FiError,
-    Fabric, FabricInfo, FetchAtomicOp, MrAccess, MrAttr,
+    AtomicOp, Av, AvAttr, Cntr, CntrAttr, CntrBind, Cq, CqAttr, CqFormat, Domain, Ep,
+    Error as FiError, Fabric, FabricInfo, FetchAtomicOp, Hints, MrAccess, MrAttr, MsgOrder,
+    OpFlags, Progress, Threading,
 };
 
 use crate::addr::{Segment, SymAddr};
@@ -146,6 +220,330 @@ const HEAP_MR_KEY: u64 = 0x5EED_0001;
 /// job-wide-key model as [`HEAP_MR_KEY`], a distinct key so
 /// `(fi_addr, key, offset)` selects the region.
 const DATA_MR_KEY: u64 = 0x5EED_0002;
+
+/// The data-progress request: `OPENSHMEM_RS_FI_PROGRESS=manual|auto`
+/// (unset or empty = `manual`, the default; any other value is an init
+/// error). See the module docs, *Progress*.
+pub(crate) const ENV_FI_PROGRESS: &str = "OPENSHMEM_RS_FI_PROGRESS";
+
+/// The remote-completion request: `OPENSHMEM_RS_FI_QUIET=auto|read-fence`
+/// (unset or empty = `auto`: `FI_DELIVERY_COMPLETE` when granted, else the
+/// read fence). `read-fence` skips the delivery-complete request so the
+/// fallback can be exercised on a provider that grants DC; it still
+/// requires the ordering grant. Any other value is an init error.
+pub(crate) const ENV_FI_QUIET: &str = "OPENSHMEM_RS_FI_QUIET";
+
+/// How long the `auto` self-test watches its own heap word with plain
+/// loads and no libfabric call. rxm's AUTO thread lands the loopback
+/// write in 11.6-13.4 ms on Beast (first operation, connection set-up
+/// included); plain `tcp`'s granted-but-absent AUTO never lands it.
+pub(crate) const AUTO_SELF_TEST_BUDGET: Duration = Duration::from_millis(200);
+
+/// The pattern the `auto` self-test writes (nonzero: the heap starts
+/// zeroed, so a landed write is unambiguous).
+const AUTO_SELF_TEST_PATTERN: u64 = 0x5EED_A070_5E1F_7E57;
+
+/// The ordering the read-fence quiet needs from the provider (granted on
+/// BOTH the tx and the rx side): an RMA read after RMA writes, writes in
+/// order, and an atomic read after atomic writes. The class bits, not the
+/// generic `FI_ORDER_RAW | FI_ORDER_WAW`: rxm with `FI_ATOMIC` refuses
+/// the generic ones (fi_rxm(7); probed on 1.22.0).
+pub(crate) const FENCE_ORDER: MsgOrder = MsgOrder::from_bits(
+    MsgOrder::RMA_RAW.bits() | MsgOrder::RMA_WAW.bits() | MsgOrder::ATOMIC_RAW.bits(),
+);
+
+/// `OPENSHMEM_RS_FI_PROGRESS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataProgress {
+    /// No `FI_PROGRESS_AUTO` request (the provider's default applies:
+    /// MANUAL on `tcp;ofi_rxm`).
+    Manual,
+    /// Request `FI_PROGRESS_AUTO`; require the grant and the self-test.
+    Auto,
+}
+
+/// `OPENSHMEM_RS_FI_QUIET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuietRequest {
+    /// `FI_DELIVERY_COMPLETE` when granted, else the read fence.
+    Auto,
+    /// Do not request `FI_DELIVERY_COMPLETE`; use the read fence.
+    ReadFence,
+}
+
+/// The remote-completion mode init selected (module docs, *Remote
+/// completion*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuietMode {
+    /// Granted `FI_DELIVERY_COMPLETE`: the drain-count wait is remote.
+    DeliveryComplete,
+    /// Drain, then one read per dirty peer (ordering-backed).
+    ReadFence,
+}
+
+impl std::fmt::Display for QuietMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            QuietMode::DeliveryComplete => "FI_DELIVERY_COMPLETE",
+            QuietMode::ReadFence => "read fence (RMA_RAW|RMA_WAW|ATOMIC_RAW)",
+        })
+    }
+}
+
+/// The backend configuration read from the environment at init.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FiConfig {
+    pub(crate) progress: DataProgress,
+    pub(crate) quiet: QuietRequest,
+    /// Hint `FI_THREAD_SAFE` (the `progress-thread` build: the progress
+    /// handle exists only under that grant).
+    pub(crate) thread_safe: bool,
+}
+
+impl FiConfig {
+    /// Parse the two variables (`None` = unset). Values are trimmed and
+    /// case-insensitive; empty means unset; anything else is a usage
+    /// error naming the variable, so a typo cannot silently select the
+    /// non-conformant default.
+    pub(crate) fn parse(progress: Option<&str>, quiet: Option<&str>) -> Result<Self> {
+        let norm = |v: Option<&str>| v.map(|v| v.trim().to_ascii_lowercase());
+        let progress = match norm(progress).as_deref() {
+            None | Some("") | Some("manual") => DataProgress::Manual,
+            Some("auto") => DataProgress::Auto,
+            Some(_) => {
+                return Err(Error::Usage(
+                    "OPENSHMEM_RS_FI_PROGRESS must be `manual` or `auto`",
+                ));
+            }
+        };
+        let quiet = match norm(quiet).as_deref() {
+            None | Some("") | Some("auto") => QuietRequest::Auto,
+            Some("read-fence") => QuietRequest::ReadFence,
+            Some(_) => {
+                return Err(Error::Usage(
+                    "OPENSHMEM_RS_FI_QUIET must be `auto` or `read-fence`",
+                ));
+            }
+        };
+        Ok(Self {
+            progress,
+            quiet,
+            thread_safe: cfg!(feature = "progress-thread"),
+        })
+    }
+
+    /// Read the configuration from the process environment (a non-UTF-8
+    /// value is an error, like an unknown one).
+    pub(crate) fn from_env() -> Result<Self> {
+        let read = |name: &str, error: &'static str| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Error::Usage(error)),
+        };
+        let progress = read(
+            ENV_FI_PROGRESS,
+            "OPENSHMEM_RS_FI_PROGRESS is not valid UTF-8",
+        )?;
+        let quiet = read(ENV_FI_QUIET, "OPENSHMEM_RS_FI_QUIET is not valid UTF-8")?;
+        Self::parse(progress.as_deref(), quiet.as_deref())
+    }
+}
+
+/// The remote-completion decision, from what the provider GRANTED:
+/// `dc_granted` = the delivery-complete query's record echoed
+/// `FI_DELIVERY_COMPLETE` in `tx_op_flags`; `fence_order` = the
+/// read-fence query's granted `(tx, rx)` `msg_order`, `None` when that
+/// query found no provider. `Err` carries the human-readable reason the
+/// fallback was refused (the caller adds the provider and the DC
+/// outcome).
+pub(crate) fn select_quiet_mode(
+    dc_granted: bool,
+    fence_order: Option<(MsgOrder, MsgOrder)>,
+) -> std::result::Result<QuietMode, String> {
+    if dc_granted {
+        return Ok(QuietMode::DeliveryComplete);
+    }
+    match fence_order {
+        Some((tx, rx)) if tx.contains(FENCE_ORDER) && rx.contains(FENCE_ORDER) => {
+            Ok(QuietMode::ReadFence)
+        }
+        Some((tx, rx)) => Err(format!(
+            "msg_order {FENCE_ORDER} not granted (tx {tx}, rx {rx})"
+        )),
+        None => Err(format!(
+            "msg_order {FENCE_ORDER} refused (no provider matches the ordering hint)"
+        )),
+    }
+}
+
+/// The data-progress decision from the GRANTED `data_progress`:
+/// `Ok(true)` = run the AUTO self-test, `Ok(false)` = manual (nothing to
+/// verify; a provider that is AUTO anyway still progresses on its own),
+/// `Err` = `auto` was requested and not granted.
+pub(crate) fn check_progress_grant(
+    requested: DataProgress,
+    granted: Progress,
+    provider: &str,
+) -> std::result::Result<bool, String> {
+    match (requested, granted) {
+        (DataProgress::Manual, _) => Ok(false),
+        (DataProgress::Auto, Progress::Auto) => Ok(true),
+        (DataProgress::Auto, other) => Err(format!(
+            "OPENSHMEM_RS_FI_PROGRESS=auto: provider {provider} granted data_progress \
+             {other:?}, not FI_PROGRESS_AUTO; unset OPENSHMEM_RS_FI_PROGRESS or use the \
+             progress-thread build"
+        )),
+    }
+}
+
+/// The self-test verdict (see [`FiTransport::verify_auto_progress`]).
+pub(crate) fn auto_self_test_verdict(
+    landed: Option<Duration>,
+    provider: &str,
+) -> std::result::Result<Duration, String> {
+    landed.ok_or_else(|| {
+        format!(
+            "provider {provider} granted FI_PROGRESS_AUTO but did not progress (a loopback \
+             delivery-complete write did not land within {} ms without libfabric calls); \
+             unset OPENSHMEM_RS_FI_PROGRESS or use the progress-thread build",
+            AUTO_SELF_TEST_BUDGET.as_millis()
+        )
+    })
+}
+
+/// Spin on `landed()` with no other work for at most `budget`: the
+/// self-test's observation window (the closure must make NO libfabric
+/// call). Returns when it became true.
+pub(crate) fn spin_until(mut landed: impl FnMut() -> bool, budget: Duration) -> Option<Duration> {
+    let start = Instant::now();
+    loop {
+        if landed() {
+            return Some(start.elapsed());
+        }
+        if start.elapsed() >= budget {
+            return None;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The `auto` self-test's observation window: plain volatile loads of
+/// `word` until it holds [`AUTO_SELF_TEST_PATTERN`], for at most
+/// [`AUTO_SELF_TEST_BUDGET`], with NO libfabric call (so a provider that
+/// only progresses inside calls cannot land the write). `Some(elapsed)`
+/// = it landed.
+///
+/// # Safety
+///
+/// `word` must be aligned and valid for volatile reads for the whole
+/// window (the provider may write it concurrently; that is the point).
+pub(crate) unsafe fn self_test_window(word: *const u64) -> Option<Duration> {
+    spin_until(
+        // SAFETY: the caller's contract; the volatile read observes the
+        // provider's write.
+        || unsafe { std::ptr::read_volatile(word) } == AUTO_SELF_TEST_PATTERN,
+        AUTO_SELF_TEST_BUDGET,
+    )
+}
+
+/// An init failure whose text is built at run time (provider names,
+/// granted values). `Error` carries `&'static str`, so the message is
+/// leaked: once, on a fatal init path, bounded by the number of failed
+/// inits.
+fn init_error(message: String) -> Error {
+    Error::Internal(Box::leak(message.into_boxed_str()))
+}
+
+/// The capability bits every query carries.
+const CAPS: u64 = FI_MSG | FI_TAGGED | FI_RMA | FI_ATOMICS;
+
+/// The provider record init opens, and the remote-completion mode it
+/// was negotiated with.
+struct Negotiated {
+    list: FabricInfo,
+    quiet: QuietMode,
+}
+
+/// The fi_getinfo negotiation (module docs, *Remote completion*): the
+/// base hints (caps; `FI_THREAD_SAFE` in the progress-thread build;
+/// `FI_PROGRESS_AUTO` under `auto`), then the DC query, then the
+/// read-fence query, else an error naming the provider and both grants.
+fn negotiate(config: &FiConfig) -> Result<Negotiated> {
+    let base = |progress: DataProgress| {
+        let mut hints = Hints::new().caps(CAPS);
+        if config.thread_safe {
+            hints = hints.threading(Threading::Safe);
+        }
+        if progress == DataProgress::Auto {
+            hints = hints.data_progress(Progress::Auto);
+        }
+        hints
+    };
+    let provider = match FabricInfo::get_with_hints(&base(config.progress)) {
+        Ok(list) => list.first().provider().to_owned(),
+        Err(_) => {
+            if config.progress == DataProgress::Auto {
+                if let Ok(list) = FabricInfo::get_with_hints(&base(DataProgress::Manual)) {
+                    return Err(init_error(format!(
+                        "OPENSHMEM_RS_FI_PROGRESS=auto: provider {} offers no \
+                         FI_PROGRESS_AUTO data progress with RMA + atomics; unset \
+                         OPENSHMEM_RS_FI_PROGRESS or use the progress-thread build",
+                        list.first().provider()
+                    )));
+                }
+            }
+            return Err(Error::Internal(
+                "no libfabric provider matches the RMA + atomics capability hint \
+                 (check FI_PROVIDER and the FI_PREFIX/LD_LIBRARY_PATH setup)",
+            ));
+        }
+    };
+    let dc_outcome = match config.quiet {
+        QuietRequest::ReadFence => "not requested (OPENSHMEM_RS_FI_QUIET=read-fence)".to_owned(),
+        QuietRequest::Auto => {
+            match FabricInfo::get_with_hints(
+                &base(config.progress).tx_op_flags(OpFlags::DELIVERY_COMPLETE),
+            ) {
+                Ok(list) => {
+                    let granted = list.first().tx_op_flags();
+                    if granted.contains(OpFlags::DELIVERY_COMPLETE) {
+                        return Ok(Negotiated {
+                            list,
+                            quiet: QuietMode::DeliveryComplete,
+                        });
+                    }
+                    format!("not granted (tx_op_flags {granted})")
+                }
+                Err(error) => format!("refused ({error})"),
+            }
+        }
+    };
+    let fence = FabricInfo::get_with_hints(&base(config.progress).msg_order(FENCE_ORDER)).ok();
+    let fence_order = fence
+        .as_ref()
+        .map(|list| (list.first().tx_msg_order(), list.first().rx_msg_order()));
+    match select_quiet_mode(false, fence_order) {
+        Ok(quiet) => Ok(Negotiated {
+            list: fence.expect("a granted order implies a record"),
+            quiet,
+        }),
+        Err(fence_reason) => Err(init_error(format!(
+            "libfabric provider {provider} offers no remote-completion quiet: \
+             FI_DELIVERY_COMPLETE {dc_outcome}, and the read-fence fallback's {fence_reason}"
+        ))),
+    }
+}
+
+/// Which kind of fence a dirty peer needs (read-fence mode only).
+const DIRTY_RMA: u8 = 1;
+const DIRTY_AMO: u8 = 2;
+
+/// What the read fence needs to address one peer.
+#[derive(Debug, Clone, Copy)]
+struct FencePeer {
+    fi_addr: libfabric_rs::FiAddr,
+    key: u64,
+}
 
 /// The per-op correlation token posted as the libfabric `context`:
 /// one fresh heap allocation per posted op, so completion entries are
@@ -198,14 +596,12 @@ struct FiInner {
     /// Total TX completions the drain has observed (success and error,
     /// attributed and NULL-context alike) — the completion ledger
     /// `quiet`/`quiet_pe`/`fence` wait out against the transport's
-    /// posted count. This is a DRAIN COUNT, not the bound FI_SEND
-    /// counter: on the probed 1.22.0 `tcp;ofi_rxm` stack the bound
-    /// counter never increments while the CQ delivers every completion
-    /// (libfabric-rs's own counter coverage is sockets-only for the
-    /// same reason — see its `cntr_srx_ping` gate), so the CQ drain is
-    /// the honest cross-provider mechanism. The counters stay bound
-    /// (the endpoint constructor's mandatory set) but nothing waits on
-    /// them.
+    /// posted count. This is a DRAIN COUNT, not the TX counter: the CQ
+    /// is where error completions are attributed, so waiting on it is
+    /// what surfaces them. (Before #59 the TX counter was bound
+    /// `FI_SEND` only and never counted an RMA or AMO completion; it is
+    /// now bound `FI_SEND | FI_WRITE | FI_READ` and counts the same
+    /// operations, pinned by a unit test, but nothing waits on it.)
     completed: Cell<u64>,
 }
 
@@ -297,6 +693,9 @@ pub struct FiPeerEndpoint {
     /// The job-wide data-segment key; `None` when the job's data segment
     /// is empty.
     data_key: Option<u64>,
+    /// This peer record's slot in the transport's read-fence tables
+    /// (assigned at `create_endpoint`, dense from 0).
+    index: u32,
     /// The peer's symmetric-heap base (carried for record-keeping and
     /// the bootstrap cross-check; offsets, not bases, are addressed —
     /// the field is the honest record of what the blob advertised).
@@ -411,17 +810,19 @@ pub struct FiTransport {
     /// The active endpoint (bound to everything below). First, so
     /// `fi_close` runs on it before any bound resource closes.
     ep: Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static>,
-    /// The FI_SEND/FI_RECV counters bound to the endpoint. NEITHER is
-    /// read: the quiet ledger is the CQ drain count (the bound FI_SEND
-    /// counter never incremented on the probed stack — see
-    /// [`FiInner::completed`]), and one-sided ops never receive. Both
-    /// fields exist for their `Drop`, in the endpoint-then-counters
-    /// close order, and stay bound because the endpoint constructor's
-    /// bind set is mandatory.
-    #[allow(dead_code)]
+    /// The TX counter, bound `FI_SEND | FI_WRITE | FI_READ`: it counts
+    /// every operation this endpoint initiates. The quiet ledger is still
+    /// the CQ drain count (the CQ is where errors are attributed, see
+    /// [`FiInner::completed`]); the counter is read only by a unit test
+    /// that pins it to the posted count. Declared after `ep`, so it
+    /// closes after the endpoint.
+    #[cfg_attr(not(test), allow(dead_code))]
     tx_cntr: Cntr<'static>,
-    #[allow(dead_code)]
-    rx_cntr: Cntr<'static>,
+    /// The RX counter (bound `FI_RECV`), leaked for the process lifetime
+    /// (see `with_config`): the `progress-thread` build's progress
+    /// handle reads it from the progress thread.
+    #[cfg_attr(not(feature = "progress-thread"), allow(dead_code))]
+    rx_cntr: &'static Cntr<'static>,
     /// Shared progress state (the TX and RX CQs live here; the nb
     /// handles and `FiWorker` hold `Arc` clones). Closing the last `Arc`
     /// closes both CQs — after the endpoint, before the AV.
@@ -444,6 +845,23 @@ pub struct FiTransport {
     /// captured at construction (stable for the endpoint's lifetime on
     /// the tcp-family providers, per libfabric-rs's own docs).
     name: Vec<u8>,
+    /// The provider that answered the negotiation (`fi_info` prov_name),
+    /// for diagnostics.
+    provider: String,
+    /// The remote-completion mode negotiated at init (module docs).
+    quiet: QuietMode,
+    /// The `OPENSHMEM_RS_FI_PROGRESS=auto` state: requested and granted
+    /// (`Pending`), proven by the self-test at heap registration
+    /// (`Verified`), or not requested.
+    auto_progress: Cell<AutoProgress>,
+    /// Read-fence mode only: one record per peer endpoint created (the
+    /// index is [`FiPeerEndpoint::index`]), the per-peer `DIRTY_*` bits,
+    /// and the list of peers whose bits are set (so `quiet` visits only
+    /// the peers written since the last quiet, never all PEs). Untouched
+    /// in delivery-complete mode beyond the init-time push.
+    fence_peers: RefCell<Vec<FencePeer>>,
+    dirty: RefCell<Vec<u8>>,
+    dirty_list: RefCell<Vec<u32>>,
     /// The heap record (key + base), set by `register_heap`; the
     /// bootstrap's call order guarantees it exists before
     /// `packed_address`.
@@ -463,6 +881,18 @@ pub struct FiTransport {
     /// [`OutstandingRequests`] and [`crate::init::finalize`].
     outstanding: Arc<OutstandingRequests>,
     capabilities: TransportCapabilities,
+}
+
+/// The `OPENSHMEM_RS_FI_PROGRESS=auto` lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoProgress {
+    /// `manual`: nothing to verify.
+    NotRequested,
+    /// `auto` requested and `FI_PROGRESS_AUTO` granted; the self-test runs
+    /// at heap registration.
+    Pending,
+    /// The self-test proved the provider progresses without calls.
+    Verified,
 }
 
 /// The symmetric-heap record `packed_address` frames into the blob.
@@ -503,6 +933,170 @@ impl WorkerProgress for FiWorker {
 }
 
 impl FiTransport {
+    /// Bring up the endpoint stack for `config`: provider selection (the
+    /// env-overridable `tcp;ofi_rxm` default), the caps-hinted
+    /// `fi_getinfo` (hintless `tcp;ofi_rxm` records do not advertise
+    /// `FI_ATOMICS` — the hinted query does, probed on 1.22.0), then
+    /// fabric → domain → AV (`FI_AV_MAP`) → TX/RX CQs → TX/RX counters
+    /// → `fi_endpoint` + binds + enable (libfabric-rs's
+    /// `endpoint_cntr_with` performs the mandatory bind-before-enable
+    /// lifecycle). The remote-completion mode and the data-progress grant
+    /// are negotiated first (module docs); an `auto` request is verified
+    /// later, at [`Transport::register_heap`] (the self-test needs the
+    /// heap).
+    pub(crate) fn with_config(estimated_num_eps: usize, config: FiConfig) -> Result<Self> {
+        // The default provider selection: standard libfabric
+        // environment override semantics — an explicit FI_PROVIDER
+        // always wins; only an unset one gets the probed default.
+        if std::env::var_os("FI_PROVIDER").is_none() {
+            // SAFETY: this runs during `init`, before any user
+            // thread exists under the crate's SHMEM_THREAD_SINGLE
+            // contract (all library interaction is on ONE thread per
+            // PE, externally serialized by the caller); no concurrent
+            // getenv can race this set.
+            unsafe { std::env::set_var("FI_PROVIDER", DEFAULT_PROVIDER) };
+        }
+
+        let Negotiated { list, quiet } = negotiate(&config)?;
+        let info = list.first();
+        let provider = info.provider().to_owned();
+        let auto_requested = check_progress_grant(config.progress, info.data_progress(), &provider)
+            .map_err(init_error)?;
+        // Fail loudly if the provider that answered the hint does not
+        // actually carry the caps the data-plane asserts on.
+        if info.caps() & (FI_RMA | FI_ATOMICS) != FI_RMA | FI_ATOMICS {
+            return Err(Error::Internal(
+                "the selected libfabric provider does not carry FI_RMA | FI_ATOMICS",
+            ));
+        }
+
+        let fabric = Fabric::new(&info).map_err(Error::from)?;
+        // The fabric is a process-lifetime object: it is never
+        // `fi_close`d, because the domain opened on it (leaked below)
+        // is never closed either, and closing a fabric with a live
+        // domain is not a valid libfabric sequence. Leaking it here
+        // (Box::leak) keeps it alive for the process lifetime AND
+        // hands out the `&'static Fabric` the domain constructor
+        // borrows — no transmute and no destructor, the same
+        // process-lifetime decision the crate's leaked-snapshot
+        // teardown makes everywhere else.
+        let fabric: &'static Fabric = Box::leak(Box::new(fabric));
+        let domain = Domain::new(fabric, &info).map_err(Error::from)?;
+        // Leaking the boxed domain hands out the `&'static
+        // Domain<'static>` every constructor below requires (the AV,
+        // both CQs, both counters, the endpoint, every heap `Mr`) —
+        // all of them then carry 'static NATURALLY, with no domain
+        // transmute at all. The one transmute left in this backend is
+        // the endpoint's, justified below.
+        let domain: &'static Domain<'static> = Box::leak(Box::new(domain));
+
+        let av = Av::new(domain, &AvAttr::new()).map_err(Error::from)?;
+        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
+        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
+        let tx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
+        // The RX counter is leaked for the process lifetime, like the
+        // domain it lives on: it is the counter the `progress-thread`
+        // build's `ProgressHandle` reads, and `std::thread::spawn` needs
+        // that handle to be `'static` (libfabric-rs's "leak" pattern). It
+        // is never closed; the endpoint bound to it still closes first at
+        // transport drop, and the progress thread is joined by `finalize`
+        // before any endpoint closes (crate::init, committed teardown).
+        let rx_cntr: &'static Cntr<'static> = Box::leak(Box::new(
+            domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?,
+        ));
+        // The counter bind fix (#59): `endpoint_cntr` binds the TX counter
+        // with FI_SEND only, which never counts an RMA or AMO completion
+        // (probe S7). WRITE|READ makes it count every write, read and AMO
+        // this endpoint initiates (atomics count as writes, fetching ones
+        // as reads); SEND is kept for completeness (the backend sends
+        // nothing). The RX counter keeps FI_RECV: it is only the progress
+        // handle's counter (rxm's counter read progresses every endpoint
+        // bound to it, whatever the bind flags; probed Q3b).
+        let ep = domain
+            .endpoint_cntr_with(
+                &info,
+                &av,
+                &tx_cq,
+                &rx_cq,
+                &tx_cntr,
+                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                rx_cntr,
+                CntrBind::RECV,
+            )
+            .map_err(Error::from)?;
+        // SAFETY: the second (and last) transmute in this backend. The
+        // endpoint's `av`/`cq`/`cntr` lifetime parameters are
+        // `PhantomData` over the borrows the constructor took of the
+        // LOCAL `av`/`tx_cq`/`rx_cq`/`tx_cntr` values (the RX counter is
+        // already `'static`, leaked above) — which are all moved into the
+        // struct being constructed, in fields declared AFTER `ep` (so they
+        // close after it: endpoint first, then the TX counter, then the
+        // shared CQ state, then the AV — the drop-order rule the struct
+        // docs state).
+        // The extended borrows can therefore never outlive their
+        // referents, exactly the justification the domain transmute
+        // above carries; all uses are on the PE's single owning thread
+        // under the SHMEM_THREAD_SINGLE contract.
+        let ep: Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static> =
+            unsafe { std::mem::transmute(ep) };
+        let name = ep.getname().map_err(Error::from)?;
+        if name.is_empty() {
+            return Err(Error::Internal("fi_getname returned an empty address"));
+        }
+        let _ = estimated_num_eps; // the AV sizes itself under FI_AV_MAP
+
+        // The shared progress state is master-thread-only by the
+        // single-thread contract (see the module docs): the `Arc`
+        // exists for co-ownership with the nb op handles on this PE's
+        // ONE thread, never for cross-thread sharing — the same
+        // `arc_with_non_send_sync` justification `crate::init` carries.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Arc::new(FiInner {
+            tx_cq,
+            rx_cq,
+            inbox: RefCell::new(Vec::new()),
+            unattributed_errors: Cell::new(0),
+            completed: Cell::new(0),
+        });
+        crate::env::debug(format_args!(
+            "init: libfabric provider {provider}, quiet = {quiet}, data progress {:?} \
+             ({ENV_FI_PROGRESS}={}), threading {:?}, TX counter binds SEND|WRITE|READ",
+            domain.data_progress(),
+            match config.progress {
+                DataProgress::Manual => "manual",
+                DataProgress::Auto => "auto",
+            },
+            domain.threading(),
+        ));
+        Ok(Self {
+            ep,
+            tx_cntr,
+            rx_cntr,
+            shared,
+            av,
+            domain,
+            name,
+            provider,
+            quiet,
+            auto_progress: Cell::new(if auto_requested {
+                AutoProgress::Pending
+            } else {
+                AutoProgress::NotRequested
+            }),
+            fence_peers: RefCell::new(Vec::new()),
+            dirty: RefCell::new(Vec::new()),
+            dirty_list: RefCell::new(Vec::new()),
+            heap: RefCell::new(None),
+            packed: std::cell::OnceCell::new(),
+            posted: Cell::new(0),
+            outstanding: Arc::new(OutstandingRequests::default()),
+            capabilities: TransportCapabilities {
+                rma: true,
+                loopback: true,
+            },
+        })
+    }
+
     /// The capability decision (the backend is usable or
     /// construction failed).
     pub fn capabilities(&self) -> TransportCapabilities {
@@ -567,8 +1161,8 @@ impl FiTransport {
     }
 
     /// Post one op (EAGAIN-retried) and count it: the posted count
-    /// grows ONLY for ops the provider actually queued, so the FI_SEND
-    /// counter can never be asked to cover a refused post (that wait
+    /// grows ONLY for ops the provider actually queued, so the drain
+    /// wait can never be asked to cover a refused post (that wait
     /// would hang forever).
     fn post_counted(
         &self,
@@ -600,8 +1194,10 @@ impl FiTransport {
     /// or NULL-context — advances the drain count, so the wait cannot
     /// miss a completion; any error — attributed (an inbox entry) or
     /// not (the fire-and-forget ledger) — surfaces as an `Err` on the
-    /// wait. (The bound FI_SEND counter is deliberately NOT the
-    /// mechanism: see [`FiInner::completed`].)
+    /// wait. (The TX counter is deliberately NOT the mechanism: see
+    /// [`FiInner::completed`].) This is remote completion only under
+    /// `FI_DELIVERY_COMPLETE`; [`Self::complete_remote`] adds the read
+    /// fence otherwise.
     fn wait_posted(&self) -> Result<()> {
         let target = self.posted.get();
         let error_baseline = self.shared.unattributed_errors.get();
@@ -653,6 +1249,235 @@ impl FiTransport {
         Ok(())
     }
 
+    /// Remember that `peer` needs a read fence of `kind` at the next
+    /// quiet. A single predictable branch under delivery complete (the
+    /// mode `tcp;ofi_rxm` negotiates); a bit test, and on the first mark
+    /// since the last quiet one push, under the read fence. Single-thread
+    /// state (no lock, no atomic).
+    #[inline]
+    fn mark_dirty(&self, peer: &FiPeerEndpoint, kind: u8) {
+        if self.quiet == QuietMode::ReadFence {
+            self.mark_dirty_index(peer.index, kind);
+        }
+    }
+
+    fn mark_dirty_index(&self, index: u32, kind: u8) {
+        let mut dirty = self.dirty.borrow_mut();
+        let slot = &mut dirty[index as usize];
+        if *slot == 0 {
+            self.dirty_list.borrow_mut().push(index);
+        }
+        *slot |= kind;
+    }
+
+    /// Remote completion of everything posted so far (`quiet`, `fence`,
+    /// the finalize drain): the drain-count wait, then, in read-fence
+    /// mode, [`Self::read_fence`].
+    fn complete_remote(&self) -> Result<()> {
+        self.wait_posted()?;
+        if self.quiet == QuietMode::ReadFence {
+            self.read_fence()?;
+        }
+        Ok(())
+    }
+
+    /// The read fence (module docs, *Remote completion*): for every peer
+    /// marked since the last quiet, one 8-byte `fi_read` of heap offset 0
+    /// (after puts; `FI_ORDER_RMA_RAW` orders it after them) and/or one
+    /// 8-byte `FI_ATOMIC_READ` fetch (after non-fetching AMOs;
+    /// `FI_ORDER_ATOMIC_RAW`), all pipelined, then the drain-count wait
+    /// for them. The values read are discarded. On any failure the peers
+    /// not yet fenced are marked again, so a retried quiet fences them.
+    fn read_fence(&self) -> Result<()> {
+        let list = std::mem::take(&mut *self.dirty_list.borrow_mut());
+        if list.is_empty() {
+            return Ok(());
+        }
+        let kinds: Vec<u8> = {
+            let mut dirty = self.dirty.borrow_mut();
+            list.iter()
+                .map(|&index| std::mem::take(&mut dirty[index as usize]))
+                .collect()
+        };
+        // Two 8-byte sinks per peer (RMA read, atomic read). The provider
+        // writes them until the wait below covers the reads; if that wait
+        // does not succeed they are leaked, never freed under the provider.
+        let mut sinks = vec![0_u64; 2 * list.len()];
+        let sink_base = sinks.as_mut_ptr();
+        let operand = [0_u64];
+        let mut outcome = Ok(());
+        let peers = self.fence_peers.borrow();
+        for (n, (&index, &kind)) in list.iter().zip(&kinds).enumerate() {
+            let peer = peers[index as usize];
+            let post = || -> Result<()> {
+                if kind & DIRTY_RMA != 0 {
+                    // SAFETY: sink 2n lies inside `sinks` (2 per peer),
+                    // which outlives the reads (freed only after a
+                    // successful wait, else leaked).
+                    let sink = unsafe {
+                        std::slice::from_raw_parts_mut(sink_base.add(2 * n).cast::<u8>(), 8)
+                    };
+                    // SAFETY: the owning thread posts; `sink` as above;
+                    // heap offset 0 (8 bytes) lies inside the peer's
+                    // registered heap (at least one allocation unit) under
+                    // the job-wide key.
+                    unsafe {
+                        self.post_counted(
+                            |_| {
+                                self.ep.read(
+                                    &mut *sink,
+                                    peer.fi_addr,
+                                    0,
+                                    peer.key,
+                                    std::ptr::null_mut(),
+                                )
+                            },
+                            std::ptr::null_mut(),
+                        )?;
+                    }
+                }
+                if kind & DIRTY_AMO != 0 {
+                    // SAFETY: sink 2n+1, as above.
+                    let sink =
+                        unsafe { std::slice::from_raw_parts_mut(sink_base.add(2 * n + 1), 1) };
+                    self.post_counted(
+                        // SAFETY: as the RMA arm; `operand` (ignored by
+                        // FI_ATOMIC_READ) outlives the wait; a u64
+                        // FI_ATOMIC_READ fetch is in the provider's probed
+                        // validity matrix (the same one the fetch-AMO
+                        // family relies on).
+                        |_| unsafe {
+                            self.ep.fetch_atomic::<u64>(
+                                &operand,
+                                &mut *sink,
+                                FetchAtomicOp::Read,
+                                peer.fi_addr,
+                                0,
+                                peer.key,
+                                std::ptr::null_mut(),
+                            )
+                        },
+                        std::ptr::null_mut(),
+                    )?;
+                }
+                Ok(())
+            };
+            if let Err(error) = post() {
+                for (&index, &kind) in list[n..].iter().zip(&kinds[n..]) {
+                    self.mark_dirty_index(index, kind);
+                }
+                outcome = Err(error);
+                break;
+            }
+        }
+        drop(peers);
+        if outcome.is_ok() {
+            outcome = self.wait_posted();
+        }
+        if outcome.is_err() {
+            std::mem::forget(sinks);
+        }
+        outcome
+    }
+
+    /// The `OPENSHMEM_RS_FI_PROGRESS=auto` self-test (module docs,
+    /// *Progress*): one delivery-complete loopback write of a known
+    /// pattern into the first word of this PE's own heap (`heap_base`,
+    /// zeroed and not yet published), then plain volatile loads of that
+    /// word for at most [`AUTO_SELF_TEST_BUDGET`] with NO libfabric call.
+    /// Then the write is waited out (with progress) and the word zeroed
+    /// again. `Ok` = the provider applied the write on its own, in the
+    /// returned time; `Err` = it did not (plain `tcp` grants AUTO and
+    /// would fail here), a loud init error.
+    pub(crate) fn verify_auto_progress(&self, heap_base: *mut u8) -> Result<Duration> {
+        let self_addr = self.av.insert(&self.name).map_err(Error::from)?;
+        let pattern = Box::new(AUTO_SELF_TEST_PATTERN);
+        let word = heap_base.cast::<u64>();
+        let ctx = Self::new_ctx();
+        // SAFETY: `pattern` is a live boxed u64 that the provider reads
+        // until the completion below is claimed; the target is the first 8
+        // bytes of this PE's own registered heap (offset 0, job-wide key);
+        // only this thread posts.
+        unsafe {
+            let bytes = std::slice::from_raw_parts((&raw const *pattern).cast::<u8>(), 8);
+            self.post_counted(
+                |ctx| self.ep.write(bytes, self_addr, 0, HEAP_MR_KEY, ctx),
+                ctx,
+            )?;
+        }
+        // The observation window: plain loads only. No libfabric call may
+        // run here, or a MANUAL provider would be progressed by the test.
+        // SAFETY: `word` is the aligned start of the live heap mapping.
+        let landed = unsafe { self_test_window(word) };
+        let outcome = self.wait_ctx(ctx);
+        // SAFETY: the ctx from `new_ctx` above, claimed (or failed) once.
+        unsafe { Self::drop_ctx(ctx) };
+        outcome?;
+        drop(pattern);
+        // SAFETY: as the read above; the write is complete, so the word is
+        // restored to the zero the heap is published with.
+        unsafe { std::ptr::write_volatile(word, 0) };
+        auto_self_test_verdict(landed, &self.provider).map_err(init_error)
+    }
+
+    /// True once `OPENSHMEM_RS_FI_PROGRESS=auto` was granted AND the
+    /// self-test proved it (the `progress-thread` build then does not
+    /// start its thread).
+    #[cfg(any(test, feature = "progress-thread"))]
+    pub(crate) fn auto_progress_verified(&self) -> bool {
+        self.auto_progress.get() == AutoProgress::Verified
+    }
+
+    /// The remote-completion mode init negotiated.
+    #[cfg(test)]
+    pub(crate) fn quiet_mode(&self) -> QuietMode {
+        self.quiet
+    }
+
+    /// The provider that answered the negotiation.
+    #[cfg(test)]
+    pub(crate) fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// The `progress-thread` build's handle: libfabric-rs's
+    /// [`libfabric_rs::ProgressHandle`] over the leaked RX counter, so it
+    /// is `'static` and can move into `std::thread::spawn`. `None` unless
+    /// the domain's GRANTED threading is `FI_THREAD_SAFE` (init fails
+    /// then). Lifetime: the counter and its domain are leaked for the
+    /// process lifetime (never closed), so the handle cannot dangle;
+    /// `finalize` still joins the thread before its teardown closes
+    /// anything.
+    #[cfg(feature = "progress-thread")]
+    pub(crate) fn progress_handle(&self) -> Option<libfabric_rs::ProgressHandle<'static>> {
+        self.domain.progress_handle(self.rx_cntr)
+    }
+
+    /// What `init` hands the progress thread (the precedence rule in the
+    /// module docs, *Progress*): `Ok(None)` when `OPENSHMEM_RS_FI_PROGRESS
+    /// =auto` was granted AND verified (the provider already progresses
+    /// without calls, so the thread is not started), `Ok(Some(handle))`
+    /// otherwise, and an init error when the domain's granted threading is
+    /// not `FI_THREAD_SAFE` (no handle can exist, and a feature build that
+    /// asked for the thread must not run without one).
+    #[cfg(feature = "progress-thread")]
+    pub(crate) fn progress_source(&self) -> Result<Option<libfabric_rs::ProgressHandle<'static>>> {
+        if self.auto_progress_verified() {
+            return Ok(None);
+        }
+        match self.progress_handle() {
+            Some(handle) => Ok(Some(handle)),
+            None => Err(init_error(format!(
+                "progress-thread: libfabric provider {} granted threading {:?}, not \
+                 FI_THREAD_SAFE, so no progress handle can drive a background thread; \
+                 set OPENSHMEM_RS_PROGRESS_THREAD=0 or choose a provider that grants \
+                 FI_THREAD_SAFE",
+                self.provider,
+                self.domain.threading()
+            ))),
+        }
+    }
+
     /// The 32/64-bit element type the AMO families post: the unsigned
     /// element whose bit pattern IS the SHMEM operand (bitwise ops are
     /// identical on either reading, and SUM on the two's-complement
@@ -686,124 +1511,10 @@ impl Transport for FiTransport {
     type GetOp = FiGetOp;
     type Worker = FiWorker;
 
-    /// Bring up the endpoint stack: provider selection (the
-    /// env-overridable `tcp;ofi_rxm` default), the caps-hinted
-    /// `fi_getinfo` (hintless `tcp;ofi_rxm` records do not advertise
-    /// `FI_ATOMICS` — the hinted query does, probed on 1.22.0), then
-    /// fabric → domain → AV (`FI_AV_MAP`) → TX/RX CQs → TX/RX counters
-    /// → `fi_endpoint` + binds + enable (libfabric-rs's
-    /// `endpoint_cntr` performs the mandatory bind-before-enable
-    /// lifecycle).
+    /// Bring up the endpoint stack with the environment's configuration
+    /// ([`FiConfig::from_env`]; see [`FiTransport::with_config`]).
     fn new(estimated_num_eps: usize) -> Result<Self> {
-        // The default provider selection: standard libfabric
-        // environment override semantics — an explicit FI_PROVIDER
-        // always wins; only an unset one gets the probed default.
-        if std::env::var_os("FI_PROVIDER").is_none() {
-            // SAFETY: this runs during `init`, before any user
-            // thread exists under the crate's SHMEM_THREAD_SINGLE
-            // contract (all library interaction is on ONE thread per
-            // PE, externally serialized by the caller); no concurrent
-            // getenv can race this set.
-            unsafe { std::env::set_var("FI_PROVIDER", DEFAULT_PROVIDER) };
-        }
-
-        let hints = FI_MSG | FI_TAGGED | FI_RMA | FI_ATOMICS;
-        let list = match FabricInfo::get_with_caps(hints) {
-            Ok(list) => list,
-            Err(_) => {
-                return Err(Error::Internal(
-                    "no libfabric provider matches the RMA + atomics capability hint \
-                     (check FI_PROVIDER and the FI_PREFIX/LD_LIBRARY_PATH setup)",
-                ));
-            }
-        };
-        let info = list.first();
-        // Fail loudly if the provider that answered the hint does not
-        // actually carry the caps the data-plane asserts on.
-        if info.caps() & (FI_RMA | FI_ATOMICS) != FI_RMA | FI_ATOMICS {
-            return Err(Error::Internal(
-                "the selected libfabric provider does not carry FI_RMA | FI_ATOMICS",
-            ));
-        }
-
-        let fabric = Fabric::new(&info).map_err(Error::from)?;
-        // The fabric is a process-lifetime object: it is never
-        // `fi_close`d, because the domain opened on it (leaked below)
-        // is never closed either, and closing a fabric with a live
-        // domain is not a valid libfabric sequence. Leaking it here
-        // (Box::leak) keeps it alive for the process lifetime AND
-        // hands out the `&'static Fabric` the domain constructor
-        // borrows — no transmute and no destructor, the same
-        // process-lifetime decision the crate's leaked-snapshot
-        // teardown makes everywhere else.
-        let fabric: &'static Fabric = Box::leak(Box::new(fabric));
-        let domain = Domain::new(fabric, &info).map_err(Error::from)?;
-        // Leaking the boxed domain hands out the `&'static
-        // Domain<'static>` every constructor below requires (the AV,
-        // both CQs, both counters, the endpoint, every heap `Mr`) —
-        // all of them then carry 'static NATURALLY, with no domain
-        // transmute at all. The one transmute left in this backend is
-        // the endpoint's, justified below.
-        let domain: &'static Domain<'static> = Box::leak(Box::new(domain));
-
-        let av = Av::new(domain, &AvAttr::new()).map_err(Error::from)?;
-        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let tx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
-        let rx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
-        let ep = domain
-            .endpoint_cntr(&info, &av, &tx_cq, &rx_cq, &tx_cntr, &rx_cntr)
-            .map_err(Error::from)?;
-        // SAFETY: the second (and last) transmute in this backend. The
-        // endpoint's `av`/`cq`/`cntr` lifetime parameters are
-        // `PhantomData` over the borrows the constructor took of the
-        // LOCAL `av`/`tx_cq`/`rx_cq`/`tx_cntr`/`rx_cntr` values — which
-        // are all moved into the struct being constructed, in fields
-        // declared AFTER `ep` (so they close after it: endpoint first,
-        // then counters, then the shared CQ state, then the AV — the
-        // drop-order rule the struct docs state).
-        // The extended borrows can therefore never outlive their
-        // referents, exactly the justification the domain transmute
-        // above carries; all uses are on the PE's single owning thread
-        // under the SHMEM_THREAD_SINGLE contract.
-        let ep: Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static> =
-            unsafe { std::mem::transmute(ep) };
-        let name = ep.getname().map_err(Error::from)?;
-        if name.is_empty() {
-            return Err(Error::Internal("fi_getname returned an empty address"));
-        }
-        let _ = estimated_num_eps; // the AV sizes itself under FI_AV_MAP
-
-        // The shared progress state is master-thread-only by the
-        // single-thread contract (see the module docs): the `Arc`
-        // exists for co-ownership with the nb op handles on this PE's
-        // ONE thread, never for cross-thread sharing — the same
-        // `arc_with_non_send_sync` justification `crate::init` carries.
-        #[allow(clippy::arc_with_non_send_sync)]
-        let shared = Arc::new(FiInner {
-            tx_cq,
-            rx_cq,
-            inbox: RefCell::new(Vec::new()),
-            unattributed_errors: Cell::new(0),
-            completed: Cell::new(0),
-        });
-        Ok(Self {
-            ep,
-            tx_cntr,
-            rx_cntr,
-            shared,
-            av,
-            domain,
-            name,
-            heap: RefCell::new(None),
-            packed: std::cell::OnceCell::new(),
-            posted: Cell::new(0),
-            outstanding: Arc::new(OutstandingRequests::default()),
-            capabilities: TransportCapabilities {
-                rma: true,
-                loopback: true,
-            },
-        })
+        Self::with_config(estimated_num_eps, FiConfig::from_env()?)
     }
 
     /// The self-contained bootstrap blob: `fi_getname` bytes plus the
@@ -891,10 +1602,17 @@ impl Transport for FiTransport {
         if fi_addr == libfabric_rs::FI_ADDR_UNSPEC {
             return Err(Error::Internal("fi_av_insert rejected the peer address"));
         }
+        // The read-fence tables (init time only; see `fence_peers`).
+        let mut fence_peers = self.fence_peers.borrow_mut();
+        let index = u32::try_from(fence_peers.len())
+            .map_err(|_| Error::Internal("too many libfabric peer endpoints"))?;
+        fence_peers.push(FencePeer { fi_addr, key });
+        self.dirty.borrow_mut().push(0);
         Ok(FiPeerEndpoint {
             fi_addr,
             key,
             data_key,
+            index,
             heap_base,
         })
     }
@@ -966,12 +1684,24 @@ impl Transport for FiTransport {
         }
         let base = region.base() as u64;
         *self.heap.borrow_mut() = Some(HeapRecord { key, base });
-        Ok(FiHeap {
+        let heap = FiHeap {
             mr,
             region,
             local_base: base,
             key,
-        })
+        };
+        if self.auto_progress.get() == AutoProgress::Pending {
+            // OPENSHMEM_RS_FI_PROGRESS=auto: prove the grant before any
+            // peer relies on it (module docs, *Progress*). On failure the
+            // heap drops here (its MR closes, its region unmaps).
+            let took = self.verify_auto_progress(base as *mut u8)?;
+            self.auto_progress.set(AutoProgress::Verified);
+            crate::env::debug(format_args!(
+                "init: FI_PROGRESS_AUTO verified: the loopback self-test write landed in \
+                 {took:?} with no libfabric call"
+            ));
+        }
+        Ok(heap)
     }
 
     /// Register the executable's data segment in place with the job-wide
@@ -1045,6 +1775,7 @@ impl Transport for FiTransport {
                 ctx,
             )?
         };
+        self.mark_dirty(peer, DIRTY_RMA);
         let outcome = self.wait_ctx(ctx);
         // SAFETY: `ctx` was created by `new_ctx` above and is claimed
         // (or failed) — exactly one reclaim.
@@ -1108,6 +1839,7 @@ impl Transport for FiTransport {
                 ctx,
             )?;
         }
+        self.mark_dirty(peer, DIRTY_RMA);
         Ok(FiPutOp {
             shared: Arc::clone(&self.shared),
             ctx,
@@ -1176,8 +1908,10 @@ impl Transport for FiTransport {
                         .write(data, peer.fi_addr, remote, key, std::ptr::null_mut())
                 },
                 std::ptr::null_mut(),
-            )
+            )?;
         }
+        self.mark_dirty(peer, DIRTY_RMA);
+        Ok(())
     }
 
     /// Handle-less get: `fi_read` straight into the caller's buffer with
@@ -1214,29 +1948,33 @@ impl Transport for FiTransport {
         }
     }
 
-    /// Complete every outstanding operation: wait the CQ drain count
-    /// out to the posted count (see [`Self::wait_posted`]). The
-    /// endpoint list is unused — the drain covers the one endpoint
-    /// every op went out on.
+    /// Complete every outstanding operation REMOTELY
+    /// ([`Self::complete_remote`]: the drain-count wait, which is remote
+    /// under `FI_DELIVERY_COMPLETE`, plus the read fence in the fallback
+    /// mode). The endpoint list is unused: the drain covers the one
+    /// endpoint every op went out on, and the dirty list names the peers.
     fn quiet(&self, _eps: &[&Self::Ep]) -> Result<()> {
-        self.wait_posted()
+        self.complete_remote()
     }
 
-    /// Complete outstanding operations for one PE. The shared counter
-    /// cannot be scoped per peer, so this waits a SUPERSET (all
-    /// posted transmits) — stricter than the scoped contract, and the
-    /// honest statement of the young path's mechanism (see the module
-    /// docs).
+    /// Complete outstanding operations for one PE. The drain count
+    /// cannot be scoped per peer, so this waits a SUPERSET (all posted
+    /// transmits, every dirty peer): stricter than the scoped contract
+    /// (see the module docs).
     fn quiet_ep(&self, _peer: &Self::Ep) -> Result<()> {
-        self.wait_posted()
+        self.complete_remote()
     }
 
-    /// Order operations issued before this call before operations
-    /// issued afterward. Implemented as the origin-side completion
-    /// wait (stronger than ordering, and the honest mapping of
-    /// libfabric's no-worker-fence reality; see the module docs).
+    /// Order operations issued before this call before operations issued
+    /// afterward, by completing them remotely ([`Self::complete_remote`]).
+    /// Under `FI_DELIVERY_COMPLETE` that is the drain-count wait (each
+    /// earlier operation is delivered before this returns). Under the
+    /// read fence it is the full quiet: no granted ordering bit orders an
+    /// RMA write before a later AMO or the reverse, so waiting for local
+    /// completion would not order them. Both are stronger than the
+    /// ordering-only contract.
     fn fence(&self) -> Result<()> {
-        self.wait_posted()
+        self.complete_remote()
     }
 
     /// Strict AMO: `fi_atomic` + per-op correlation wait — the
@@ -1287,6 +2025,9 @@ impl Transport for FiTransport {
         };
         // SAFETY: one reclaim of the live ctx.
         unsafe { Self::drop_ctx(ctx) };
+        // A non-fetching AMO's completion is local by contract: the read
+        // fence must cover it (a no-op mark under delivery complete).
+        self.mark_dirty(peer, DIRTY_AMO);
         outcome
     }
 
@@ -1353,6 +2094,7 @@ impl Transport for FiTransport {
             }
         };
         posted?;
+        self.mark_dirty(peer, DIRTY_AMO);
         self.shared.drive_progress()
     }
 
@@ -1499,8 +2241,9 @@ impl Transport for FiTransport {
     }
 
     /// Pre-teardown at `finalize`: complete every outstanding
-    /// operation (the implicit quiet — the counter wait covers every
-    /// posted write/AMO, error-surfaced) and retire the peer records.
+    /// operation (the implicit quiet, [`Self::complete_remote`], which
+    /// covers every posted write/AMO, error-surfaced) and retire the peer
+    /// records.
     ///
     /// libfabric has nothing to close per peer (the peer record is
     /// plain data; the ONE endpoint belongs to the transport, which
@@ -1513,7 +2256,7 @@ impl Transport for FiTransport {
     /// that is the documented gap (no graceful per-peer disconnect
     /// exists to sequence yet).
     fn close_peers(&self, peers: Vec<Self::Ep>) {
-        if let Err(error) = self.wait_posted() {
+        if let Err(error) = self.complete_remote() {
             eprintln!("openshmem: libfabric teardown completion failed: {error:?}");
         }
         drop(peers);
@@ -2095,5 +2838,528 @@ mod tests {
             .map(|slot| unsafe { std::ptr::read_volatile(slot) })
             .collect();
         assert!(back == values, "nbi gets did not read the values back");
+    }
+
+    // ---- #59: remote-completion quiet, the counter binds, progress ----
+
+    /// An explicit configuration (the tests never touch the process
+    /// environment: libtest runs them on several threads).
+    fn config(progress: DataProgress, quiet: QuietRequest) -> FiConfig {
+        FiConfig {
+            progress,
+            quiet,
+            thread_safe: cfg!(feature = "progress-thread"),
+        }
+    }
+
+    /// [`loopback`] over an explicit configuration; `Err` = the heap
+    /// registration (where the `auto` self-test runs) failed.
+    fn loopback_with(config: FiConfig, heap_size: usize) -> Result<Loopback> {
+        let transport = FiTransport::with_config(1, config)?;
+        let heap = transport.register_heap(
+            heap_size,
+            AllocMode::Private,
+            crate::symheap::base_alignment_for(heap_size),
+        )?;
+        let blob = transport.packed_address()?.to_vec();
+        let descriptor = heap.packed_descriptor().to_vec();
+        let base = heap.local_base();
+        let peer = transport.create_endpoint(&blob, &descriptor, base, None)?;
+        Ok(Loopback {
+            transport,
+            heap,
+            peer,
+        })
+    }
+
+    /// True when the negotiation ran on the probed default provider (the
+    /// grant-dependent assertions below are about `tcp;ofi_rxm`; an
+    /// explicit `FI_PROVIDER` elsewhere skips them loudly).
+    fn on_rxm(transport: &FiTransport) -> bool {
+        let rxm = transport.provider() == DEFAULT_PROVIDER;
+        if !rxm {
+            eprintln!(
+                "SKIP: grant assertions are for {DEFAULT_PROVIDER}, this run negotiated {}",
+                transport.provider()
+            );
+        }
+        rxm
+    }
+
+    /// `OPENSHMEM_RS_FI_PROGRESS` / `OPENSHMEM_RS_FI_QUIET` parsing: unset
+    /// and empty mean the defaults (manual; DC-else-fence), values are
+    /// trimmed and case-insensitive, and anything else is a usage error
+    /// naming the variable (a typo must not select the default).
+    #[test]
+    fn fi_config_parses_the_environment_values() {
+        let progress = |v: Option<&str>| FiConfig::parse(v, None).map(|c| c.progress);
+        let quiet = |v: Option<&str>| FiConfig::parse(None, v).map(|c| c.quiet);
+        for v in [None, Some(""), Some("manual"), Some(" Manual\n")] {
+            assert_eq!(progress(v).expect("parse"), DataProgress::Manual, "{v:?}");
+        }
+        for v in ["auto", "AUTO", " auto "] {
+            assert_eq!(progress(Some(v)).expect("parse"), DataProgress::Auto, "{v}");
+        }
+        for v in ["on", "1", "automatic", "thread", "manual,auto"] {
+            assert!(
+                matches!(progress(Some(v)), Err(Error::Usage(m)) if m.contains(ENV_FI_PROGRESS)),
+                "{v} must be refused"
+            );
+        }
+        for v in [None, Some(""), Some("auto"), Some("AUTO")] {
+            assert_eq!(quiet(v).expect("parse"), QuietRequest::Auto, "{v:?}");
+        }
+        assert_eq!(
+            quiet(Some(" read-fence ")).expect("parse"),
+            QuietRequest::ReadFence
+        );
+        for v in ["dc", "readfence", "fence", "none"] {
+            assert!(
+                matches!(quiet(Some(v)), Err(Error::Usage(m)) if m.contains(ENV_FI_QUIET)),
+                "{v} must be refused"
+            );
+        }
+        assert_eq!(
+            FiConfig::parse(None, None).expect("defaults").thread_safe,
+            cfg!(feature = "progress-thread")
+        );
+    }
+
+    /// The remote-completion decision from mocked grants: DC wins; else
+    /// the read fence needs ALL of `RMA_RAW|RMA_WAW|ATOMIC_RAW` on BOTH
+    /// sides; else an error that names what is missing.
+    #[test]
+    fn quiet_mode_selection_from_the_grants() {
+        // The tx/rx msg_order 1.22.0 rxm grants with FI_ATOMIC requested
+        // (probe Q1a).
+        let rxm = MsgOrder::RAS
+            | MsgOrder::WAS
+            | MsgOrder::SAS
+            | MsgOrder::RMA_RAR
+            | MsgOrder::RMA_RAW
+            | MsgOrder::RMA_WAW
+            | MsgOrder::ATOMIC_RAR
+            | MsgOrder::ATOMIC_RAW
+            | MsgOrder::ATOMIC_WAW;
+        assert_eq!(
+            select_quiet_mode(true, None),
+            Ok(QuietMode::DeliveryComplete)
+        );
+        assert_eq!(
+            select_quiet_mode(true, Some((rxm, rxm))),
+            Ok(QuietMode::DeliveryComplete)
+        );
+        assert_eq!(
+            select_quiet_mode(false, Some((rxm, rxm))),
+            Ok(QuietMode::ReadFence)
+        );
+        assert_eq!(
+            select_quiet_mode(false, Some((FENCE_ORDER, FENCE_ORDER))),
+            Ok(QuietMode::ReadFence)
+        );
+        let rma_only = MsgOrder::RMA_RAW | MsgOrder::RMA_WAW;
+        let generic = MsgOrder::RAW | MsgOrder::WAW | MsgOrder::RAR | MsgOrder::WAR;
+        for (tx, rx, case) in [
+            (rma_only, rma_only, "no ATOMIC_RAW"),
+            (generic, generic, "generic RAW|WAW only"),
+            (rxm, MsgOrder::NONE, "rx side missing"),
+            (MsgOrder::NONE, rxm, "tx side missing"),
+            (
+                MsgOrder::RMA_RAW | MsgOrder::ATOMIC_RAW,
+                rxm,
+                "no RMA_WAW on tx",
+            ),
+        ] {
+            let error = select_quiet_mode(false, Some((tx, rx)))
+                .expect_err(&format!("{case}: the read fence must be refused"));
+            assert!(error.contains("not granted"), "{case}: {error}");
+        }
+        let error = select_quiet_mode(false, None).expect_err("no fence record");
+        assert!(error.contains("refused"), "{error}");
+    }
+
+    /// The data-progress decision from mocked grants: `manual` never
+    /// verifies anything; `auto` needs a GRANTED `FI_PROGRESS_AUTO` (then
+    /// the self-test runs), and a refusal names the provider, the grant
+    /// and both remedies.
+    #[test]
+    fn progress_grant_decision() {
+        for granted in [Progress::Manual, Progress::Auto, Progress::Unspec] {
+            assert_eq!(
+                check_progress_grant(DataProgress::Manual, granted, "p"),
+                Ok(false)
+            );
+        }
+        assert_eq!(
+            check_progress_grant(DataProgress::Auto, Progress::Auto, "p"),
+            Ok(true)
+        );
+        for granted in [Progress::Manual, Progress::Unspec] {
+            let error = check_progress_grant(DataProgress::Auto, granted, "tcp;ofi_rxm")
+                .expect_err("auto without the grant");
+            assert!(error.contains("tcp;ofi_rxm"), "{error}");
+            assert!(error.contains("not FI_PROGRESS_AUTO"), "{error}");
+            assert!(
+                error.contains("unset OPENSHMEM_RS_FI_PROGRESS or use the progress-thread build"),
+                "{error}"
+            );
+        }
+    }
+
+    /// The self-test verdict: a landing time passes through, a miss is
+    /// the loud error the spec words (provider named, both remedies).
+    #[test]
+    fn auto_self_test_verdict_wording() {
+        let took = Duration::from_millis(12);
+        assert_eq!(auto_self_test_verdict(Some(took), "tcp"), Ok(took));
+        let error = auto_self_test_verdict(None, "tcp").expect_err("a miss fails");
+        assert!(
+            error.contains("provider tcp granted FI_PROGRESS_AUTO but did not progress"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unset OPENSHMEM_RS_FI_PROGRESS or use the progress-thread build"),
+            "{error}"
+        );
+    }
+
+    /// `spin_until` returns at once when the condition holds, and gives
+    /// up after (not before) the budget when it never does.
+    #[test]
+    fn spin_until_honours_the_budget() {
+        assert!(spin_until(|| true, Duration::from_millis(50)).is_some());
+        let budget = Duration::from_millis(5);
+        let start = Instant::now();
+        assert_eq!(spin_until(|| false, budget), None);
+        assert!(start.elapsed() >= budget);
+    }
+
+    /// The default negotiation on `tcp;ofi_rxm`: `FI_DELIVERY_COMPLETE`
+    /// granted (probe Q1a) and `FI_PROGRESS_MANUAL` (no `auto` request);
+    /// forcing the fallback selects the read fence, because rxm grants the
+    /// `RMA_*`/`ATOMIC_*` ordering classes.
+    #[test]
+    fn rxm_negotiates_delivery_complete_and_the_read_fence() {
+        let dc = FiTransport::with_config(1, config(DataProgress::Manual, QuietRequest::Auto))
+            .expect("libfabric stack");
+        if !on_rxm(&dc) {
+            return;
+        }
+        assert_eq!(dc.quiet_mode(), QuietMode::DeliveryComplete);
+        assert_eq!(dc.domain.data_progress(), Progress::Manual);
+        assert!(!dc.auto_progress_verified());
+        let fence =
+            FiTransport::with_config(1, config(DataProgress::Manual, QuietRequest::ReadFence))
+                .expect("libfabric stack");
+        assert_eq!(fence.quiet_mode(), QuietMode::ReadFence);
+    }
+
+    /// The counter bind fix (probe S7): the TX counter, bound
+    /// `FI_SEND | FI_WRITE | FI_READ`, counts EXACTLY the operations the
+    /// backend posted (puts, gets, strict/fetch/posted AMOs, nbi), so it
+    /// equals the posted count after `quiet`. Bound `FI_SEND` only (the
+    /// pre-#59 `endpoint_cntr`) it stays 0.
+    #[test]
+    fn tx_counter_counts_every_rma_and_amo() {
+        let lb = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
+            .expect("loopback");
+        let t = &lb.transport;
+        let before = t.posted.get();
+        assert_eq!(t.tx_cntr.read(), before, "only counted posts so far");
+        t.put_blocking(&lb.peer, &[7; 64], SymAddr::heap(0))
+            .expect("put");
+        let mut buf = [0_u8; 64];
+        t.get_blocking(&lb.peer, &mut buf, SymAddr::heap(0))
+            .expect("get");
+        t.amo(&lb.peer, AmoOp::Add, AmoWidth::W64, 1, SymAddr::heap(64))
+            .expect("amo");
+        t.amo_fetch(
+            &lb.peer,
+            FetchAmoOp::Add,
+            AmoWidth::W64,
+            1,
+            SymAddr::heap(64),
+        )
+        .expect("fetch");
+        t.amo_cswap(&lb.peer, AmoWidth::W32, 0, 5, SymAddr::heap(72))
+            .expect("cswap");
+        for _ in 0..3 {
+            t.amo_post(
+                &lb.peer,
+                AmoPostOp::Add,
+                AmoWidth::W64,
+                1,
+                SymAddr::heap(80),
+            )
+            .expect("post");
+        }
+        let value = 9_u64;
+        // SAFETY: `value` outlives the quiet below.
+        unsafe {
+            t.put_nbi(
+                &lb.peer,
+                std::ptr::from_ref(&value).cast(),
+                8,
+                SymAddr::heap(88),
+            )
+        }
+        .expect("nbi");
+        t.quiet(&[&lb.peer]).expect("quiet");
+        let posted = t.posted.get();
+        assert_eq!(posted - before, 9, "nine operations posted");
+        assert_eq!(
+            t.tx_cntr.read(),
+            posted,
+            "the TX counter must count every RMA and AMO the endpoint initiated"
+        );
+    }
+
+    /// The read-fence quiet on the loopback peer (forced with
+    /// `OPENSHMEM_RS_FI_QUIET=read-fence`): a put marks the peer for an
+    /// RMA read, a posted AMO for an atomic read; `quiet` posts exactly
+    /// those two fence reads, clears the dirty set, and the data is in
+    /// place; a second `quiet` with nothing written posts nothing; `fence`
+    /// is the same full wait in this mode. Under delivery complete nothing
+    /// is ever marked.
+    #[test]
+    fn read_fence_quiet_fences_exactly_the_dirty_peers() {
+        let lb = loopback_with(
+            config(DataProgress::Manual, QuietRequest::ReadFence),
+            64 * 1024,
+        )
+        .expect("loopback");
+        let t = &lb.transport;
+        if !on_rxm(t) {
+            return;
+        }
+        assert_eq!(t.quiet_mode(), QuietMode::ReadFence);
+        let index = lb.peer.index as usize;
+        t.put_blocking(&lb.peer, &[0xA5; 32], SymAddr::heap(128))
+            .expect("put");
+        t.amo_post(
+            &lb.peer,
+            AmoPostOp::Add,
+            AmoWidth::W64,
+            3,
+            SymAddr::heap(256),
+        )
+        .expect("posted amo");
+        assert_eq!(*t.dirty_list.borrow(), vec![index as u32]);
+        assert_eq!(t.dirty.borrow()[index], DIRTY_RMA | DIRTY_AMO);
+        let before = t.posted.get();
+        t.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(
+            t.posted.get() - before,
+            2,
+            "one RMA read and one atomic read"
+        );
+        assert!(t.dirty_list.borrow().is_empty());
+        assert_eq!(t.dirty.borrow()[index], 0);
+        let base = lb.heap.local_base() as usize;
+        // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile((base + 128) as *const u8), 0xA5);
+            assert_eq!(std::ptr::read_volatile((base + 256) as *const u64), 3);
+        }
+        let before = t.posted.get();
+        t.quiet(&[&lb.peer]).expect("clean quiet");
+        assert_eq!(t.posted.get(), before, "nothing dirty, nothing fenced");
+        // A get or a fetching AMO needs no fence.
+        let mut buf = [0_u8; 8];
+        t.get_blocking(&lb.peer, &mut buf, SymAddr::heap(0))
+            .expect("get");
+        t.amo_fetch(
+            &lb.peer,
+            FetchAmoOp::Add,
+            AmoWidth::W64,
+            0,
+            SymAddr::heap(256),
+        )
+        .expect("fetch");
+        assert!(t.dirty_list.borrow().is_empty());
+        // fence = the full quiet here.
+        t.put_blocking(&lb.peer, &[1; 8], SymAddr::heap(512))
+            .expect("put");
+        let before = t.posted.get();
+        t.fence().expect("fence");
+        assert_eq!(t.posted.get() - before, 1, "fence posts the RMA read");
+
+        // Delivery complete marks nothing.
+        let dc = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
+            .expect("loopback");
+        dc.transport
+            .put_blocking(&dc.peer, &[1; 8], SymAddr::heap(0))
+            .expect("put");
+        assert!(dc.transport.dirty_list.borrow().is_empty());
+    }
+
+    /// `OPENSHMEM_RS_FI_PROGRESS=auto` on `tcp;ofi_rxm`: AUTO is granted
+    /// and the self-test proves it (rxm runs a provider thread), so heap
+    /// registration succeeds and records the verified grant.
+    #[test]
+    fn auto_progress_is_granted_and_verified_on_rxm() {
+        let lb = loopback_with(config(DataProgress::Auto, QuietRequest::Auto), 64 * 1024)
+            .expect("rxm grants and honours FI_PROGRESS_AUTO");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        assert_eq!(lb.transport.domain.data_progress(), Progress::Auto);
+        assert!(lb.transport.auto_progress_verified());
+        // SAFETY: the heap's first word; the self-test restored it to 0.
+        let word = unsafe { std::ptr::read_volatile(lb.heap.local_base() as *const u64) };
+        assert_eq!(word, 0, "the self-test leaves the heap zeroed");
+    }
+
+    /// The self-test has teeth on a provider that does NOT progress
+    /// without calls: run against the default MANUAL rxm domain, the
+    /// loopback write cannot land inside the window, and the check fails
+    /// with the loud error (the write still completes afterwards, with
+    /// progress, and the heap word is restored).
+    #[test]
+    fn auto_self_test_refuses_a_provider_that_does_not_progress() {
+        let lb = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
+            .expect("loopback");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        let base = lb.heap.local_base() as *mut u8;
+        match lb.transport.verify_auto_progress(base) {
+            Err(Error::Internal(message)) => {
+                assert!(
+                    message.contains("granted FI_PROGRESS_AUTO but did not progress"),
+                    "{message}"
+                );
+            }
+            other => panic!("a MANUAL provider must fail the self-test, got {other:?}"),
+        }
+        // SAFETY: the heap's first word.
+        assert_eq!(unsafe { std::ptr::read_volatile(base.cast::<u64>()) }, 0);
+    }
+
+    /// The self-test's observation window against a raw libfabric-rs
+    /// stack of `provider` with `progress` hinted and GRANTED: a loopback
+    /// write of the pattern into a registered word, then the window.
+    /// `None` = no such provider/grant here (the caller skips loudly).
+    fn raw_self_test_window(provider: &str, progress: Progress) -> Option<Option<Duration>> {
+        let hints = Hints::new()
+            .caps(FI_MSG | FI_RMA)
+            .provider(provider)
+            .data_progress(progress);
+        let list = FabricInfo::get_with_hints(&hints).ok()?;
+        let info = list
+            .iter()
+            .find(|i| i.provider() == provider && i.data_progress() == progress)?;
+        let fabric = Fabric::new(&info).expect("fi_fabric");
+        let domain = Domain::new(&fabric, &info).expect("fi_domain");
+        let av = Av::new(&domain, &AvAttr::new()).expect("av");
+        let tx = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged)).expect("tx cq");
+        let rx = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged)).expect("rx cq");
+        let ep = domain.endpoint(&info, &av, &tx, &rx).expect("endpoint");
+        let me = av
+            .insert(&ep.getname().expect("name"))
+            .expect("self address");
+        let target = Box::new(0_u64);
+        // SAFETY: the boxed word, alive (and registered) until the end.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const *target).cast::<u8>(), 8) };
+        let mr = domain
+            .mr_regattr(
+                bytes,
+                &MrAttr::new(
+                    MrAccess::READ
+                        | MrAccess::WRITE
+                        | MrAccess::REMOTE_READ
+                        | MrAccess::REMOTE_WRITE,
+                )
+                .requested_key(HEAP_MR_KEY),
+            )
+            .expect("mr");
+        let pattern = AUTO_SELF_TEST_PATTERN.to_ne_bytes();
+        loop {
+            // SAFETY: `pattern` and the target outlive the completion
+            // drained below; the address and key are this endpoint's own.
+            match unsafe { ep.write(&pattern, me, 0, mr.key(), std::ptr::null_mut()) } {
+                Ok(()) => break,
+                Err(error) if error.0 == -FI_EAGAIN => std::thread::yield_now(),
+                Err(error) => panic!("fi_write: {error}"),
+            }
+        }
+        // SAFETY: the registered boxed word.
+        let landed = unsafe { self_test_window(&raw const *target) };
+        // Drain the completion (with progress) before anything drops.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        'drain: loop {
+            for cq in [&tx, &rx] {
+                if let Ok(Some(_)) = cq.read_tagged() {
+                    break 'drain;
+                }
+            }
+            assert!(Instant::now() < deadline, "the write never completed");
+            std::thread::yield_now();
+        }
+        drop(mr);
+        Some(landed)
+    }
+
+    /// Why the self-test exists (probe S1): plain `tcp` RDM GRANTS
+    /// `FI_PROGRESS_AUTO` but never progresses without calls, so its
+    /// loopback write cannot land inside the window. The positive control
+    /// on `tcp;ofi_rxm` with AUTO lands (rxm's provider thread), and MANUAL
+    /// rxm does not: the window discriminates on real providers.
+    #[test]
+    fn self_test_window_discriminates_real_auto_from_a_granted_fake() {
+        match raw_self_test_window("tcp", Progress::Auto) {
+            Some(landed) => assert_eq!(
+                landed, None,
+                "plain tcp's granted AUTO landed the write without calls"
+            ),
+            None => eprintln!("SKIP: no plain tcp provider granting FI_PROGRESS_AUTO"),
+        }
+        match raw_self_test_window(DEFAULT_PROVIDER, Progress::Auto) {
+            Some(landed) => assert!(landed.is_some(), "rxm AUTO did not land the write"),
+            None => eprintln!("SKIP: no {DEFAULT_PROVIDER} AUTO grant"),
+        }
+        match raw_self_test_window(DEFAULT_PROVIDER, Progress::Manual) {
+            Some(landed) => assert_eq!(landed, None, "rxm MANUAL landed without calls"),
+            None => eprintln!("SKIP: no {DEFAULT_PROVIDER} MANUAL grant"),
+        }
+    }
+
+    /// The `progress-thread` build on libfabric: with the thread running
+    /// over the RX counter's `ProgressHandle`, a loopback write lands in
+    /// this PE's heap while THIS thread makes no libfabric call (the same
+    /// window the MANUAL control above fails). Then the thread stops and
+    /// the write's completion is drained by `quiet`.
+    #[cfg(feature = "progress-thread")]
+    #[test]
+    fn progress_thread_lands_a_write_without_owner_calls() {
+        let lb = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
+            .expect("loopback");
+        let source = lb
+            .transport
+            .progress_source()
+            .expect("FI_THREAD_SAFE grant")
+            .expect("manual progress: the thread is needed");
+        let mut thread = crate::progress::ProgressThread::spawn(source, Duration::from_micros(100))
+            .expect("spawn");
+        let pattern = AUTO_SELF_TEST_PATTERN;
+        // SAFETY: `pattern` outlives the quiet below.
+        unsafe {
+            lb.transport.put_nbi(
+                &lb.peer,
+                std::ptr::from_ref(&pattern).cast(),
+                8,
+                SymAddr::heap(4096),
+            )
+        }
+        .expect("post");
+        let word = (lb.heap.local_base() as usize + 4096) as *const u64;
+        // SAFETY: inside the live heap.
+        let landed = unsafe { self_test_window(word) };
+        thread.stop();
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        assert!(
+            landed.is_some(),
+            "the progress thread did not land the write within {AUTO_SELF_TEST_BUDGET:?}"
+        );
     }
 }

@@ -86,10 +86,20 @@
 //! one-sided offload (UCX sm/cma, rc/dc) the default build meets that. On
 //! a transport **without** offload (UCX `tcp`, libfabric `tcp;ofi_rxm`)
 //! **the default build does not conform**: a compute-bound target serves
-//! nothing until its next library call. The opt-in `progress-thread`
-//! feature (UCX only, NOT the default) adds a per-PE background progress
-//! thread that closes this gap, at the cost described in the lock
-//! inventory below.
+//! nothing until its next library call. Two opt-ins close this gap:
+//!
+//! - the `progress-thread` feature (NOT the default, either transport)
+//!   adds a per-PE background progress thread, at the cost described in
+//!   the lock inventory below;
+//! - on libfabric, `OPENSHMEM_RS_FI_PROGRESS=auto` asks the provider for
+//!   `FI_PROGRESS_AUTO` and keeps it only if an init self-test proves the
+//!   provider really progresses without calls (see
+//!   `transport::libfabric`).
+//!
+//! On libfabric, `quiet` is remote completion in every build
+//! (`FI_DELIVERY_COMPLETE`, or a read-fence fallback; init fails when the
+//! provider offers neither), so a `quiet` towards a compute-bound target
+//! without either opt-in waits for that target's next library call.
 //!
 //! ## Lock inventory (post-init)
 //!
@@ -103,12 +113,17 @@
 //! are `ucp_atomic_post` calls with no shared state of their own, while
 //! the nb-request teardown ledger is a lock-free atomic counter.
 //!
-//! **Under the opt-in `progress-thread` feature** the worker runs
+//! **Under the opt-in `progress-thread` feature** the UCX worker runs
 //! `ThreadMode::Serialized` behind ucx-rs's `MtWorker` mutex instead: every
 //! RMA/AMO/quiet takes that one lock, and so does the crate's progress
-//! thread every `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs. The application
-//! threading contract below is unchanged in that build; the progress thread
-//! is internal and touches only the worker.
+//! thread every `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs. The libfabric
+//! backend takes NO crate lock in that build: its progress thread only
+//! reads a counter through libfabric-rs's `ProgressHandle`, which exists
+//! only under a granted `FI_THREAD_SAFE` domain, so the provider
+//! serializes that read against the application thread's calls itself.
+//! The application threading contract below is unchanged in that build;
+//! the progress thread is internal and touches only the worker (UCX) or
+//! the counter (libfabric).
 //!
 //! ## Threading contract (SHMEM_THREAD_SINGLE semantics)
 //!
@@ -162,14 +177,6 @@ compile_error!(
     "the `collectives` feature requires the `ucx` transport: UCC 1.9 drives \
      a UCX worker through its tl/ucp component and has no libfabric \
      component — build with the default `ucx` feature to use collectives"
-);
-
-#[cfg(all(feature = "progress-thread", feature = "libfabric"))]
-compile_error!(
-    "the `progress-thread` feature is not supported on the `libfabric` \
-     transport yet: libfabric-rs exposes no FI_THREAD_SAFE threading hint \
-     or Send progress handle to drive a background thread with — build the \
-     progress thread with the default `ucx` transport"
 );
 
 pub mod addr;

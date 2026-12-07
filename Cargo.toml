@@ -40,9 +40,11 @@ libc = "0.2"
 # OPTIONAL since the compile-time transport option: the UCX backend is
 # gated behind the `ucx` feature (the default).
 ucx-sys = { path = "../ucx-rs", optional = true }
-# The libfabric backend's binding crate: libfabric-rs main (494cca0,
-# PR #7 merged) carries the 32-bit + bitwise AMO surfaces the backend
-# maps the SHMEM operations onto (`AtomicOp::Band/Bor/Bxor`,
+# The libfabric backend's binding crate: libfabric-rs main. The backend
+# needs at least 856f36e (PR #12: `Hints`, the granted-attribute
+# accessors, `ProgressHandle` and `CntrBind`, used by #59's
+# remote-completion quiet and progress thread); 494cca0 (PR #7) added
+# the 32-bit + bitwise AMO surfaces (`AtomicOp::Band/Bor/Bxor`,
 # `FetchAtomicOp`, 32-bit `AtomicElem` impls). A git dependency
 # resolves the crate's own `fi-sys` path member inside the checkout,
 # so no sibling clone is needed; a branch pin on a moving default is
@@ -74,9 +76,10 @@ device = []
 # computes without calling the library gives its peers no progress, which
 # OpenSHMEM 1.3 §Execution Model "Progress of OpenSHMEM Operations" does
 # not allow; this feature closes that gap with a background thread at the
-# cost of one worker mutex per operation. UCX transport only for now
-# (src/lib.rs raises a compile_error! with libfabric). Offload transports
-# (UCX sm/cma, rc/dc; libfabric CXI/verbs) conform without it.
+# cost of one worker mutex per operation on UCX (on libfabric it drives a
+# libfabric-rs `ProgressHandle` under a granted FI_THREAD_SAFE domain and
+# adds no crate lock, #59). Offload transports (UCX sm/cma, rc/dc;
+# libfabric CXI/verbs) conform without it.
 progress-thread = []
 
 [dev-dependencies]

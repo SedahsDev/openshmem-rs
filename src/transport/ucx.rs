@@ -244,6 +244,16 @@ impl UcxTransport {
         self.worker.progress_handle()
     }
 
+    /// What `init` hands the progress thread: always the worker clone
+    /// (`Some`; UCX has no provider-side progress that would make the
+    /// thread redundant). The libfabric backend has the same method.
+    #[cfg(feature = "progress-thread")]
+    pub(crate) fn progress_source(
+        &self,
+    ) -> crate::error::Result<Option<ucx_sys::worker::MtWorker>> {
+        Ok(Some(self.progress_handle()))
+    }
+
     /// Create an endpoint addressed to this worker, useful for PE-0 loopback.
     pub fn loopback_endpoint(&self) -> std::result::Result<ep::Ep, Error> {
         if !self.capabilities.loopback {
