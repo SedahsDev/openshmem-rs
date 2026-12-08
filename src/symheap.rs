@@ -68,10 +68,26 @@ pub const SYMMETRIC_SIZE_ENV: &str = "SMA_SYMMETRIC_SIZE";
 pub const SYMMETRIC_SIZE_ALIAS_ENV: &str = "SHMEM_SYMMETRIC_SIZE";
 
 /// The largest accepted heap-size value: the largest multiple of
-/// [`HEAP_ALIGNMENT`] that is at most `isize::MAX`, the largest
-/// allocation Rust can describe (a private heap is one `Vec`). A larger
-/// value is reported as an overflow of the variable, not truncated.
-pub const MAX_SYMMETRIC_SIZE: usize = (isize::MAX as usize) & !(HEAP_ALIGNMENT - 1);
+/// [`HEAP_ALIGNMENT`] that leaves room, below `isize::MAX` (the largest
+/// allocation Rust can describe; a private heap is one mapping that a
+/// slice spans), for the library's internal block of up to
+/// [`MAX_INTERNAL_RESERVE`] bytes that [`crate::init::init`] registers
+/// right past the user capacity (#94: before, this was `isize::MAX`
+/// rounded down, and that value failed every init with "symmetric heap
+/// size overflow" because capacity + reserve overflowed). A larger value
+/// is reported as an overflow of the variable, not truncated. A value
+/// that is accepted can still be more than the host can map; that fails
+/// at heap registration (see `SMA_SYMMETRIC_SIZE` in the C API README).
+pub const MAX_SYMMETRIC_SIZE: usize =
+    ((isize::MAX as usize) - MAX_INTERNAL_RESERVE) & !(HEAP_ALIGNMENT - 1);
+
+/// The most internal-state bytes [`SymHeap::with_reserve`] registers past
+/// the user capacity: 16 TiB, above the native barrier and collective
+/// block for a job of `u32::MAX` PEs (PMIx ranks are 32-bit): 1048 bytes
+/// per PE, just under 4.1 TiB in all (pinned by a unit test in
+/// `crate::symheap`). Reserving this much headroom below `isize::MAX` is
+/// what lets [`MAX_SYMMETRIC_SIZE`] be a value init can actually use.
+pub(crate) const MAX_INTERNAL_RESERVE: usize = 1 << 44;
 
 /// The heap's 16-byte allocation alignment: `shmem_malloc` must return
 /// memory "suitably aligned for any use" (1.3 `shmem_malloc`), i.e.
@@ -551,6 +567,53 @@ impl PeerRkeys {
     }
 }
 
+/// The byte geometry of a heap of `size` requested bytes plus `reserve`
+/// internal bytes ([`heap_geometry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeapGeometry {
+    /// The user-visible capacity: `size` rounded up to [`HEAP_ALIGNMENT`].
+    pub(crate) capacity: usize,
+    /// The internal reserve rounded up to [`HEAP_ALIGNMENT`].
+    pub(crate) reserved: usize,
+    /// `capacity + reserved`: what the backend registers.
+    pub(crate) registered: usize,
+}
+
+/// The geometry [`SymHeap::with_reserve`] registers, or the error it
+/// reports, before any backend call.
+///
+/// A `size` below [`HEAP_ALIGNMENT`] is "too small"; one above
+/// [`MAX_SYMMETRIC_SIZE`] is an overflow (the parser never produces one).
+/// A `reserve` above [`MAX_INTERNAL_RESERVE`] is [`Error::Internal`]: the
+/// headroom between [`MAX_SYMMETRIC_SIZE`] and `isize::MAX` is sized for
+/// the largest internal block init can ask for, so every capacity the
+/// size variables accept plus every reserve init asks for fits in
+/// `isize::MAX` (#94).
+pub(crate) fn heap_geometry(size: usize, reserve: usize) -> Result<HeapGeometry> {
+    if size < HEAP_ALIGNMENT {
+        return Err(Error::Usage("symmetric heap is too small"));
+    }
+    if size > MAX_SYMMETRIC_SIZE {
+        return Err(Error::Usage("symmetric heap size overflow"));
+    }
+    if reserve > MAX_INTERNAL_RESERVE {
+        return Err(Error::Internal(
+            "the library's internal symmetric block exceeds its reserved headroom",
+        ));
+    }
+    // Neither rounding can overflow: both values are bounded above, far
+    // below usize::MAX.
+    let capacity = size.next_multiple_of(HEAP_ALIGNMENT);
+    let reserved = reserve.next_multiple_of(HEAP_ALIGNMENT);
+    let registered = capacity + reserved;
+    debug_assert!(registered <= isize::MAX as usize);
+    Ok(HeapGeometry {
+        capacity,
+        reserved,
+        registered,
+    })
+}
+
 /// A contiguous backend-registered symmetric heap and its free-list
 /// allocator.
 ///
@@ -563,8 +626,10 @@ pub struct SymHeap {
     /// before the allocator metadata becomes meaningless (the backend
     /// segment owns the backing region).
     segment: <Backend as Transport>::Heap,
-    /// Registered capacity in bytes (identical on every PE; published and
-    /// validated by the bootstrap exchange).
+    /// User-visible capacity in bytes: what the allocator hands out
+    /// (identical on every PE; published and validated by the bootstrap
+    /// exchange). The backend registers [`Self::reserved`] more bytes past
+    /// it for library-internal state.
     capacity: usize,
     /// How the backing memory was obtained and registered.
     alloc_mode: AllocMode,
@@ -678,23 +743,11 @@ impl SymHeap {
         mode: AllocMode,
         reserve: usize,
     ) -> Result<Self> {
-        if size < HEAP_ALIGNMENT {
-            return Err(Error::Usage("symmetric heap is too small"));
-        }
-        let units = size
-            .checked_add(HEAP_ALIGNMENT - 1)
-            .ok_or(Error::Usage("symmetric heap size overflow"))?
-            / HEAP_ALIGNMENT;
-        let capacity = units
-            .checked_mul(HEAP_ALIGNMENT)
-            .ok_or(Error::Usage("symmetric heap size overflow"))?;
-        let reserved = reserve
-            .checked_next_multiple_of(HEAP_ALIGNMENT)
-            .ok_or(Error::Usage("symmetric heap size overflow"))?;
-        let registered = capacity
-            .checked_add(reserved)
-            .filter(|&registered| registered <= MAX_SYMMETRIC_SIZE)
-            .ok_or(Error::Usage("symmetric heap size overflow"))?;
+        let HeapGeometry {
+            capacity,
+            reserved,
+            registered,
+        } = heap_geometry(size, reserve)?;
         let base_alignment = base_alignment_for(capacity);
         let segment = transport.register_heap(registered, mode, base_alignment)?;
         if segment.local_base() % base_alignment as u64 != 0 {
@@ -990,8 +1043,10 @@ impl SymHeap {
     pub fn packed_rkey(&self) -> &[u8] {
         self.segment.packed_descriptor()
     }
-    /// The registered capacity in bytes (the requested size rounded up to the
-    /// 16-byte [`HEAP_ALIGNMENT`]), identical on every PE.
+    /// The user-visible capacity in bytes (the requested size rounded up
+    /// to the 16-byte [`HEAP_ALIGNMENT`]), identical on every PE: the bytes
+    /// the allocator can hand out. The backend registration is larger by
+    /// the internal reserve ([`Self::with_reserve`]), which this excludes.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -1068,11 +1123,14 @@ pub fn heap_base() -> Result<u64> {
     crate::init::with_hot(|hot| Ok(hot.heap_base))
 }
 
-/// Return the registered symmetric heap capacity in bytes.
+/// Return the user-visible symmetric heap capacity in bytes
+/// ([`SymHeap::capacity`]: what the allocator can hand out, excluding the
+/// library's internal block registered past it).
 ///
 /// Snapshot read (immutable heap geometry): no lifecycle lock. Together
 /// with [`heap_base`] this bounds the address range a symmetric heap
-/// pointer may fall in.
+/// pointer may fall in, and it is the bound every [`crate::rma`] routine
+/// applies to a raw heap offset.
 pub fn heap_capacity() -> Result<usize> {
     crate::init::with_hot(|hot| Ok(hot.heap_capacity))
 }
@@ -1251,6 +1309,52 @@ mod tests {
             );
         }
         assert_eq!(MAX_SYMMETRIC_SIZE % HEAP_ALIGNMENT, 0);
+    }
+
+    /// #94: `SMA_SYMMETRIC_SIZE == MAX_SYMMETRIC_SIZE` used to fail every
+    /// init with "symmetric heap size overflow" (capacity + the internal
+    /// block overflowed the bound). Now the largest value the parser
+    /// accepts plus the internal block of the largest job (`u32::MAX`
+    /// PEs) has a geometry, and both sides of each bound are pinned.
+    #[test]
+    fn max_symmetric_size_leaves_room_for_the_internal_block() {
+        let largest_job = crate::barrier::SyncState::block_bytes(u32::MAX as usize)
+            .expect("block size of the largest job");
+        assert!(
+            largest_job <= MAX_INTERNAL_RESERVE,
+            "{largest_job} > {MAX_INTERNAL_RESERVE}"
+        );
+        let max = parse_symmetric_size(&MAX_SYMMETRIC_SIZE.to_string()).expect("largest value");
+        for n_pes in [1, 2, 4096, u32::MAX as usize] {
+            let reserve = crate::barrier::SyncState::block_bytes(n_pes).unwrap();
+            let geometry = heap_geometry(max, reserve)
+                .unwrap_or_else(|error| panic!("MAX + the np{n_pes} block: {error:?}"));
+            assert_eq!(geometry.capacity, MAX_SYMMETRIC_SIZE);
+            assert_eq!(geometry.reserved, reserve.next_multiple_of(HEAP_ALIGNMENT));
+            assert!(geometry.registered <= isize::MAX as usize);
+        }
+        let usage = |result: Result<HeapGeometry>| matches!(result, Err(Error::Usage(_)));
+        assert!(
+            usage(heap_geometry(MAX_SYMMETRIC_SIZE + 1, 0)),
+            "one past MAX"
+        );
+        assert!(
+            usage(heap_geometry(HEAP_ALIGNMENT - 1, 0)),
+            "below one unit"
+        );
+        assert!(heap_geometry(MAX_SYMMETRIC_SIZE - 1, MAX_INTERNAL_RESERVE).is_ok());
+        assert!(matches!(
+            heap_geometry(HEAP_ALIGNMENT, MAX_INTERNAL_RESERVE + 1),
+            Err(Error::Internal(_))
+        ));
+        assert_eq!(
+            heap_geometry(17, 1).unwrap(),
+            HeapGeometry {
+                capacity: 32,
+                reserved: 16,
+                registered: 48
+            }
+        );
     }
 
     #[test]
@@ -1455,7 +1559,7 @@ mod tests {
             heap.local_ptr(SymPtr(heap.local_base() as usize - HEAP_ALIGNMENT)),
             Err(Error::Usage(_))
         ));
-        // Past the end of the registered capacity.
+        // Past the end of the user capacity.
         assert!(matches!(
             heap.local_ptr(SymPtr(heap.local_base() as usize + heap.capacity())),
             Err(Error::Usage(_))

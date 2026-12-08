@@ -64,14 +64,19 @@
 //! |---|---|---|
 //! | UCX sm, default private heap: `cma` zero-copy for every put size (one `process_vm_writev` per put) | `uct/sm/scopy/cma/cma_ep.c:125` → the kernel's `copy_user_generic`, which is `rep movsb` on FSRM CPUs (`arch/x86/include/asm/uaccess_64.h:126-129`) | **Not guaranteed.** A string move is not one of the single loads/stores the x86 atomicity rules cover. |
 //! | UCX sm, `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`: `sysv` short put up to 4434 B (no `process_vm_writev` for the heap puts) | `memcpy` into the mapped peer segment (`uct/sm/base/sm_ep.c:25`) | **Not guaranteed**: whatever store sequence libc's `memcpy` picks for the size. |
-//! | UCX `tcp` (a note, not a gate): `tcp` zero-copy put | `memcpy` / `recv` into the address inside the TARGET's progress (`uct/tcp/tcp_ep.c:1410`, `:1589`); one put may finish over several progress rounds (`uct_tcp_ep_put_rx_advance`, `:1375-1383`) | **No**: an update that is split across progress rounds can be observed between them. |
+//! | UCX `tcp` (a note, not a gate): `tcp` zero-copy put | `memcpy` / `recv` into the address inside the TARGET's progress (`uct/tcp/tcp_ep.c:1410-1412`, the `memcpy` of the bytes that arrived with the put header in `uct_tcp_ep_handle_put_req`, and `:1589-1590`, the `ucs_socket_recv_nb` of the rest in `uct_tcp_ep_progress_put_rx`); one put may finish over several progress rounds (`uct_tcp_ep_put_rx_advance`, `:1375-1398`) | **No**: an update that is split across progress rounds can be observed between them. |
 //! | UCX `rc`/`dc` | RDMA write by the HCA | Not on Beast (no HCA); not gated. |
+//! | libfabric `tcp;ofi_rxm` | the provider's receive path at the target | **Not measured**: the probe below was not run on libfabric. |
 //!
 //! Measured with `openshmem-c/tests-c/wait_tear_probe.c` (a free-running
-//! writer alternating two byte-disjoint patterns, a waiter that checks
-//! every value it observes): **0 torn values** for 2-, 4- and 8-byte ivars
-//! in 10^6 writes each on cma and on the sysv path, and in 2·10^5 writes
-//! each on tcp. That is evidence about this host, not a guarantee.
+//! writer alternating two byte-disjoint patterns; the waiter, after each
+//! wait returns, reads the ivar 64 more times and counts every value that
+//! is neither pattern nor the sentinel): **0 torn values** for 2-, 4- and
+//! 8-byte ivars in 10^6 writes each on cma and on the sysv path, and in
+//! 2·10^5 writes each on tcp. The probe samples AFTER the wait returns
+//! and does not record the value the wait itself returned on, so a torn
+//! value that woke the wait and was overwritten before the first sample
+//! would go unrecorded. That is evidence about this host, not a guarantee.
 //!
 //! What the implementation itself guarantees:
 //!

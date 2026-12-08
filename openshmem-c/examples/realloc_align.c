@@ -129,9 +129,11 @@ int main(void) {
     if ((unsigned char *) rec != first) {
         die("the record is not at the heap start");
     }
-    const char *anchor = (const char *) rec;
+    /* Offsets are computed on the integer values: subtracting pointers
+     * into different shmem_malloc objects is undefined behaviour in C. */
+    const uintptr_t anchor = (uintptr_t) rec;
     int k = 0;
-#define REC(p) (rec[k++] = (p) == NULL ? -1L : (long) ((const char *) (p) - anchor))
+#define REC(p) (rec[k++] = (p) == NULL ? -1L : (long) ((uintptr_t) (p) - anchor))
     rec[k++] = fresh;
     REC(above);
 

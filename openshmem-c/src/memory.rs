@@ -2,11 +2,15 @@
 //! `shmem_align` and their deprecated aliases (1.3 §shmem_malloc).
 //!
 //! Every routine here performs the implicit `shmem_barrier_all` before
-//! returning (§shmem_malloc: "Each of these routines call the
-//! shmem_barrier_all routine before returning"), through the same
-//! native engine `shmem_malloc` uses (`shmem::barrier::barrier_all`,
-//! #75). The barrier runs on every path — NULL results included — so
-//! every PE participates.
+//! returning, through the same native engine `shmem_malloc` uses
+//! (`shmem::barrier::barrier_all`, #75). For `shmem_realloc` that is
+//! §shmem_malloc's own rule ("The shmem_malloc, shmem_free, and
+//! shmem_realloc routines ... Each of these routines call the
+//! shmem_barrier_all routine before returning"). That sentence does not
+//! name `shmem_align`; `shmem_align` barriers too because #70 requires it
+//! ("malloc/free/realloc (and align) each call `shmem_barrier_all`").
+//! The barrier runs on every path — NULL results included — so every PE
+//! participates.
 //!
 //! NULL symmetry rests on the core allocator's determinism contract (see
 //! the `openshmem::symheap` module docs): given identical call sequences on
