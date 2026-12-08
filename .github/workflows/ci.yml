@@ -122,13 +122,23 @@ jobs:
         run: cargo test --doc
 
       # ── C API (openshmem-c, #52) ──
-      # The header is generated from the committed v1.3 inventory and
+      # The header is generated from the committed v1.3 surface (checked
+      # against the v1.4 inventory, spec/shmem14-api.json, #127) and
       # must be up to date; it may expose only spec names (#67) and must
       # compile header-only under C99, C11, C17 and C++11 with gcc and
-      # clang; the library's exports must match the inventory minus
-      # spec/expected-missing.txt exactly; and every example must compile
+      # clang; the library's exports must match the v1.4 inventory minus
+      # spec/expected-missing.txt exactly, with every v1.3 routine exported;
+      # and every example must compile
       # AND link through oshcc (DVM runs are a local gate — the runner
       # has no PMIx server).
+      # The extractor's spec re-derivation (tag v1.4) needs a spec clone
+      # and is a local gate (OPENSHMEM_SPEC_GIT); CI runs the parser and
+      # committed-inventory tests and does not fetch the spec.
+      - name: "C API: inventory and symbol-audit tool tests"
+        shell: bash -eo pipefail {0}
+        run: |
+          python3 openshmem-c/tools/test_extract_spec.py -v
+          python3 openshmem-c/tools/test_symbol_audit.py -v
       - name: "C API: shmem.h up to date"
         run: python3 openshmem-c/tools/gen_header.py --check
       # Language Bindings and Conformance: identifiers visible after
@@ -152,7 +162,7 @@ jobs:
         run: cargo clippy -p openshmem-c --all-targets -- -D warnings
       - name: "C API: build libopenshmem (release)"
         run: cargo build -p openshmem-c --release
-      - name: "C API: symbol audit vs the 1.3 inventory"
+      - name: "C API: symbol audit vs the 1.4 inventory and the 1.3 baseline"
         run: python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
       - name: "C API: long double ABI shims vs a C caller (#71)"
         run: openshmem-c/tools/longdouble_abi_check.sh
