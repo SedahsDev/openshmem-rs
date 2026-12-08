@@ -53,18 +53,30 @@ pub(crate) fn byte_count(routine: &str, nelems: usize, width: usize) -> usize {
     }
 }
 
-/// The `len`-byte `source` as a slice (empty without touching the pointer
-/// when `len == 0`).
+/// The `len`-byte `source` as a slice. A zero `len` touches no byte; it
+/// keeps a non-null `source` as the slice's address (an empty slice at
+/// that pointer) and uses `&[]` only for a null one.
+///
+/// The address matters even with no bytes: `collect` tests every
+/// member's `[source, + the largest member count)` against its `dest`, so
+/// a member that contributes zero elements must test the pointer the
+/// caller passed (the same symmetric `source` as everyone else) for the
+/// overlap rejection to be uniform (#94). Replacing it with `&[]`'s
+/// dangling address made that member pass the check while the
+/// contributors failed it.
 ///
 /// # Safety
 ///
 /// For `len > 0`, `source` must be valid for `len` byte reads for the
-/// duration of the call.
+/// duration of the call. For `len == 0` any pointer is accepted (Annex
+/// C): a non-null one is only used as an address, never read.
 pub(crate) unsafe fn source_bytes<'a>(source: *const c_void, len: usize) -> &'a [u8] {
-    if len == 0 {
+    if len == 0 && source.is_null() {
         &[]
     } else {
-        // SAFETY: caller contract above.
+        // SAFETY: caller contract above for `len > 0`; for `len == 0` the
+        // pointer is non-null and a `u8` slice needs no alignment, and a
+        // zero-length slice reads nothing.
         unsafe { std::slice::from_raw_parts(source.cast::<u8>(), len) }
     }
 }
@@ -242,3 +254,28 @@ concat_routine!(
     8,
     "§shmem_collect: as `shmem_fcollect32`, with 64-bit elements."
 );
+
+#[cfg(test)]
+mod tests {
+    use super::source_bytes;
+    use std::ffi::c_void;
+
+    /// #94: a zero-length `source` keeps the caller's (non-null) address,
+    /// so `collect`'s overlap test on a zero-contributing member tests the
+    /// same range as on the contributors; only NULL becomes `&[]`.
+    #[test]
+    fn zero_length_source_keeps_a_non_null_address() {
+        let buffer = [0_u8; 16];
+        let at = buffer[4..].as_ptr().cast::<c_void>();
+        // SAFETY: zero length; the pointer is only kept as an address.
+        let empty = unsafe { source_bytes(at, 0) };
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_ptr().cast::<c_void>(), at);
+        // SAFETY: zero length with NULL (Annex C).
+        let null = unsafe { source_bytes(std::ptr::null(), 0) };
+        assert!(null.is_empty());
+        // SAFETY: `buffer` is valid for 8 reads at `at`.
+        let bytes = unsafe { source_bytes(at, 8) };
+        assert_eq!((bytes.as_ptr().cast::<c_void>(), bytes.len()), (at, 8));
+    }
+}

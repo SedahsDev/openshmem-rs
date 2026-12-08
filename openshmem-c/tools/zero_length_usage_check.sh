@@ -9,9 +9,12 @@
 #             the merged output carries the expected
 #             "openshmem: <routine>: usage error: ..." line (exactly once
 #             when PE 0 alone made the call; at least once for
-#             collect_null_n1, which every PE calls and every PE rejects),
-#             and PE 0 never printed "returned" (the fatal fired inside the
-#             call).
+#             collect_null_n1 and collect_overlap_n0, which every PE calls
+#             and every PE rejects),
+#             and no PE printed "returned" (the fatal fired inside the
+#             call; only PE 0 prints the line, except in
+#             collect_overlap_n0, where every PE does — so a PE that passes
+#             zero elements and wrongly returns is caught there, #94).
 # The positive side (zero-length calls with NULL, stack and heap pointers
 # succeed and leave the collectives usable) is examples/zero_length.c, run
 # by dvm_smoke.sh.
@@ -40,6 +43,7 @@ rows=(
     "bcast_null_n1|1|openshmem: shmem_broadcast32: usage error: $nsy"
     "fcollect_null_n1|1|openshmem: shmem_fcollect64: usage error: $nsy"
     "collect_null_n1|+|openshmem: shmem_collect32: usage error: $fit"
+    "collect_overlap_n0|+|openshmem: shmem_collect32: usage error: collect source and dest overlap"
     "reduce_null_n1|1|openshmem: shmem_int_sum_to_all: usage error: $nsy"
     "alltoall_null_n1|1|openshmem: shmem_alltoall32: usage error: $nsy"
     "alltoalls_null_n1|1|openshmem: shmem_alltoalls64: usage error: $nsy"
@@ -58,7 +62,7 @@ for np in "${nps[@]}"; do
         log="$out/$mode.np$np.log"
         timeout 120 "$here/bin/oshrun" -np "$np" "$bin" "$mode" > "$log" 2>&1 < /dev/null
         rc=$?
-        returned=$(grep -c "PE 0 returned from $mode" "$log")
+        returned=$(grep -cE "PE [0-9]+ returned from $mode" "$log")
         errs=$(grep -c "openshmem: " "$log")
         ok=1
         if [ -z "$want" ]; then
