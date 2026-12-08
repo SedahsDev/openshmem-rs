@@ -171,7 +171,7 @@ python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11, -W
 
 `header_namespace.py` uses the compiler (`-dM -E`, `-E`, `-M`) to list
 what a translation unit sees after `#include <shmem.h>`, minus a
-`<stddef.h>` + `<stdint.h>` baseline, and compares it with
+`<stddef.h>` + `<stdint.h>` baseline (plus `<complex>` in C++), and compares it with
 `spec/shmem13-api.json`. It fails on any non-spec macro or declaration,
 an extra system header, or a missing spec name. `shmemx.h` may add only
 `shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
@@ -214,9 +214,13 @@ The audit fails on any of these:
   (`.data` and `.bss`, file- and function-scope `static` included). At
   `shmem_init` the library registers the executable's writable data
   segment with the transport and exchanges its base, size and remote key
-  next to the heap's. Every pointer-addressed routine resolves its
-  symmetric argument through one core function (`openshmem::addr::resolve`):
-  symmetric heap first, data segment second. Limits:
+  next to the heap's. Every routine that communicates (RMA, AMOs, locks,
+  the collectives' `dest`) resolves its symmetric argument through one
+  core function (`openshmem::addr::resolve`): symmetric heap first, data
+  segment second. The point-to-point waits poll `ivar` in place without a
+  lookup, and `shmem_free`/`shmem_realloc` find their pointer in the
+  allocator's table of live allocations, so neither goes through it.
+  Limits:
   - **Shared libraries (DSOs) are excluded.** 1.3 says symmetric global and
     static objects "must not be defined in a DSO", so only the main
     executable's segment is registered. A variable defined in a shared
@@ -234,7 +238,17 @@ The audit fails on any of these:
     is a fatal error. Byte-identical copies of one executable count as the
     same executable. Two different files that share a build ID (for
     example one edited by a tool that keeps the note) are not detected.
-  - `const` objects live in read-only data and are not symmetric.
+  - `const` objects are not symmetric. Plain ones live in `.rodata`.
+    `const` objects that need a load-time relocation, such as
+    `int *const p = &x;` or a `const char *const names[]` table, go to
+    `.data.rel.ro` in a PIE: inside the `PT_GNU_RELRO` range, which the
+    dynamic linker makes read-only after relocation and which the
+    registered segment excludes (it is the writable `PT_LOAD` minus that
+    range, widened down to a page boundary; only RELRO bytes on the page
+    the writable data starts on, which stays writable, are covered). A
+    writable pointer such as `int *p = &x;` stays in `.data` and is
+    symmetric. (Section placement checked with gcc 14, `-fPIE -pie
+    -z relro`.)
   - The segment is registered in place, never UCX-allocated. Under
     `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`, static data is therefore reachable
     only where a private registration is reachable: RDMA, or cma on one
@@ -271,8 +285,11 @@ The audit fails on any of these:
   only, whose waits drive one transport progress round per poll. Its
   sequence state is internal (one symmetric block reserved at init), so
   `pSync` is accepted but never read or written, and needs no
-  alternation between consecutive or overlapping-set barriers. No barrier
-  uses PMIx any more; PMIx remains for init, finalize and the
+  alternation between consecutive or overlapping-set barriers. No
+  user-visible barrier (`shmem_barrier`, `shmem_barrier_all` or an
+  allocation routine's implicit one) uses PMIx any more. `shmem_finalize`
+  still opens with a PMIx-fence barrier (`barrier_all_oob`, driving
+  transport progress while it waits), and PMIx remains for init and the
   `shmem_global_exit` event below.
 - **`shmem_broadcast32/64`, `shmem_collect32/64`, `shmem_fcollect32/64`**
   run on the core's native collective framework (#80, `shmem::collective`):
@@ -414,8 +431,9 @@ core crate, so the Rust and C surfaces read them identically:
   When both are set, `SMA_SYMMETRIC_SIZE` wins and the alias is not
   parsed at all.
 - A malformed value (empty, signed, fractional, any other suffix), an
-  overflowing one (above the largest heap size, `isize::MAX` rounded
-  down to 16 bytes, or a suffix product that overflows),
+  overflowing one (above the largest heap size, 9223354444668731376 =
+  `isize::MAX` minus 16 TiB, rounded down to 16 bytes, or a suffix
+  product that overflows),
   or a non-UTF-8 value of the variable in effect is a fatal `shmem_init`
   error that names the variable, for example
   `openshmem: shmem_init: usage error: SMA_SYMMETRIC_SIZE is not a
@@ -424,10 +442,18 @@ core crate, so the Rust and C surfaces read them identically:
   so every PE fails on its own and none waits for a peer. Under its
   default policy prterun terminates the job when the first PE exits
   non-zero, so a slower PE may be killed before it prints the message.
-- A value that parses but is larger than the host can provide fails at
-  heap registration. For the UCX-allocated heap that is a UCX error. For
-  the private heap, a failed allocation aborts the process (or the
-  kernel's OOM killer ends it while the heap is zeroed).
+- Every accepted value also leaves room below `isize::MAX` for the
+  library's internal block, which is registered right past the user heap
+  (#94; before, the largest value failed with "symmetric heap size
+  overflow"). A value that parses but is larger than the host can provide
+  fails at heap registration. For the private heap (the default) that is
+  a fatal `shmem_init` usage error, `could not reserve address space for
+  the symmetric heap` or `could not commit memory for the symmetric heap`
+  (the pages are filled on first touch, so under memory overcommit a heap
+  the host cannot back can still pass init, and the kernel's OOM killer
+  then ends a PE that touches too much of it). For the UCX-allocated heap
+  it is a UCX error. `sma_env_check.sh` checks both sides of the largest
+  value.
 - Every PE must use the same size. The bootstrap exchange checks this and
   fails `shmem_init` on a mismatch.
 

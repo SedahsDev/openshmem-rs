@@ -206,6 +206,21 @@ abort_row "SMA_SYMMETRIC_SIZE=99999999999999999999999" \
     "SMA_SYMMETRIC_SIZE overflows" SMA_SYMMETRIC_SIZE=99999999999999999999999
 abort_row "SMA_SYMMETRIC_SIZE=17179869184G (2^64)" \
     "SMA_SYMMETRIC_SIZE overflows" SMA_SYMMETRIC_SIZE=17179869184G
+# The largest accepted value (symheap::MAX_SYMMETRIC_SIZE, #94) and one
+# past it: the value itself passes the parse AND the heap geometry (the
+# internal block fits in the headroom below isize::MAX), so it fails only
+# where the host cannot reserve the address space; one more byte is an
+# overflow of the variable.
+abort_row "SMA_SYMMETRIC_SIZE=MAX_SYMMETRIC_SIZE" \
+    "could not reserve address space for the symmetric heap" SMA_SYMMETRIC_SIZE=9223354444668731376
+abort_row "SMA_SYMMETRIC_SIZE=MAX_SYMMETRIC_SIZE+1" \
+    "SMA_SYMMETRIC_SIZE overflows" SMA_SYMMETRIC_SIZE=9223354444668731377
+# The value that was the largest accepted before #94 (isize::MAX rounded
+# down to 16 bytes): it parsed and then failed every init inside the heap
+# geometry ("symmetric heap size overflow"); now the parser rejects it as
+# an overflow of the variable.
+abort_row "SMA_SYMMETRIC_SIZE=isize::MAX & ~15 (the pre-#94 maximum)" \
+    "SMA_SYMMETRIC_SIZE overflows" SMA_SYMMETRIC_SIZE=9223372036854775792
 abort_row "SMA garbage + valid alias: no fallback" \
     "SMA_SYMMETRIC_SIZE is not a non-negative integer" SMA_SYMMETRIC_SIZE=garbage SHMEM_SYMMETRIC_SIZE=1048576
 abort_row "SMA_SYMMETRIC_SIZE non-UTF-8" \

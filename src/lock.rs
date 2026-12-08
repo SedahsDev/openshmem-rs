@@ -84,7 +84,7 @@
 //!    specification can mean for concurrent arrivals. That order is the
 //!    order in which the HOME PE's transport applies the arrival AMOs. On
 //!    transports without passive-target progress (UCX `tcp`, libfabric
-//!    `tcp;ofi_rxm`; #59, out of scope here) a home PE that computes
+//!    `tcp;ofi_rxm`, in the default build; #59) a home PE that computes
 //!    outside the library applies the arrivals pending at it only at its
 //!    next library call, in the order it then reads them, so wall-clock
 //!    call order and arrival order can differ there; the opt-in

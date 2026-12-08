@@ -19,10 +19,10 @@ The mapping mirrors how `osss-ucx/src/shmemc/ucx/*` wires the same three C libra
 |-----------|-------------------|------------|
 | `shmem_init` / `shmem_finalize` | `init::init()` / `init::finalize()` | `pmix::init` / finalize |
 | `shmem_my_pe` / `shmem_n_pes` | `init::my_pe()` / `init::n_pes()` | PMIx rank / universe size |
-| `shmem_malloc` / `shmem_free` | `symheap::SymAlloc::{malloc,free}` | Vendored jemalloc pool + UCX `MemHandle::map` / unmap |
+| `shmem_malloc` / `shmem_free` | `symheap::malloc` / `symheap::free` | first-fit free list over the one registered heap (UCX `MemHandle::map` or a libfabric MR) |
 | `shmem_<t>_put` / `shmem_<t>_get` | `rma::put<T>` / `rma::get<T>` | UCX `rma_put` / `rma_get` |
 | `shmem_putmem` / `shmem_getmem` | `rma::putmem` / `rma::getmem` | UCX byte RMA |
-| `shmem_atomic_*` / fetch ops | `rma::atomic_*` | UCX `amo_*64` (+ `reply_buffer`) |
+| `shmem_atomic_*` / fetch ops | `rma::atomic_*` | UCX `amo_*32` / `amo_*64` (32-bit since PR #88, issue #72; the `_post` forms for `atomic_*_post`) |
 | `shmem_fence` / `shmem_quiet` | `rma::fence()` / `rma::quiet()` | `ucp_ep_fence_nbx` / `ucp_ep_flush_nbx` |
 | `shmem_barrier` / `shmem_barrier_all` | `barrier::barrier` / `barrier::barrier_all` | native dissemination engine over transport AMOs (#75) |
 | other collectives | `coll::*` and `coll::*_nb` (feature `collectives`) | UCC team + collective builders |
@@ -108,7 +108,12 @@ plus an offset from that region's base. A plain `usize` converts as a
 heap offset, so heap-offset callers do not change. `addr::resolve(addr, len)`
 maps a local address to a `SymAddr`: it checks the heap first (one range
 check against the snapshot geometry), then the data segment. The C shim
-calls it for every pointer-addressed routine. Each backend maps the region
+calls it for the symmetric argument of every routine that communicates
+(RMA, AMOs, locks, the collectives' `dest`); the waits poll `ivar` in
+place and `shmem_free`/`shmem_realloc` look their pointer up in the
+allocator, so they do not. Every `rma::*` routine bounds a raw offset by
+the user-visible region (heap capacity or data-segment size) before the
+transport is reached (#94). Each backend maps the region
 to its own addressing:
 
 - UCX: the region's base plus the offset, with that region's rkey.

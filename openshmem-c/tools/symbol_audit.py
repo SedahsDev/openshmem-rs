@@ -16,8 +16,10 @@ dynamic text symbols (`nm -D --defined-only`), and compares:
     -> FAIL (shmem.h/libopenshmem must carry only spec names; extensions
        go in shmemx.h with the shmemx_ prefix).
 
-Exit 0 prints `N/226 implemented`. Conformance is reached when
-spec/expected-missing.txt is empty (tracking issue #51).
+Exit 0 prints `N/226 implemented`. An empty spec/expected-missing.txt
+means every 1.3 C routine is exported. That is necessary for conformance,
+not sufficient: the claim and its conditions (progress configuration,
+transports measured) are in docs/CONFORMANCE.md (tracking issue #51).
 """
 
 import json

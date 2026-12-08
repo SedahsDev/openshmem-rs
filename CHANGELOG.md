@@ -624,6 +624,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     #61 entry, `docs/DESIGN.md`, the crate and `progress` module docs,
     `Cargo.toml`, `tests-c/passive_progress.c`) now name the measured C1
     selection and call rc/dc expected, not measured.
+- **Wave A review follow-ups (#94).**
+  - **Breaking (Rust API): every `rma::*` routine bounds a raw heap
+    offset by the user heap.** `[offset, offset + len)` must lie inside
+    `symheap::heap_capacity()` bytes (or the data segment for a data
+    address), or the call returns `Error::Usage` before the transport is
+    reached. Before, only the `_nbi` routines checked; the blocking, `_nb`,
+    typed and AMO routines checked only that `offset + len` did not
+    overflow, so `getmem(pe, heap_capacity()?, 1)` read (and `putmem`
+    wrote) the library's internal barrier and collective block registered
+    right past the user capacity. The C API was already bounded by
+    `addr::resolve`.
+  - **`SMA_SYMMETRIC_SIZE` at the largest accepted value now gets past
+    the heap geometry.** `symheap::MAX_SYMMETRIC_SIZE` is `isize::MAX`
+    minus a 16 TiB headroom for the internal block (16-byte rounded,
+    9223354444668731376). Before, the largest accepted value failed every
+    `shmem_init` with "symmetric heap size overflow", because capacity plus
+    reserve overflowed the bound. `sma_env_check.sh` checks both sides of
+    the new value.
+  - **`shmem_collect32/64` rejects a `source`/`dest` overlap on every PE,
+    including PEs that contribute zero elements.** The C wrapper replaced a
+    zero-length `source` with `&[]`, so a zero-contributing PE tested a
+    dangling address and could return while the contributors failed. A
+    non-null zero-length `source` now keeps its address; only NULL becomes
+    `&[]`. New `zero_length_usage_check.sh` row `collect_overlap_n0`.
+  - Tests: a transport-independent unit test counts the worker progress
+    rounds of every blocking UCX call (#102's rule), through a
+    test-build-only counter in the progress call. Unlike the existing
+    two-worker test, it cannot be skipped on a lane that applies AMOs
+    without the target's progress. `amo_guard` derives its non-vacuity
+    list from both crates' module trees instead of a fixed list.
+    `header_matrix.py` probes the include-guard macros directly, with a
+    self-test mutation that drops the guard's `#define`.
+  - `examples/realloc_align.c` computes its record offsets on `uintptr_t`
+    values instead of subtracting pointers into different objects (UB in
+    C).
+  - Docs: `barrier.rs` / `collective.rs` / `lock.rs` now say that
+    `progress-thread` closes the passive-progress gap on both backends
+    (libfabric since #119), not "out of scope". The C README no longer says
+    "no barrier uses PMIx" (finalize still opens with the PMIx-fence
+    `barrier_all_oob`). `SymHeap::capacity`, `heap_capacity` and
+    `HotContext::heap_capacity` say "user-visible" capacity (the
+    registration is capacity + reserve). The README, `docs/DESIGN.md`, the
+    `addr`/`rma` module docs and the C shim's resolver docs name the
+    routines that go through `addr::resolve` (waits and free/realloc do
+    not). The libfabric put and peer-record comments describe the heap and
+    data-segment MR keys with raw offsets. The README's const-object note
+    covers `.data.rel.ro`. The DESIGN mapping table lists 32-bit AMOs and
+    the real allocator. The `sync.rs` tear-probe text says the probe
+    samples after the wait returns, its `tcp_ep.c` citations are corrected
+    (UCX v1.20.1), and libfabric is marked not measured. `memory.rs` no
+    longer attributes `shmem_align`'s barrier to a sentence that does not
+    name it. `collective.rs`'s "how to add a collective" names #82 as
+    done. `expected-missing.txt` and `symbol_audit.py` say an empty list
+    means every routine is exported, not that the library conforms.
 
 - **A failed libfabric read fence keeps its peers dirty (#120).** The
   read-fence `quiet` (`OPENSHMEM_RS_FI_QUIET=read-fence`, or a provider

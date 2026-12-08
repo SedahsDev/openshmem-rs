@@ -116,8 +116,17 @@
 //! (the addressing this module has always used, e.g.
 //! `SymPtr::offset_from(heap_base)`); a local address — of a
 //! `shmem_malloc` block or of a global/static variable — is translated by
-//! [`crate::addr::resolve`], which is what the C API does for every
-//! pointer-addressed routine (OpenSHMEM 1.3 §Memory Model).
+//! [`crate::addr::resolve`], which is what the C API does for the remote
+//! argument of every RMA and AMO routine (OpenSHMEM 1.3 §Memory Model).
+//!
+//! Every routine here bounds its range by the region the address names:
+//! `[offset, offset + len)` must lie inside the user-visible heap
+//! ([`crate::symheap::heap_capacity`] bytes) or inside the registered
+//! data segment, or the call fails with [`Error::Usage`] before the
+//! transport is reached. A raw heap offset therefore cannot reach the
+//! library's internal block that is registered right past the user
+//! capacity (the barrier and collective counters, #75/#80), which only
+//! the library's own engines address, through the transport directly.
 use crate::addr::SymAddr;
 use crate::error::{Error, Result};
 use crate::transport::{
@@ -221,6 +230,98 @@ mod tests {
         // transport drops — this is the contract finalize enforces.
         drop(put);
         crate::init::finalize().expect("finalize after a dropped nb request");
+    }
+
+    /// #94: a raw heap offset is bounded by the USER heap capacity on
+    /// every offset-addressed entry point. The library's internal block
+    /// (barrier and collective counters, #75/#80) is registered right past
+    /// the capacity under the same remote key, so before #94 a Rust caller
+    /// could read it with `getmem(pe, capacity, 1)` and write it with
+    /// `putmem(pe, &[x], capacity)`; only the C path (through
+    /// `addr::resolve`) was bounded.
+    ///
+    /// Asserts, on every PE against its ring successor (itself at np1):
+    /// a range one byte past the capacity, or straddling it, is
+    /// `Error::Usage` for blocking, nb and nbi RMA, typed get and the
+    /// strict, posted and fetching AMOs; the last user byte and a
+    /// zero-length range at the capacity (the resolver's empty address)
+    /// still work; and the barrier engine, which addresses the internal
+    /// block through the transport directly, still runs afterwards. The
+    /// reads come first, so on a tree without the bound the test fails
+    /// before any write lands in a peer's internal block.
+    #[test]
+    #[ignore = "requires a PMIx DVM (single-rank loopback is fine)"]
+    fn dvm_raw_heap_offset_past_capacity_is_refused() {
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        let peer = (me + 1) % n;
+        let cap = crate::symheap::heap_capacity().expect("heap capacity");
+        let usage = |what: &str, result: Result<()>| match result {
+            Err(Error::Usage(_)) => {}
+            other => panic!("{what}: expected Error::Usage, got {other:?}"),
+        };
+        // Reads first: harmless on a tree that lacks the bound.
+        usage("getmem one byte past", getmem(peer, cap, 1).map(drop));
+        usage("getmem straddling", getmem(peer, cap - 1, 2).map(drop));
+        usage(
+            "getmem_into one byte past",
+            getmem_into(peer, cap, &mut [0_u8; 1]),
+        );
+        usage("getmem_nb one byte past", getmem_nb(peer, cap, 1).map(drop));
+        usage(
+            "typed get straddling",
+            get::<u64>(peer, cap - 4, 1).map(drop),
+        );
+        usage(
+            "offset overflowing usize",
+            getmem(peer, usize::MAX, 1).map(drop),
+        );
+        let mut sink = [0_u8; 1];
+        // SAFETY: `sink` outlives the quiet below; the call is refused
+        // before anything is posted anyway.
+        usage("getmem_nbi one byte past", unsafe {
+            getmem_nbi(peer, cap, sink.as_mut_ptr(), 1)
+        });
+        usage(
+            "atomic_fadd straddling",
+            atomic_fadd::<u64>(peer, cap - 4, 1).map(drop),
+        );
+        // Writes: each refused before the transport is reached.
+        usage("putmem one byte past", putmem(peer, &[0xEE], cap));
+        usage("putmem straddling", putmem(peer, &[0xEE; 2], cap - 1));
+        usage(
+            "putmem_nb one byte past",
+            putmem_nb(peer, &[0xEE], cap).map(drop),
+        );
+        let byte = [0xEE_u8];
+        // SAFETY: `byte` outlives the quiet below; refused before posting.
+        usage("putmem_nbi one byte past", unsafe {
+            putmem_nbi(peer, byte.as_ptr(), 1, cap)
+        });
+        usage("atomic_add one byte past", atomic_add::<u64>(peer, cap, 1));
+        usage(
+            "atomic_add_post one byte past",
+            atomic_add_post::<u64>(peer, cap, 1),
+        );
+        // In range: the last user byte and the empty range at the end.
+        crate::barrier::barrier_all().expect("barrier before in-range access");
+        putmem(peer, &[0x5A], cap - 1).expect("put the last user byte");
+        quiet().expect("quiet");
+        crate::barrier::barrier_all().expect("barrier after the put");
+        assert_eq!(
+            getmem(me, cap - 1, 1).expect("get the last user byte"),
+            vec![0x5A]
+        );
+        assert!(
+            getmem(peer, cap, 0)
+                .expect("zero-length at the end")
+                .is_empty()
+        );
+        putmem(peer, &[], cap).expect("zero-length put at the end");
+        // The internal block is untouched and still serves the engine.
+        crate::barrier::barrier_all().expect("barrier engine after refused calls");
+        crate::init::finalize().expect("finalize");
     }
 
     /// #42 second fix round: `finalize` refuses to tear down while an nb
@@ -928,8 +1029,12 @@ pod_types!(
 /// RMA/AMO call. The address is passed to the backend UNtranslated (how a
 /// peer's region is addressed from an offset is backend-owned; see the
 /// `crate::transport` module docs); the range check here is the
-/// backend-independent geometry guarantee (offset and length fit the
-/// offset address space).
+/// backend-independent geometry guarantee: `[offset, offset + len)` lies
+/// inside the region the address names — the user-visible heap
+/// (`heap_capacity`, which excludes the internal block registered past
+/// it) or the data segment (`data_size`) — see [`in_region`]. It replaced
+/// the overflow-only check this helper made before #94 (the cost of the
+/// added region-size compare is recorded in the #94 PR).
 ///
 /// A data-segment address on a peer that runs a different executable is
 /// refused here, before the transport is reached: static and global
@@ -957,11 +1062,35 @@ fn hot_peer_and_target(
              symmetric-heap memory for cross-executable access",
         ));
     }
-    target
-        .offset()
-        .checked_add(u64::try_from(len).map_err(|_| Error::Usage("RMA length is out of range"))?)
-        .ok_or(Error::Usage("RMA range overflow"))?;
+    if !in_region(hot, target, len) {
+        return Err(Error::Usage(
+            "RMA range lies outside the symmetric heap or data segment",
+        ));
+    }
     Ok((peer, target))
+}
+
+/// Whether the symmetric range `[target, + len)` lies inside this PE's
+/// user-visible region for `target`'s segment: `heap_capacity` bytes of
+/// heap (NOT the internal block registered past it) or `data_size` bytes
+/// of data segment — the bound [`crate::addr::resolve`] applies to the C
+/// shim's pointers. Every PE has the same region sizes (the bootstrap
+/// checks the heap capacity; PEs of one executable register equal data
+/// segments), so the bound holds on the target too.
+///
+/// An offset that does not fit in `usize`, or an end that overflows, is
+/// outside. A zero-length range at the region's end (the resolver's
+/// "empty address", `SymAddr::heap(capacity)`) is inside.
+#[inline(always)]
+fn in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> bool {
+    let size = match target.segment() {
+        crate::addr::Segment::Heap => hot.heap_capacity,
+        crate::addr::Segment::Data => hot.data_size,
+    };
+    usize::try_from(target.offset())
+        .ok()
+        .and_then(|offset| offset.checked_add(len))
+        .is_some_and(|end| end <= size)
 }
 
 /// Put raw bytes at the symmetric address `dst` (heap or data segment;
@@ -1260,26 +1389,6 @@ pub fn getmem_nb(src_pe: usize, src: impl Into<SymAddr>, len: usize) -> Result<G
     })
 }
 
-/// Bound a symmetric range by this PE's registered region size — the
-/// bound [`crate::addr::resolve`] applies to the C shim's pointers. The
-/// nbi entry points also take raw offsets from the Rust API, which must
-/// not reach past the user heap into the library's reserved block or past
-/// the data segment.
-fn check_in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> Result<()> {
-    let size = match target.segment() {
-        crate::addr::Segment::Heap => hot.heap_capacity,
-        crate::addr::Segment::Data => hot.data_size,
-    };
-    let offset =
-        usize::try_from(target.offset()).map_err(|_| Error::Usage("RMA offset is out of range"))?;
-    if offset.checked_add(len).is_none_or(|end| end > size) {
-        return Err(Error::Usage(
-            "RMA range lies outside the symmetric heap or data segment",
-        ));
-    }
-    Ok(())
-}
-
 /// Non-blocking-implicit put (§shmem_put_nbi): post a put of the `len`
 /// bytes at `source` into the symmetric address `dst` on PE `dst_pe` and
 /// return without waiting for it.
@@ -1333,7 +1442,6 @@ pub unsafe fn putmem_nbi(
 ) -> Result<()> {
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), len)?;
-        check_in_region(hot, target, len)?;
         if len == 0 {
             return Ok(());
         }
@@ -1371,7 +1479,6 @@ pub unsafe fn getmem_nbi(
 ) -> Result<()> {
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
-        check_in_region(hot, target, len)?;
         if len == 0 {
             return Ok(());
         }

@@ -130,8 +130,12 @@ fn check<T>(routine: &str, result: shmem::error::Result<T>) -> T {
 /// this executable only, see `shmem::addr::SymAddr`), or terminate the job
 /// when the range is not a symmetric data object.
 ///
-/// Every pointer-addressed routine goes through this one function, which
-/// is the core resolver (`shmem::addr::resolve`): symmetric heap first (one
+/// The symmetric argument of every routine that communicates (RMA, AMOs,
+/// locks, the collectives' `dest`) goes through this one function, which
+/// is the core resolver (`shmem::addr::resolve`). The point-to-point
+/// waits poll `ivar` in place (`wait.rs`) and `shmem_free` /
+/// `shmem_realloc` look their pointer up in the allocator, so they do not
+/// come here. The resolver checks the symmetric heap first (one
 /// range check), then the executable's data segment — global and static
 /// variables, §Memory Model. Objects in shared libraries are not symmetric
 /// (§Memory Model: they "must not be defined in a DSO").
@@ -405,8 +409,10 @@ pub extern "C" fn shmem_quiet() {
 ///
 /// §shmem_barrier_all: quiet, then synchronization of every PE, on the
 /// core's native AMO-signalled barrier engine (#75; the active set
-/// `(0, 0, n_pes)` of `shmem_barrier`). No barrier uses PMIx; it remains
-/// in init, finalize and the `shmem_global_exit` event.
+/// `(0, 0, n_pes)` of `shmem_barrier`). No user-visible barrier uses
+/// PMIx; PMIx remains in init, in the PMIx-fence barrier `shmem_finalize`
+/// opens with (`shmem::init::barrier_all_oob`), and in the
+/// `shmem_global_exit` event.
 #[unsafe(no_mangle)]
 pub extern "C" fn shmem_barrier_all() {
     check("shmem_barrier_all", shmem::barrier::barrier_all());

@@ -14,7 +14,11 @@ Modes ($CC, default `cc`; $CXX, default `c++`; all with -pedantic):
     -std=c++11  generics must be ABSENT (the C11synopsis forms are C only)
 
 Translation units (-fsyntax-only; nothing is linked or run):
-  * header: includes shmem.h and shmemx.h twice each (include guards),
+  * header: includes shmem.h and shmemx.h twice each (re-inclusion must
+    compile) and #errors unless the include-guard macros
+    (OPENSHMEM_RS_SHMEM_H, OPENSHMEM_RS_SHMEMX_H) are defined after the
+    first include of each; the double include alone would not prove the
+    guard, because the header body is idempotent. It also
     #errors if the helper macros `_OSHRS_COMPLEX{F,D}` survive, if C sees
     <complex.h>'s `complex`/`I`, or if a generic is defined in the wrong
     mode; uses every spec constant (and its deprecated `_SHMEM_*`
@@ -161,7 +165,15 @@ def generics_probe(generics):
 
 
 def header_tu(lang, want_generics, generics):
-    w = ["#include <shmem.h>", "#include <shmemx.h>", "#include <shmem.h>", "#include <shmemx.h>", "",
+    w = ["#include <shmem.h>",
+         "#ifndef OPENSHMEM_RS_SHMEM_H",
+         '#error "shmem.h include guard OPENSHMEM_RS_SHMEM_H not defined"',
+         "#endif",
+         "#include <shmemx.h>",
+         "#ifndef OPENSHMEM_RS_SHMEMX_H",
+         '#error "shmemx.h include guard OPENSHMEM_RS_SHMEMX_H not defined"',
+         "#endif",
+         "#include <shmem.h>", "#include <shmemx.h>", "",
          "#if defined(_OSHRS_COMPLEXF) || defined(_OSHRS_COMPLEXD)",
          '#error "shmem.h leaked its complex helper macros"',
          "#endif"]
@@ -245,6 +257,10 @@ C11_GUARD = "#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VE
 # (description, old, new, modes that must fail, a failing TU's expected message)
 MUTATIONS = [
     ("generics unguarded", C11_GUARD, "#if !defined(__cplusplus)", {"c99"}, "defined in a non-C11 mode"),
+    # The body is idempotent, so a header whose guard never defines its
+    # macro still compiles twice; only the direct probe catches it.
+    ("include guard not defined", "#define OPENSHMEM_RS_SHMEM_H\n", "",
+     {"c99", "c11", "c17", "c++11"}, "include guard OPENSHMEM_RS_SHMEM_H not defined"),
     ("<complex.h> included", "#include <stddef.h>\n",
      "#include <stddef.h>\n#ifndef __cplusplus\n#include <complex.h>\n#endif\n",
      {"c99", "c11", "c17"}, "complex"),

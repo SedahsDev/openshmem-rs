@@ -151,7 +151,8 @@ pub(crate) struct HotContext {
     pub(crate) collectives: Option<Arc<crate::coll::Runtime>>,
     /// This PE's symmetric-heap base address (immutable geometry).
     pub(crate) heap_base: u64,
-    /// The registered heap capacity in bytes (immutable geometry).
+    /// The user-visible heap capacity in bytes, excluding the internal
+    /// block registered past it (immutable geometry; the RMA bound).
     pub(crate) heap_capacity: usize,
     /// The native barrier engine's state (#75): the offset of its
     /// reserved symmetric counter block and this PE's consumed counts,
@@ -1881,7 +1882,7 @@ mod tests {
     /// expectation is a separate plain integer on purpose: it is not
     /// derived from the parser under test.
     ///
-    /// Asserts, on every PE: the registered capacity equals the
+    /// Asserts, on every PE: the user-visible capacity equals the
     /// expectation, one allocation of exactly that many bytes succeeds and
     /// leaves the heap exhausted, and one allocation larger than it fails.
     /// Does NOT prove anything about peers' heaps beyond what init's

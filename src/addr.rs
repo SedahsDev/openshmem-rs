@@ -12,7 +12,14 @@
 //! translate it into the peer's `(address or offset, rkey)` pair.
 //!
 //! [`resolve`] is the ONE function that turns a local virtual address into
-//! a [`SymAddr`]: the C shim calls it for every pointer-addressed routine.
+//! a [`SymAddr`]: the C shim calls it for the symmetric argument of every
+//! routine that communicates — RMA (blocking, `_nbi`, strided), AMOs,
+//! locks and the collectives' `dest`. Routines that only touch local
+//! memory or the allocator do not: the point-to-point waits poll `ivar`
+//! where it is, and `shmem_free` / `shmem_realloc` look their pointer up
+//! in the allocator's live-allocation table; the query routines
+//! (`shmem_addr_accessible`, `shmem_ptr`) use the same region lookup as a
+//! query, without the usage error.
 //! It checks the symmetric heap first — a single range check against the
 //! immutable heap geometry in the hot snapshot — and only then the data
 //! segment.
@@ -22,8 +29,10 @@
 //! - Objects defined in a shared library (DSO): §Memory Model says
 //!   symmetric global/static objects "must not be defined in a DSO", and
 //!   only the executable's own data segment is registered.
-//! - Stack and `malloc` memory, thread-local storage, and read-only data
-//!   (`const` objects live in `.rodata`, outside the writable segment).
+//! - Stack and `malloc` memory, thread-local storage, and read-only data:
+//!   `const` objects live in `.rodata`, or in `.data.rel.ro` when they
+//!   need a load-time relocation (`int *const p = &x;`), and that section
+//!   lies in the `PT_GNU_RELRO` range [`crate::dataseg`] subtracts.
 //!
 //! [`resolve`] reports such an address as [`Error::Usage`].
 //!
@@ -100,9 +109,11 @@ pub struct SymAddr {
 impl SymAddr {
     /// A symmetric-heap address `offset` bytes from the heap base.
     ///
-    /// The offset is not checked against the heap capacity here (it never
-    /// was for the offset-addressed [`crate::rma`] API); [`resolve`] does
-    /// check, so pointer-addressed callers get the bound.
+    /// The offset is not checked against the heap capacity here; every
+    /// [`crate::rma`] routine bounds `[offset, + len)` by the user-visible
+    /// heap at the call (an offset into the library's internal block past
+    /// the capacity is refused there), and [`resolve`] bounds the
+    /// pointer-addressed callers.
     pub const fn heap(offset: usize) -> Self {
         Self {
             segment: Segment::Heap,
