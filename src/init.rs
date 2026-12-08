@@ -970,7 +970,18 @@ pub fn defer_to_global_exit(error: &Error) {
 
 /// [`defer_to_global_exit`] with an explicit window.
 fn defer_for(error: &Error, window: std::time::Duration) {
-    if !error.is_communication_failure() || ORIGINATOR.load(Ordering::Acquire) {
+    if !error.is_communication_failure() {
+        return;
+    }
+    wait_for_exit_event(window);
+}
+
+/// Wait up to `window` for a peer's exit event; NEVER RETURNS if it
+/// arrives (the handler is terminating the process). Returns at once on
+/// the originator. The caller has decided that the failure it is about
+/// to report may be a side effect of that event.
+fn wait_for_exit_event(window: std::time::Duration) {
+    if ORIGINATOR.load(Ordering::Acquire) {
         return;
     }
     let deadline = std::time::Instant::now() + window;
@@ -987,24 +998,29 @@ fn defer_for(error: &Error, window: std::time::Duration) {
 
 /// Report `finalize`'s endpoint-teardown failures
 /// ([`crate::transport::TeardownFailure`], #117) through the survivor's
-/// half of the global-exit window: when any of them is a communication
-/// failure, wait for a peer's exit event first ([`defer_for`], which
-/// never returns when the event arrives), then write every line with one
-/// `write` each. Without this the backends printed `endpoint close failed
-/// at finalize` at once, from inside `finalize`, before the C API's
-/// `finalize_at_exit` reached [`defer_to_global_exit`].
-fn report_teardown_failures(
+/// half of the global-exit window: when any of them is marked
+/// [`defer`](crate::transport::TeardownFailure::defer) (every
+/// `close_peers` failure is), wait for a peer's exit event first
+/// ([`wait_for_exit_event`], which never returns when the event
+/// arrives), then write every line with one `write` each. The mark, not
+/// [`Error::is_communication_failure`], decides: libfabric returns a
+/// peer's CQ error completion as `Error::Internal`. Without this the
+/// backends printed `endpoint close failed at finalize` at once, from
+/// inside `finalize`, before the C API's `finalize_at_exit` reached
+/// [`defer_to_global_exit`].
+pub(crate) fn report_teardown_failures(
     failures: &[crate::transport::TeardownFailure],
     window: std::time::Duration,
     write: &mut dyn FnMut(&str),
 ) {
-    if let Some(failure) = failures
-        .iter()
-        .find(|failure| failure.error.is_communication_failure())
-    {
-        defer_for(&failure.error, window);
+    if failures.iter().any(|failure| failure.defer) {
+        wait_for_exit_event(window);
     }
     for failure in failures {
+        crate::env::debug(format_args!(
+            "finalize: teardown failure {:?} (deferred: {})",
+            failure.error, failure.defer
+        ));
         write(&failure.line);
     }
 }
@@ -1101,9 +1117,10 @@ mod exit_event_tests {
     }
 
     /// `finalize`'s endpoint-teardown failures (#117) wait out the
-    /// global-exit window before they are written when one of them is a
-    /// communication failure (a late exit event would have ended the
-    /// process quietly in that time), and are written at once otherwise.
+    /// global-exit window before they are written when one of them is
+    /// marked `defer` (a late exit event would have ended the process
+    /// quietly in that time), whatever its error variant: a marked
+    /// `Error::Internal` (libfabric's CQ error completion) waits too.
     /// The backends used to `eprintln!` them from inside `close_peers`.
     #[test]
     fn teardown_failures_are_reported_after_the_global_exit_window() {
@@ -1118,19 +1135,37 @@ mod exit_event_tests {
             });
             written
         };
-        let communication = || TeardownFailure {
-            error: Error::Pmix(pmix::PmixError::ErrUnreach),
-            line: "openshmem: endpoint close failed at finalize: x\n".to_owned(),
+        let assert_deferred = |written: &[(Duration, String)]| {
+            for (at, line) in written {
+                assert!(
+                    *at >= window,
+                    "{line:?} was written after {at:?}, before the {window:?} window"
+                );
+                assert!(
+                    *at < window * 3,
+                    "{line:?} waited {at:?}: more than one window"
+                );
+            }
         };
-        let local = || TeardownFailure {
-            error: Error::Internal("x"),
-            line: "openshmem: libfabric teardown completion failed: y\n".to_owned(),
+        let communication = || {
+            TeardownFailure::after_exit_window(
+                Error::Pmix(pmix::PmixError::ErrUnreach),
+                "openshmem: endpoint close failed at finalize: x\n".to_owned(),
+            )
         };
+        // The shape libfabric's `close_peers` returns for a CQ error
+        // completion: not a communication failure, still deferred.
+        let internal = || {
+            TeardownFailure::after_exit_window(
+                Error::Internal("x"),
+                "openshmem: libfabric teardown completion failed: y\n".to_owned(),
+            )
+        };
+        assert!(!internal().error.is_communication_failure());
 
-        // A communication failure (with a local one before it): nothing
-        // is written until the window has passed with no event, then
-        // every line, in order.
-        let written = report(&[local(), communication()]);
+        // Two marked failures: nothing is written until the window has
+        // passed with no event, then every line, in order.
+        let written = report(&[internal(), communication()]);
         let lines: Vec<&str> = written.iter().map(|(_, line)| line.as_str()).collect();
         assert_eq!(
             lines,
@@ -1139,19 +1174,20 @@ mod exit_event_tests {
                 "openshmem: endpoint close failed at finalize: x\n"
             ]
         );
-        for (at, line) in &written {
-            assert!(
-                *at >= window,
-                "{line:?} was written after {at:?}, before the {window:?} window"
-            );
-            assert!(
-                *at < window * 3,
-                "{line:?} waited {at:?}: more than one window"
-            );
-        }
+        assert_deferred(&written);
 
-        // Local failures only: written at once.
-        let written = report(&[local()]);
+        // A marked `Error::Internal` alone waits as well.
+        let written = report(&[internal()]);
+        assert_eq!(written.len(), 1);
+        assert_deferred(&written);
+
+        // An unmarked failure (no backend builds one today) is written
+        // at once: the mark is the whole decision.
+        let unmarked = TeardownFailure {
+            defer: false,
+            ..communication()
+        };
+        let written = report(&[unmarked]);
         assert_eq!(written.len(), 1);
         assert!(
             written[0].0 < Duration::from_millis(100),
@@ -1671,7 +1707,9 @@ pub fn finalize() -> Result<()> {
     // (#117). This PE holds the lifecycle lock here; if the exit event
     // arrives, its handler exits the process and the C API's
     // `finalize_at_exit` returns early on `is_exiting`, never taking the
-    // lock.
+    // lock. (When this `finalize` is itself the implicit one, inside
+    // `exit`'s atexit handler, the handler's `exit` nests inside that
+    // one: the pre-existing #114 race tracked in #125.)
     report_teardown_failures(&failures, global_exit_window(), &mut write_stderr_line);
     crate::env::debug(format_args!("finalize: peer endpoints closed"));
 

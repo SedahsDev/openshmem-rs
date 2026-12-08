@@ -178,7 +178,11 @@ this order (`src/init.rs`, `pub fn finalize`):
       flush completes every outstanding operation remotely, an implicit
       quiet for posted AMOs. The backend prints nothing: its failures come
       back to `finalize`, which reports them after the survivor's
-      global-exit deferral when one is a communication failure (#117).
+      global-exit deferral (#117). Every `close_peers` failure waits,
+      including libfabric's `Error::Internal` for a peer's CQ error
+      completion. The deferral does not drive the worker; at the
+      default 1000 ms window that is latency before the fence, not a
+      hang.
    4. PMIx fence (`fence_nb` plus a loop that keeps driving the worker).
       No PE destroys its worker before every PE has closed its endpoints.
       On UCX tcp, a peer's close handshake needs this PE's progress. If the

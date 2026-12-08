@@ -520,15 +520,39 @@ pub(crate) trait Transport: private::Sealed {
 
 /// One failure of [`Transport::close_peers`], handed back to `finalize`
 /// instead of printed by the backend (#117).
+///
+/// Build it with [`TeardownFailure::after_exit_window`]: every
+/// `close_peers` failure is reported only after the survivor's
+/// global-exit window, whatever its [`crate::error::Error`] variant. The
+/// variant is not a usable test: libfabric returns a peer's CQ error
+/// completion as `Error::Internal` (the attributed or unattributed
+/// error of `wait_posted`), and
+/// [`crate::error::Error::is_communication_failure`] is false for that,
+/// yet it is exactly what a peer's `shmem_global_exit` causes.
 #[derive(Debug)]
 pub(crate) struct TeardownFailure {
-    /// What failed. Whether it is a communication failure
-    /// ([`crate::error::Error::is_communication_failure`]) decides
-    /// whether the report first waits for a peer's exit event.
+    /// What failed, as the backend returned it (kept for the record and
+    /// for tests; the report prints `line`).
     pub(crate) error: crate::error::Error,
     /// The diagnostic line, newline-terminated, written with one
     /// `write_all`.
     pub(crate) line: String,
+    /// The report waits for a peer's exit event first (up to the
+    /// global-exit window). Set for every `close_peers` failure.
+    pub(crate) defer: bool,
+}
+
+impl TeardownFailure {
+    /// A `close_peers` failure whose report waits out the global-exit
+    /// window: a peer that is gone may be a `shmem_global_exit` whose
+    /// event has not reached this PE yet.
+    pub(crate) fn after_exit_window(error: crate::error::Error, line: String) -> Self {
+        Self {
+            error,
+            line,
+            defer: true,
+        }
+    }
 }
 
 /// The capabilities required by the phase-0 transport bootstrap.

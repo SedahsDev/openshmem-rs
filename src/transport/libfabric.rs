@@ -2291,15 +2291,19 @@ impl Transport for FiTransport {
     /// that is the documented gap (no graceful per-peer disconnect
     /// exists to sequence yet).
     ///
-    /// A failed completion is returned, not printed (#117): `finalize`
-    /// reports it after the global-exit deferral.
+    /// A failed completion is returned, not printed (#117), and marked
+    /// to wait out the global-exit window whatever its error variant:
+    /// `wait_posted` reports a peer's CQ error completion as
+    /// `Error::Internal`, which is not a communication failure, but is
+    /// what a peer's `shmem_global_exit` leaves behind. `finalize`
+    /// reports it after the deferral.
     fn close_peers(&self, peers: Vec<Self::Ep>) -> Vec<super::TeardownFailure> {
         let failures = match self.complete_remote() {
             Ok(()) => Vec::new(),
-            Err(error) => vec![super::TeardownFailure {
-                line: format!("openshmem: libfabric teardown completion failed: {error:?}\n"),
-                error,
-            }],
+            Err(error) => {
+                let line = format!("openshmem: libfabric teardown completion failed: {error:?}\n");
+                vec![super::TeardownFailure::after_exit_window(error, line)]
+            }
         };
         drop(peers);
         failures
@@ -3303,9 +3307,14 @@ mod tests {
     }
 
     /// `close_peers` hands a failed teardown completion back to
-    /// `finalize` instead of printing it (#117: `finalize` reports it
-    /// after the global-exit deferral). The failure is the read-fence
-    /// fault flag, as in the test above.
+    /// `finalize` instead of printing it, marked to wait out the
+    /// global-exit window (#117). The failure is the read-fence fault
+    /// flag, as in the test above. It is an `Error::Internal`, the same
+    /// variant `wait_posted` returns for a peer's CQ error completion
+    /// on the delivery-complete path, so a decision made on
+    /// `is_communication_failure` would write it at once. The returned
+    /// value goes through the real `report_teardown_failures`, which
+    /// must hold the line for the whole window.
     #[test]
     fn close_peers_returns_a_failed_completion_instead_of_printing_it() {
         let lb = loopback_with(
@@ -3336,6 +3345,23 @@ mod tests {
                 && failures[0].line.ends_with('\n'),
             "{:?}",
             failures[0].line
+        );
+        assert!(
+            failures[0].defer,
+            "a teardown completion failure must be deferred"
+        );
+        let window = std::time::Duration::from_millis(200);
+        let start = std::time::Instant::now();
+        let mut written = Vec::new();
+        crate::init::report_teardown_failures(&failures, window, &mut |line| {
+            written.push((start.elapsed(), line.to_owned()));
+        });
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(
+            written[0].0 >= window,
+            "{:?} was written after {:?}, before the {window:?} window",
+            written[0].1,
+            written[0].0
         );
     }
 

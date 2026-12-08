@@ -587,8 +587,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     inside `finalize`, before the C API's implicit-finalize handler
     reached the #114 deferral. The backends now hand each failure back to
     `finalize`. `finalize` writes them only after waiting up to
-    `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` for a peer's exit event, if one
-    of them is a communication failure. If the event arrives, the PE exits
+    `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` for a peer's exit event. Every
+    such failure waits, whatever its error variant: libfabric returns a
+    peer's CQ error completion as `Error::Internal`, which is not a
+    communication failure. If the event arrives, the PE exits
     quietly with the exiting PE's status.
   - `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS=0` now also covers a PMIx
     connect failure in `shmem_init`. The parsed window used to be stored
