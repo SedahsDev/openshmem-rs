@@ -20,8 +20,10 @@ ignored or out-of-scope tests are in
 [`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md). The default build on a
 transport without offload (UCX `tcp`, or libfabric `tcp;ofi_rxm` with its
 default manual progress) is **not** conformant: see the
-progress caveat below. `spec/expected-missing.txt` and every
-`spec/expected-fail-*.txt` list are empty.
+progress caveat below. Every v1.3 routine is exported (the symbol audit's
+v1.3 baseline is 226/226) and every `spec/expected-fail-*.txt` list is
+empty. `spec/expected-missing.txt` lists only symbols of the v1.4
+inventory that are not exported yet; no v1.3 routine may appear on it.
 
 ## Conformance and progress (read this)
 
@@ -120,14 +122,30 @@ openshmem-c/bin/oshrun -np 4 ./ring
 
 ## The header is generated from the specification
 
-`spec/shmem13-api.json` is the v1.3 inventory: 226 linkable C routines,
-16 C11 type-generic interfaces and 18 C constant names. It was extracted by
-`tools/extract_spec.py` from the specification's own LaTeX synopses
-(openshmem-org/specification tag `v1.3`, commit 74902a8). The extractor
-expands `<TYPENAME>` and `<SIZE>` from the spec's type tables.
+Two inventories are committed, both extracted from the specification's own
+LaTeX (openshmem-org/specification):
 
-`tools/gen_header.py` renders `include/shmem.h` from that inventory. The
-generated header contains:
+- `spec/shmem14-api.json` is the v1.4 inventory (tag `v1.4`, commit
+  bc79f9a): 901 linkable C routines (49 deprecated, 374 `shmem_ctx_*`),
+  32 C11 type-generic interfaces (8 deprecated), 42 C constant names (16 of
+  them the deprecated `_SHMEM_*` spellings), the handle
+  `SHMEM_CTX_DEFAULT`, and the five type tables. `tools/extract_spec.py`
+  produces it (`tools/extract_spec.py <spec-clone> --ref v1.4`, which reads
+  the tag with `git show` and never fetches). It expands `<TYPENAME>` and
+  `<SIZE>` from the tables and sentences in the spec text itself, takes
+  deprecation from the spec's `DeprecateBlock`s, and cross-checks both
+  against the Annex's Deprecated API table. `tools/test_extract_spec.py`
+  re-derives it from a clone named by `OPENSHMEM_SPEC_GIT` and compares it
+  byte for byte.
+- `spec/shmem13-api.json` is the frozen v1.3 inventory (tag `v1.3`, commit
+  74902a8): 226 linkable C routines, 16 C11 type-generic interfaces and 18
+  C constant names, produced by the v1.3 version of `extract_spec.py` (in
+  git history). The v1.3 conformance claim was measured against it.
+
+`tools/gen_header.py` renders `include/shmem.h` from the header surface,
+which is still the v1.3 inventory, with its 1.3 prototypes. Every name it
+renders must also be a v1.4 name (`tools/inventory.py`). The generated
+header contains:
 
 - every prototype in the inventory,
 - the library constants, the `SHMEM_CMP_*` constants and the deprecated
@@ -171,14 +189,17 @@ python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11, -W
 
 `header_namespace.py` uses the compiler (`-dM -E`, `-E`, `-M`) to list
 what a translation unit sees after `#include <shmem.h>`, minus a
-`<stddef.h>` + `<stdint.h>` baseline (plus `<complex>` in C++), and compares it with
-`spec/shmem13-api.json`. It fails on any non-spec macro or declaration,
-an extra system header, or a missing spec name. `shmemx.h` may add only
+`<stddef.h>` + `<stdint.h>` baseline (plus `<complex>` in C++). Every name
+it adds must be a v1.4 spec name (`spec/shmem14-api.json`), and every name
+of the header surface (the v1.3 inventory) must be present. It fails on any
+non-spec macro or declaration, an extra system header, or a missing
+surface name. `shmemx.h` may add only
 `shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
 translation units: it calls every C11 generic with every type in its
 selection table, checks a program that declares its own `complex` /
 `I`, and checks at compile time that each of the 16 deprecated `_SHMEM_*`
-aliases (the v1.2 set) is defined and equals its 1.3 name. The vendor
+aliases the v1.4 library_constants.tex lists (the v1.2 set) is defined and
+equals its plain name. The vendor
 string's bytes are compared only in C++11 (constexpr); C modes compare its
 length. Both tools take `--self-test`, which seeds leaks into a copy of the
 headers and asserts that the check fails.
@@ -187,17 +208,23 @@ headers and asserts that the check fails.
 
 ```sh
 python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
-# 226/226 implemented (v1.3)
+# 226/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226
 ```
 
-The audit fails on any of these:
+The audit compares the library's exports with the v1.4 inventory and fails
+on any of these:
 
-- a spec routine that is missing and not listed in
+- a spec routine or handle that is missing and not listed in
   `spec/expected-missing.txt` (a regression),
-- a listed routine that is actually exported (the list is stale; delete
+- a listed symbol that is actually exported (the list is stale; delete
   the line in the change that implements the routine),
-- a non-spec `shmem_*` export (extensions belong in `shmemx.h` with the
-  `shmemx_` prefix).
+- a listed name that is not a v1.4 symbol, or one listed twice,
+- a non-spec `shmem_*` export or `SHMEM_*` data symbol (extensions belong
+  in `shmemx.h` with the `shmemx_` prefix),
+- a v1.3 routine (`spec/shmem13-api.json`) that is not exported, is listed
+  in `expected-missing.txt`, or is missing from the v1.4 inventory.
+
+`tools/test_symbol_audit.py` pins each rule without a library.
 
 ## Semantics notes
 

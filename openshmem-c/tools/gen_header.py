@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate include/shmem.h from spec/shmem13-api.json.
+"""Generate include/shmem.h from the header surface (tools/inventory.py).
 
 Usage:
     tools/gen_header.py            # rewrite include/shmem.h in place
@@ -10,6 +10,13 @@ not only what libopenshmem implements yet: the header is the specification
 surface, and tools/symbol_audit.py is what reports which declared routines
 the library actually exports. Calling a not-yet-implemented routine is a
 link error, never a silent stub.
+
+The surface is still the frozen v1.3 inventory (spec/shmem13-api.json),
+rendered with its 1.3 prototypes; the 1.4 declarations are #128's. Every
+name it renders is checked against the v1.4 inventory
+(spec/shmem14-api.json): the surface's routines, generics and constants
+must be 1.4 names, and every deprecated `_SHMEM_*` spelling rendered must
+be one the v1.4 library_constants.tex lists.
 
 Per the spec (Language Bindings and Conformance) shmem.h carries only the
 interfaces and constant names the specification defines; implementation
@@ -34,14 +41,16 @@ included. The names it adds are C-standard library names, not OpenSHMEM
 names; tools/header_namespace.py treats <stdint.h> as part of the baseline.
 """
 
-import json
 import os
 import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-API = os.path.join(ROOT, "spec", "shmem13-api.json")
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True  # importing inventory must not leave tools/__pycache__
+import inventory  # noqa: E402
+
 OUT = os.path.join(ROOT, "include", "shmem.h")
 
 # Implementation-defined constant values. pSync/pWrk are accepted by the
@@ -82,17 +91,22 @@ COMPLEX_HELPERS = [
 ]
 
 
-def check_constants(api):
+def check_constants(surface, api):
     """The constant NAMES come from the spec inventory; only their values
     are chosen here. Fail if the two drift apart."""
-    spec = {c["name"] for c in api["constants"]}
+    spec = {c["name"] for c in surface["constants"]}
     ours = {k for k, _ in CONSTANTS} | set(CMP)
     if spec != ours:
-        sys.exit("gen_header.py constants differ from spec/shmem13-api.json: missing %s, extra %s"
-                 % (sorted(spec - ours), sorted(ours - spec)))
+        sys.exit("gen_header.py constants differ from the header surface (spec/shmem13-api.json): "
+                 "missing %s, extra %s" % (sorted(spec - ours), sorted(ours - spec)))
     stray = sorted(set(DEPRECATED_ALIASES) - spec)
     if stray:
         sys.exit("deprecated _SHMEM_ aliases for non-spec constants: %s" % stray)
+    deprecated = {c["name"] for c in api["constants"] if c["deprecated"]}
+    stray = sorted({"_" + k for k in DEPRECATED_ALIASES} - deprecated)
+    if stray:
+        sys.exit("_SHMEM_ aliases the %s library_constants.tex does not list as deprecated: %s"
+                 % (api["version"], stray))
 
 
 def c_proto(proto):
@@ -195,8 +209,8 @@ def render(api):
 
 
 def main():
-    api = json.load(open(API))
-    check_constants(api)
+    api = inventory.header_surface()
+    check_constants(api, inventory.inventory())
     text = render(api)
     if "--check" in sys.argv[1:]:
         current = open(OUT).read() if os.path.exists(OUT) else ""

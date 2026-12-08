@@ -21,7 +21,8 @@ includes only the system headers shmem.h is allowed to pull in:
     (libc) macro the header undefines or redefines also fails.
   * declarations: the header's own lines of the `-E` output, split into
     top-level declarations. Each must be a plain function prototype whose
-    name is a spec routine, and every spec routine must be declared.
+    name is a spec routine, and every routine of the header surface must
+    be declared.
     Anything else (typedef, struct, enum, object, definition, attribute,
     ...) fails as unclassified, so a new kind of declaration has to be
     reviewed here before it can land.
@@ -36,11 +37,14 @@ Not checked: parameter names in the prototypes. They have prototype
 scope and declare nothing a program can refer to, although a program
 macro of the same name still expands inside them.
 
-The spec inventory is spec/shmem13-api.json (functions, generics,
-constants), extracted from the v1.3 LaTeX by tools/extract_spec.py.
+The spec names are the v1.4 inventory, spec/shmem14-api.json (functions,
+generics, constants including the deprecated `_SHMEM_*` spellings the v1.4
+library_constants.tex lists), extracted from the v1.4 LaTeX by
+tools/extract_spec.py: any of them may appear in shmem.h. What shmem.h
+MUST define and declare is the header surface (tools/inventory.py), which
+is still the frozen v1.3 inventory until the 1.4 header slice (#128).
 """
 
-import json
 import os
 import re
 import shlex
@@ -51,7 +55,10 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-API = os.path.join(ROOT, "spec", "shmem13-api.json")
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True  # importing inventory must not leave tools/__pycache__
+import inventory  # noqa: E402
+
 INCLUDE = os.path.join(ROOT, "include")
 
 # Names that are neither spec names nor reserved, allowed by review.
@@ -74,10 +81,21 @@ NOT_A_PROTO = re.compile(r"\b(typedef|struct|union|enum|static|inline|__attribut
 
 
 def spec_names():
-    api = json.load(open(API))
-    return ({f["name"] for f in api["functions"]},
-            {g["name"] for g in api["generics"]},
-            {c["name"] for c in api["constants"]})
+    """(allowed, required): the 1.4 spec names, and the header surface.
+
+    Each is a dict with functions / generics / constants / deprecated
+    (the `_SHMEM_*` spellings) sets."""
+    api = inventory.inventory()
+    deprecated = {c["name"] for c in api["constants"] if c["deprecated"]}
+    allowed = {"functions": {f["name"] for f in api["functions"]},
+               "generics": {g["name"] for g in api["generics"]},
+               "constants": {c["name"] for c in api["constants"]} - deprecated,
+               "deprecated": deprecated}
+    surface = inventory.header_surface()
+    required = {"functions": {f["name"] for f in surface["functions"]},
+                "generics": {g["name"] for g in surface["generics"]},
+                "constants": {c["name"] for c in surface["constants"]}}
+    return allowed, required
 
 
 def run(cmd):
@@ -160,8 +178,9 @@ def declarations(text):
 
 def check(inc, cc, cxx, quiet=False):
     """Return the list of problems found for the headers in `inc`."""
-    functions, generics, constants = spec_names()
-    deprecated = {"_" + c for c in constants}
+    allowed_names, required = spec_names()
+    functions, generics = allowed_names["functions"], allowed_names["generics"]
+    constants, deprecated = allowed_names["constants"], allowed_names["deprecated"]
     shmem_h = os.path.join(inc, "shmem.h")
     shmemx_h = os.path.join(inc, "shmemx.h")
     problems = []
@@ -189,7 +208,8 @@ def check(inc, cc, cxx, quiet=False):
             leaked = sorted(added - allowed)
             if leaked:
                 p.append("shmem.h defines non-spec macros: %s" % ", ".join(leaked))
-            missing = sorted((constants | (generics if want_generics else set())) - added)
+            missing = sorted((required["constants"] | (required["generics"] if want_generics else set()))
+                             - added)
             if missing:
                 p.append("shmem.h does not define spec names: %s" % ", ".join(missing))
             if not want_generics and added & generics:
@@ -207,7 +227,7 @@ def check(inc, cc, cxx, quiet=False):
             nonspec = sorted(set(names) - functions)
             if nonspec:
                 p.append("shmem.h declares non-spec routines: %s" % ", ".join(nonspec))
-            undeclared = sorted(functions - set(names))
+            undeclared = sorted(required["functions"] - set(names))
             if undeclared:
                 p.append("shmem.h does not declare spec routines: %s" % ", ".join(undeclared))
             for d in odd:
@@ -261,6 +281,16 @@ MUTATIONS = [
     ("spec constant dropped", "shmem.h", "#define SHMEM_CMP_GE 5\n", "", "does not define spec names: SHMEM_CMP_GE"),
     ("unprefixed shmemx.h macro", "shmemx.h", "#endif /* OPENSHMEM_RS_SHMEMX_H */",
      "#define SHMEM_EXTRA 1\n#endif /* OPENSHMEM_RS_SHMEMX_H */", "without the shmemx_ prefix: SHMEM_EXTRA"),
+    ("surface prototype dropped", "shmem.h", "void shmem_quiet(void);\n", "",
+     "does not declare spec routines: shmem_quiet"),
+]
+
+# (description, file, old, new): edits the check must ACCEPT. A 1.4 name is a
+# spec name even before the header surface declares it (#128 adds them).
+ACCEPTED = [
+    ("1.4 routine declared", "shmem.h", "#ifdef __cplusplus\n} /* extern",
+     "void shmem_sync_all(void);\n#ifdef __cplusplus\n} /* extern"),
+    ("1.4 constant defined", "shmem.h", GUARD, "#define SHMEM_SYNC_SIZE 16\n" + GUARD),
 ]
 
 
@@ -291,6 +321,19 @@ def self_test(cc, cxx):
             print("self-test %-28s -> %s (caught in %s)" % (desc, "ok" if ok else "FAIL", ", ".join(sorted(modes)) or "none"))
             if not ok:
                 failures.append("%s: expected %r in modes %s, got %s" % (desc, needle, sorted(expect), got))
+        for desc, fname, old, new in ACCEPTED:
+            inc = os.path.join(tmp, re.sub(r"\W+", "_", desc))
+            shutil.copytree(INCLUDE, inc)
+            path = os.path.join(inc, fname)
+            text = open(path).read()
+            if old not in text:
+                failures.append("%s: anchor not found in %s" % (desc, fname))
+                continue
+            open(path, "w").write(text.replace(old, new, 1))
+            got = check(inc, cc, cxx, quiet=True)
+            print("self-test %-28s -> %s (accepted)" % (desc, "FAIL" if got else "ok"))
+            if got:
+                failures.append("%s: a 1.4 spec name was rejected: %s" % (desc, got))
     finally:
         shutil.rmtree(tmp)
     return failures

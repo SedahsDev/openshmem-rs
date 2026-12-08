@@ -23,13 +23,14 @@ Translation units (-fsyntax-only; nothing is linked or run):
     <complex.h>'s `complex`/`I`, or if a generic is defined in the wrong
     mode; uses every spec constant (and its deprecated `_SHMEM_*`
     spelling); checks at compile time that each deprecated `_SHMEM_*`
-    alias 1.3 keeps (REQUIRED_DEPRECATED_ALIASES) is defined and equals
-    its 1.3 name (numeric: preprocessor `#if`; the vendor string: equal
+    alias v1.4 lists (REQUIRED_DEPRECATED_ALIASES, from spec/shmem14-api.json)
+    is defined and equals its plain name (numeric: preprocessor `#if`; the vendor string: equal
     `sizeof` in every mode, byte-for-byte equal via a constexpr compare in
     C++11 only, since C has no constant-expression string compare); calls the four complex reductions with `float _Complex`
     (C) / `std::complex` (C++) arguments; in C11/C17 calls every C11
-    generic with every type of its selection table, so a broken
-    `_Generic` association is a compile error.
+    generic of the header surface (tools/inventory.py) with every type of
+    its selection table, so a broken `_Generic` association is a compile
+    error.
   * user_names (C only): the program declares its own `complex` and `I`
     after including shmem.h, which only compiles if shmem.h does not
     include <complex.h>.
@@ -41,7 +42,6 @@ What this does NOT prove: that the prototypes match libopenshmem's
 exports (tools/symbol_audit.py) or that anything links (oshcc in CI).
 """
 
-import json
 import os
 import re
 import shlex
@@ -52,11 +52,11 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-API = os.path.join(ROOT, "spec", "shmem13-api.json")
 INCLUDE = os.path.join(ROOT, "include")
 sys.path.insert(0, HERE)
 sys.dont_write_bytecode = True  # importing gen_header must not leave tools/__pycache__
 import gen_header  # noqa: E402  (constant values and deprecated spellings)
+import inventory  # noqa: E402  (spec/shmem14-api.json and the header surface)
 
 WARN = ["-Wall", "-Wextra", "-Werror", "-pedantic"]
 # (mode, language, -std, C11 generics expected)
@@ -67,24 +67,18 @@ MODES = [
     ("c++11", "c++", "c++11", False),
 ]
 COMPLEX = [("complexf", "float"), ("complexd", "double")]
-# The deprecated `_SHMEM_*` constants 1.3 still provides (§Library
-# Constants: "All constants that start with _SHMEM_* are deprecated and
-# provided for backwards compatibility"; Annex: "_SHMEM_* constants",
-# deprecated since 1.3, supported). 1.3 no longer lists them, so the set is
-# the one v1.2 defined: library_constants.tex and the shmem_wait.tex
-# comparison constants. Listed here independently of gen_header.py, so a
-# generator that drops one fails the matrix.
-REQUIRED_DEPRECATED_ALIASES = [
-    "SHMEM_BARRIER_SYNC_SIZE", "SHMEM_BCAST_SYNC_SIZE", "SHMEM_COLLECT_SYNC_SIZE",
-    "SHMEM_MAJOR_VERSION", "SHMEM_MAX_NAME_LEN", "SHMEM_MINOR_VERSION",
-    "SHMEM_REDUCE_MIN_WRKDATA_SIZE", "SHMEM_REDUCE_SYNC_SIZE", "SHMEM_SYNC_VALUE",
-    "SHMEM_VENDOR_STRING",
-    "SHMEM_CMP_EQ", "SHMEM_CMP_NE", "SHMEM_CMP_GT", "SHMEM_CMP_LE", "SHMEM_CMP_LT", "SHMEM_CMP_GE",
-]
+# The deprecated `_SHMEM_*` constants the library must still provide: the
+# v1.4 library_constants.tex lists each one in a DeprecateBlock next to its
+# name (\LibConstDecl[\CorCpp]{\_SHMEM\_...}), and the Annex says they are
+# supported. Taken from spec/shmem14-api.json, independently of
+# gen_header.py, so a generator that drops one fails the matrix. (v1.3 did
+# not list them; this used to be a hand copy of the v1.2 set, and the v1.4
+# list is that same set of 16.)
+REQUIRED_DEPRECATED_ALIASES = [c["name"][1:] for c in inventory.inventory()["constants"] if c["deprecated"]]
 
 
 def api():
-    return json.load(open(API))
+    return inventory.header_surface()
 
 
 def constants_probe():
@@ -102,7 +96,7 @@ def constants_probe():
 
 
 def aliases_probe(lang):
-    """Each required `_SHMEM_*` alias is defined and equals its 1.3 name."""
+    """Each required `_SHMEM_*` alias is defined and equals its plain name."""
     strings = {k for k, v in gen_header.CONSTANTS if v.startswith('"')}
     w = []
     if lang == "c++":
