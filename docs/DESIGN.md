@@ -125,9 +125,11 @@ to its own addressing:
 call drives progress (`src/lib.rs`, *Progress guarantee*). What differs is
 how a PE that computes without calling the library (OpenSHMEM 1.3
 §Execution Model, *Progress of OpenSHMEM Operations*) gets served. On a
-transport with one-sided offload (UCX sm/cma, rc/dc; libfabric CXI/verbs)
-the hardware or kernel serves it. Without offload (UCX `tcp`, libfabric
-`tcp;ofi_rxm`) the options are:
+transport with one-sided offload the hardware or kernel serves it:
+measured for UCX's one-host shared-memory selection (`sysv`/`posix`, with
+`cma` as the RMA lane; C1 in `docs/CONFORMANCE.md`), expected, not
+measured, for UCX rc/dc and libfabric CXI/verbs. Without offload (UCX
+`tcp`, libfabric `tcp;ofi_rxm`) the options are:
 
 | | UCX | libfabric (#59) |
 |---|---|---|
@@ -179,12 +181,22 @@ this order (`src/init.rs`, `pub fn finalize`):
    2. Drop the UCC runtime. It holds this worker's endpoint handles.
    3. `Transport::close_peers`: flush and close every peer endpoint. The
       flush completes every outstanding operation remotely, an implicit
-      quiet for posted AMOs.
+      quiet for posted AMOs. The backend prints nothing: its failures come
+      back to `finalize`, which reports them after the survivor's
+      global-exit deferral (#117). Every `close_peers` failure waits,
+      including libfabric's `Error::Internal` for a peer's CQ error
+      completion. The deferral does not drive the worker; at the
+      default 1000 ms window that is latency before the fence, not a
+      hang.
    4. PMIx fence (`fence_nb` plus a loop that keeps driving the worker).
       No PE destroys its worker before every PE has closed its endpoints.
       On UCX tcp, a peer's close handshake needs this PE's progress. If the
       fence fails, the state is put back and a retried `finalize` re-attempts
-      it.
+      it. The hot snapshot is NOT restored (`leak_hot` in `pub fn
+      finalize`), so this is not step 3's nothing-torn-down refusal (#42):
+      the endpoints are already closed, every hot call reports
+      `NotInitialized`, and a retried `finalize` skips step 1, because
+      `is_initialized()` loads the (now null) hot snapshot.
    5. Release resources in order: peer rkeys, peers, heap, data segment,
       transport. The leaked snapshot keeps the UCX context or libfabric
       domain alive until process exit, so the heap unmap happens before the

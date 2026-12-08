@@ -427,8 +427,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (UCX `tcp`). In the default build such a transport serves peers only
   while the target is inside a library call, so a compute-bound target
   stalls a peer's quiet. **That non-conformance is now documented** in the
-  README and `openshmem-c/README.md`. Offload transports (UCX sm/cma,
-  rc/dc) conform in every build.
+  README and `openshmem-c/README.md`. Transports with one-sided offload
+  serve such a target without it: the default build conforms on UCX's
+  one-host shared-memory selection (`sysv`/`posix`, with `cma` as the RMA
+  lane; C1 in `docs/CONFORMANCE.md`), and UCX rc/dc are expected to, not
+  measured.
   - Under the feature, the UCX worker is created `ThreadMode::Serialized`
     and stored behind ucx-rs's `MtWorker` mutex, wrapped in a private
     `LockedWorker` that keeps `UcxTransport` and the nb request handles
@@ -576,6 +579,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`shmem_global_exit` follow-ups from the #116 review (#117).**
+  - Endpoint-teardown diagnostics now wait for the global-exit window.
+    `finalize`'s `Transport::close_peers` printed `endpoint close failed
+    at finalize`, `endpoint close drain timed out at finalize` (UCX) and
+    `libfabric teardown completion failed` at once. Those prints ran
+    inside `finalize`, before the C API's implicit-finalize handler
+    reached the #114 deferral. The backends now hand each failure back to
+    `finalize`. `finalize` writes them only after waiting up to
+    `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` for a peer's exit event. Every
+    such failure waits, whatever its error variant: libfabric returns a
+    peer's CQ error completion as `Error::Internal`, which is not a
+    communication failure. If the event arrives, the PE exits
+    quietly with the exiting PE's status.
+  - `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS=0` now also covers a PMIx
+    connect failure in `shmem_init`. The parsed window used to be stored
+    only after `connect_new` succeeded, so a failed connect was deferred
+    for the 1000 ms default (measured on Beast without a launcher: 1212
+    ms before, 175 ms now).
+  - `shmem_global_exit` checks `sigaction`'s result before it drains. If
+    the SIGTERM handler cannot be installed, it prints one `openshmem:`
+    line and exits without the drain, the `0`-window behavior. Draining
+    without the handler would let the runtime's SIGTERM kill it with
+    status 143 and no `exit` flush.
+  - `tools/peer_failure_check.sh` is tighter. A survivor that UCX aborts
+    (rc 134 plus a UCX line) counts as a report only when UCX may use its
+    shared-memory transports (C1's `sysv`/`posix` + `cma`). With a
+    tcp-only `UCX_TLS` the library itself must print the `openshmem:`
+    line. Each report must also arrive one window after the leaver's
+    SIGKILL, between `W - 50 ms` and `W + 750 ms`. The script stamps every
+    rank's stderr lines (`rank<N>.ts`). Before any launch it self-tests
+    `transport_abort_ok` on a table of `UCX_TLS` values and its kill-row
+    judge on synthetic rank files, each case judged with the real
+    classifier's verdict for its `UCX_TLS` (`--self-test` runs only
+    that).
+  - Docs: the #114 entry's latency figures (below), the drain figure in
+    `init::global_exit`'s rustdoc (1.1-251 ms, not 1-290 ms), the fence
+    failure step of `docs/DESIGN.md`'s teardown sequence (the hot
+    snapshot is not restored), the C1 label in `conformance_report.py`
+    (`sysv`/`posix` + `cma`, not "sm/cma"; the committed run-of-record
+    `docs/conformance/6a4f0ff....md` keeps its generated text), and the
+    scope of `docs/CONFORMANCE.md`'s linkage and `init_mode` sentences.
+    The "offload transports (UCX sm/cma, rc/dc) conform" sentences (the
+    #61 entry, `docs/DESIGN.md`, the crate and `progress` module docs,
+    `Cargo.toml`, `tests-c/passive_progress.c`) now name the measured C1
+    selection and call rc/dc expected, not measured.
 - **Wave A review follow-ups (#94).**
   - **Breaking (Rust API): every `rma::*` routine bounds a raw heap
     offset by the user heap.** `[offset, offset + len)` must lie inside
@@ -684,10 +732,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `tests-c/peer_failure.c`). The bound is
   `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` (milliseconds, default 1000,
   `0..=60000`, `0` restores the old behavior; a malformed value fails
-  `shmem_init`). The calling PE now leaves up to that bound later; under
-  PRRTE, whose teardown sends SIGTERM within about 250 ms of the abort,
-  the drain measured 1-290 ms on Beast and a launch's median wall time
-  grew by about 40 ms. A real peer failure is reported up to one bound
+  `shmem_init`). The calling PE now leaves up to that bound later
+  (default 1000 ms). Under PRRTE, whose teardown sends SIGTERM about
+  250 ms after the abort, the drain measured 1.1-251 ms on Beast (median
+  38 ms, 136 launches). Median launch wall times, measured: the spec
+  `shmem_global_exit` example went from about 180 ms to about 430 ms,
+  because the calling PE now waits for PRRTE's SIGTERM, which follows a
+  fixed 250 ms teardown sleep (it used to exit before that sleep ended);
+  SOS `global_exit` was unchanged at np2 and about 40 ms
+  slower at np3 and np4. A real peer failure is reported up to one bound
   later. Library diagnostics on the fatal paths are now written with one
   `write` each.
 

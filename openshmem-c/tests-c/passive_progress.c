@@ -10,7 +10,8 @@
  * PE 0 then checks the data that arrived before the flag.
  *
  * Expected (tools/progress_matrix.sh):
- *   - hardware-offload transport (UCX sm/cma, rc/dc): PASS in every build;
+ *   - one-sided offload (the default UCX selection on one host, sysv/posix
+ *     + cma): PASS in every build (UCX rc/dc are expected to, not run);
  *   - no offload (UCX tcp): FAIL in the default build (PE 0 times out, or
  *     the putters' quiet stalls until PE 0 next enters the library) — the
  *     documented non-conformance — and PASS with the `progress-thread`

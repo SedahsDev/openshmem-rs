@@ -82,8 +82,10 @@
 //! The guarantee above covers PEs that are *inside* a library call.
 //! OpenSHMEM 1.3 §Execution Model ("Progress of OpenSHMEM Operations") also
 //! requires that peers can complete communication with a PE that is
-//! computing and makes **no** library calls. With hardware or kernel
-//! one-sided offload (UCX sm/cma, rc/dc) the default build meets that. On
+//! computing and makes **no** library calls. With one-sided offload the
+//! default build meets that (measured for UCX's one-host `sysv`/`posix` +
+//! `cma` selection, C1 in `docs/CONFORMANCE.md`; expected, not measured,
+//! for UCX rc/dc). On
 //! a transport **without** offload (UCX `tcp`, libfabric `tcp;ofi_rxm`)
 //! **the default build does not conform**: a compute-bound target serves
 //! nothing until its next library call. Two opt-ins close this gap:

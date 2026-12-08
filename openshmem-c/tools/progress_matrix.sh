@@ -4,8 +4,8 @@
 # UCX rows (#61): builds libopenshmem twice (default, and with the opt-in
 # `progress-thread` feature) and runs tests-c/passive_progress.c on two UCX
 # transport configurations:
-#   - the default UCX transport selection (sm/cma on one host: hardware /
-#     kernel one-sided offload),
+#   - the default UCX transport selection (sysv/posix + cma on one host:
+#     shared-memory and kernel one-sided offload),
 #   - UCX_TLS=tcp,self (no offload: RMA emulated over active messages).
 # The progress-thread build also runs once with the thread switched off at
 # runtime (OPENSHMEM_RS_PROGRESS_THREAD=0), which isolates the thread from

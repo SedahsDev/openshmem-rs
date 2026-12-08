@@ -1087,7 +1087,12 @@ impl Transport for UcxTransport {
     /// progressing until each close completes. `finalize`'s PMIx fence
     /// follows, so no PE destroys its worker before every PE closed its
     /// endpoints.
-    fn close_peers(&self, peers: Vec<Self::Ep>) {
+    ///
+    /// A failed close and a timed-out close drain are returned, not
+    /// printed (#117): `finalize` reports them after the global-exit
+    /// deferral.
+    fn close_peers(&self, peers: Vec<Self::Ep>) -> Vec<super::TeardownFailure> {
+        let mut failures = Vec::new();
         self.worker.with(|worker| {
             // In-flight close requests (OwningRequest<()>), polled below.
             let mut in_flight: Vec<ucx_sys::OwningRequest<'_, ()>> = Vec::new();
@@ -1114,18 +1119,21 @@ impl Transport for UcxTransport {
                 match endpoint.close(worker, ucx_sys::ep::CloseMode::Flush) {
                     Ok(ucx_sys::Completion::Immediate(())) => {} // closed inline
                     Ok(ucx_sys::Completion::Pending(request)) => in_flight.push(request),
-                    Err(error) => {
-                        eprintln!("openshmem: endpoint close failed at finalize: {error:?}")
-                    }
+                    Err(error) => failures.push(super::TeardownFailure::after_exit_window(
+                        Error::from(error.status),
+                        format!("openshmem: endpoint close failed at finalize: {error:?}\n"),
+                    )),
                 }
             }
             let deadline = std::time::Instant::now() + EP_CLOSE_DRAIN_TIMEOUT;
             while !in_flight.is_empty() {
                 if std::time::Instant::now() >= deadline {
-                    eprintln!(
+                    failures.push(super::TeardownFailure::after_exit_window(
+                        Error::Ucx(ucx_sys::Status::TIMED_OUT),
                         "openshmem: endpoint close drain timed out at finalize; \
-                         proceeding with worker teardown"
-                    );
+                         proceeding with worker teardown\n"
+                            .to_owned(),
+                    ));
                     break;
                 }
                 worker.progress();
@@ -1142,6 +1150,7 @@ impl Transport for UcxTransport {
             // Any leftover close requests drop here: OwningRequest's Drop is
             // the audited cancel + leak-on-timeout fail-safe.
         });
+        failures
     }
 }
 

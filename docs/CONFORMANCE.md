@@ -53,15 +53,16 @@ as the run measured them:
   `init_mode` suite reports `quiet = FI_DELIVERY_COMPLETE`, so the claim
   covers that mode (the read-fence fallback is not measured here).
 - C3: the progress thread needs an `FI_THREAD_SAFE` domain (`tcp;ofi_rxm`
-  grants it); without the grant `shmem_init` fails. Every PE of the run
-  reports data progress `Manual` and `progress thread started` (PE 0's
-  recorded line: `interval 100µs`, the default).
+  grants it); without the grant `shmem_init` fails. Every PE of the C3
+  `init_mode` launches reports data progress `Manual` and `progress thread
+  started` (PE 0's recorded line: `interval 100µs`, the default).
 - C4: `auto` requires the granted data progress to be `FI_PROGRESS_AUTO`
   and then a loopback write into the PE's own heap to land within 200 ms
-  with no libfabric call; otherwise `shmem_init` fails. Every PE of the run
-  reports data progress `Auto` and `FI_PROGRESS_AUTO verified`, and no
-  progress thread (C4 is the default build).
-- N2: every PE reports data progress `Manual`, with neither line.
+  with no libfabric call; otherwise `shmem_init` fails. Every PE of the C4
+  `init_mode` launches reports data progress `Auto` and `FI_PROGRESS_AUTO
+  verified`, and no progress thread (C4 is the default build).
+- N2: every PE of the N2 `init_mode` launches reports data progress
+  `Manual`, with neither line.
 
 Each run records which mode init actually selected: the `init_mode` suite
 runs `examples/hello.c` with `SMA_DEBUG=1` at np 2, 3 and 4. The suite
@@ -136,9 +137,12 @@ Two rows outside the matrix, both OK:
     put in their memory once the writer's `shmem_quiet` has returned)
     passes under C4's `auto` and C3's progress thread.
 
-Every binary in every suite is also checked to link against that
-configuration's `libopenshmem.so` (RUNPATH plus `ldd` resolution). Each
-library is checked to be the build it claims to be.
+Every binary of the matrix suites (C1-C4, N1, N2, `init_mode` included)
+and of H is also checked to link against that configuration's
+`libopenshmem.so` (RUNPATH plus `ldd` resolution), and each of the four
+libraries they use is checked to be the build it claims to be. P is not:
+`progress_matrix.sh` builds and links its own libraries, so its row
+records no linkage (`-`).
 
 ### Ignored and out-of-scope tests
 

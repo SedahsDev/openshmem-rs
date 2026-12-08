@@ -7,7 +7,7 @@
 #
 # Configurations (Phase 6 decision on the claim; see the issue):
 #   C1  claim     default build, UCX default transport selection (UCX_TLS
-#                 unset: sm/cma between the PEs of one host)
+#                 unset: sysv/posix + cma between the PEs of one host)
 #   C2  claim     `progress-thread` build, UCX_TLS=tcp,self
 #   N1  recorded  default build, UCX_TLS=tcp,self: documented as NOT
 #                 conformant (§Execution Model, progress of OpenSHMEM
