@@ -608,8 +608,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     tcp-only `UCX_TLS` the library itself must print the `openshmem:`
     line. Each report must also arrive one window after the leaver's
     SIGKILL, between `W - 50 ms` and `W + 750 ms`. The script stamps every
-    rank's stderr lines (`rank<N>.ts`) and self-tests its kill-row judge
-    on synthetic rank files before any launch (`--self-test` runs only
+    rank's stderr lines (`rank<N>.ts`). Before any launch it self-tests
+    `transport_abort_ok` on a table of `UCX_TLS` values and its kill-row
+    judge on synthetic rank files, each case judged with the real
+    classifier's verdict for its `UCX_TLS` (`--self-test` runs only
     that).
   - Docs: the #114 entry's latency figures (below), the drain figure in
     `init::global_exit`'s rustdoc (1.1-251 ms, not 1-290 ms), the fence

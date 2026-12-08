@@ -48,11 +48,15 @@
 # The wall time of every launch is printed; a launch is bounded by
 # timeout(1) at 120 s (rc 124 = it hung).
 #
-# Before any launch, the kill-row judge runs on synthetic rank files
-# (--self-test runs only that, with W = 1000 ms): a tcp "transport"
+# Before any launch, the self-test runs (--self-test runs only that, with
+# W = 1000 ms). It first checks transport_abort_ok on a table of
+# UCX_TLS / PEER_FAILURE_TRANSPORT values (tcp-only lists, with or
+# without a `:suffix`, must refuse a UCX abort). It then runs the kill-row
+# judge on synthetic rank files, each case with the abort_ok that the
+# real transport_abort_ok gives for its UCX_TLS. A tcp "transport"
 # survivor, an early report, a report one window late, a missing leaver
 # line, a quiet survivor next to a reporter and an rc-0 survivor must
-# FAIL; a shared-memory "transport" survivor, an in-window report and a
+# FAIL. A shared-memory "transport" survivor, an in-window report and a
 # reporter plus follower must PASS.
 #
 # Usage: openshmem-c/tools/peer_failure_check.sh [--self-test] [np ...]
@@ -95,7 +99,8 @@ transport_abort_ok() {
     case $tls in ^*) return 0 ;; esac
     IFS=, read -r -a tokens <<< "$tls"
     for token in "${tokens[@]}"; do
-        case $token in sm|shm|posix|sysv|cma|xpmem|knem|mm|all) return 0 ;; esac
+        # A suffix (`cma:0`, `rc:aux`) does not change the transport.
+        case ${token%%:*} in sm|shm|posix|sysv|cma|xpmem|knem|mm|all) return 0 ;; esac
     done
     return 1
 }
@@ -168,7 +173,7 @@ synth() {
 self_test() {
     # Fixed parameters: the self-test checks the judge, not the run's env.
     local window_ms=1000 tolerance_ms=50 slack_ms=750
-    local st="$out/self-test" bad=0 name want abort_ok np got
+    local st="$out/self-test" bad=0 name want abort_ok np got tls
     local w=$window_ms
     local talk="peer_failure: PE 0 communicating with PE 1"
     local kill1="peer_failure: PE 1 sending itself SIGKILL"
@@ -176,53 +181,82 @@ self_test() {
     local report="openshmem: shmem_quiet: ucx error: Endpoint timeout"
     local ucx="[1733600000.123456] cma_ep.c:81 UCX ERROR process_vm_writev failed"
     rm -rf "$st"
+    # abort_ok_for TLS [TRANSPORT]: the real transport_abort_ok's verdict
+    # (1 or 0) for UCX_TLS=TLS (`-` = unset) and PEER_FAILURE_TRANSPORT,
+    # in a subshell so the run's own environment is untouched.
+    abort_ok_for() {
+        if (
+            if [ "$1" = - ]; then unset UCX_TLS; else export UCX_TLS=$1; fi
+            export PEER_FAILURE_TRANSPORT=${2:-auto}
+            transport_abort_ok
+        ); then echo 1; else echo 0; fi
+    }
+    # The classifier itself: tcp-only lists must not accept a UCX abort.
+    local spec
+    for spec in "- auto 1" "tcp auto 0" "tcp,self auto 0" "self,tcp auto 0" \
+        "^tcp auto 1" "sm,self auto 1" "posix,cma,self auto 1" "cma:0,tcp auto 1" \
+        "all auto 1" "tcp:aux,self auto 0" "- tcp 0" "tcp,self shm 1"; do
+        read -r tls name want <<< "$spec"
+        got=$(abort_ok_for "$tls" "$name")
+        if [ "$got" = "$want" ]; then
+            printf 'self-test ok  transport_abort_ok UCX_TLS=%-14s PEER_FAILURE_TRANSPORT=%-4s -> %s\n' \
+                "$tls" "$name" "$got"
+        else
+            printf 'self-test BAD transport_abort_ok UCX_TLS=%-14s PEER_FAILURE_TRANSPORT=%-4s -> %s, expected %s\n' \
+                "$tls" "$name" "$got" "$want"
+            bad=1
+        fi
+    done
+    # run_case NAME TLS NP WANT: judge the synthetic row with the
+    # abort_ok the real classifier gives for UCX_TLS=TLS.
     run_case() {
-        name=$1 abort_ok=$2 np=$3 want=$4
+        name=$1 tls=$2 np=$3 want=$4
+        abort_ok=$(abort_ok_for "$tls")
         judge_kill "$st/$name" "$np" "$abort_ok"
         got=FAIL
         [ "$kill_ok" -eq 1 ] && got=PASS
         if [ "$got" = "$want" ]; then
-            printf 'self-test ok  %-22s %s as expected (%s)\n' "$name" "$got" "$kill_detail"
+            printf 'self-test ok  %-22s %s as expected (UCX_TLS=%s; %s)\n' "$name" "$got" "$tls" "$kill_detail"
         else
-            printf 'self-test BAD %-22s %s, expected %s (%s)\n' "$name" "$got" "$want" "$kill_detail"
+            printf 'self-test BAD %-22s %s, expected %s (UCX_TLS=%s; %s)\n' "$name" "$got" "$want" "$tls" "$kill_detail"
             bad=1
         fi
     }
     synth "$st/in-window" 1 137 0 "$kill1"
     synth "$st/in-window" 0 1 5 "$talk" $((w + 40)) "$report"
-    run_case in-window 0 2 PASS
+    run_case in-window tcp,self 2 PASS
     # The #117 case: on tcp, UCX aborts the survivor and the library
     # never reports. The pre-#117 judge counted it as a "transport" report.
     synth "$st/tcp-transport-abort" 1 137 0 "$kill1"
     synth "$st/tcp-transport-abort" 0 134 5 "$talk" 30 "$ucx"
-    run_case tcp-transport-abort 0 2 FAIL
+    run_case tcp-transport-abort tcp,self 2 FAIL
     cp -r "$st/tcp-transport-abort" "$st/shm-transport-abort"
-    run_case shm-transport-abort 1 2 PASS
+    run_case shm-transport-abort - 2 PASS
     synth "$st/early-report" 1 137 0 "$kill1"
     synth "$st/early-report" 0 1 $((w / 2)) "$report"
-    run_case early-report 0 2 FAIL
+    run_case early-report tcp,self 2 FAIL
     synth "$st/late-report" 1 137 0 "$kill1"
     synth "$st/late-report" 0 1 $((2 * w + 40)) "$report"
-    run_case late-report 0 2 FAIL
+    run_case late-report tcp,self 2 FAIL
     synth "$st/no-leaver-line" 1 137
     synth "$st/no-leaver-line" 0 1 $((w + 40)) "$report"
-    run_case no-leaver-line 0 2 FAIL
+    run_case no-leaver-line tcp,self 2 FAIL
     synth "$st/quiet-rc0" 1 137 0 "$kill1"
     synth "$st/quiet-rc0" 0 0
-    run_case quiet-rc0 1 2 FAIL
+    run_case quiet-rc0 - 2 FAIL
     synth "$st/np3-follower" 2 137 0 "$kill2"
     synth "$st/np3-follower" 0 1 3 "peer_failure: PE 0 communicating with PE 2"
     synth "$st/np3-follower" 1 1 $((w + 60)) "$report"
-    run_case np3-follower 0 3 PASS
+    run_case np3-follower tcp,self 3 PASS
     synth "$st/np3-tcp-abort" 2 137 0 "$kill2"
     synth "$st/np3-tcp-abort" 0 134 30 "$ucx"
     synth "$st/np3-tcp-abort" 1 1 $((w + 60)) "$report"
-    run_case np3-tcp-abort 0 3 FAIL
+    run_case np3-tcp-abort tcp,self 3 FAIL
     return "$bad"
 }
 
 if ! self_test; then
-    echo "SELF-TEST FAIL: the kill-row judge does not discriminate"
+    echo "SELF-TEST FAIL: transport_abort_ok or the kill-row judge does not discriminate"
     exit 1
 fi
 [ "$self_test_only" -eq 0 ] || exit 0
