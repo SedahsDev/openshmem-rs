@@ -1,6 +1,8 @@
 # 1.3 routines libopenshmem does not export yet. tools/symbol_audit.py fails if a
 # listed routine IS exported (delete its line in the implementing change) or if an
-# unlisted routine is missing. Conformance (#51) = this file has no entries.
+# unlisted routine is missing. An empty file means every 1.3 C routine is
+# exported (226/226); that is necessary for the conformance claim, not the claim
+# itself, which has its own conditions and evidence (docs/CONFORMANCE.md, #51).
 
 # --- #53 symmetric addressing / memory management
 

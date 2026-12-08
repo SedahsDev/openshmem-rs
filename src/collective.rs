@@ -119,12 +119,13 @@
 //! barrier; the receiver cannot leave before the signal arrives). On
 //! transports without one-sided offload a sender that leaves and then
 //! computes may delay its last signal until its next library call — the
-//! default build's passive-progress gap (#59, out of scope here).
+//! default build's passive-progress gap (#59), which `progress-thread`
+//! (both backends) or a verified libfabric `OPENSHMEM_RS_FI_PROGRESS=auto`
+//! closes, as for the barrier ([`crate::barrier`]).
 //!
 //! ## How to add a collective
 //!
-//! (The path alltoall/alltoalls (#81) took, and the intended path for
-//! the reductions (#82).)
+//! (The path alltoall/alltoalls (#81) and the reductions (#82) took.)
 //!
 //! 1. Write a `pub fn` that enters [`crate::init::with_hot`] and builds a
 //!    [`Team::new`]: it validates the active set and the caller's

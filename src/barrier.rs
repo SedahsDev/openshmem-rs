@@ -109,8 +109,12 @@
 //! libfabric `tcp;ofi_rxm`) a sender that leaves the barrier and then
 //! computes without calling the library may delay delivery of its last
 //! signal until its next call — the passive-progress gap of the default
-//! build (#59, out of scope here), which the opt-in `progress-thread`
-//! feature closes.
+//! build (#59). The opt-in `progress-thread` feature closes it on both
+//! backends (UCX: a thread progressing the worker; libfabric, since PR
+//! #119: a thread whose `fi_cntr_read` on the RX counter runs the
+//! provider's progress engine, see `crate::progress`), and on libfabric
+//! so does a verified `OPENSHMEM_RS_FI_PROGRESS=auto` grant
+//! (`docs/CONFORMANCE.md`, configurations C2-C4).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

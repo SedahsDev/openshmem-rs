@@ -696,8 +696,9 @@ impl FiInner {
 /// A fully-addressed libfabric connection to one peer.
 ///
 /// libfabric has ONE endpoint per PE: the peer record is the peer's
-/// `fi_addr_t` in this PE's address vector plus the (job-wide) heap key
-/// and the peer's heap base — plain data, no per-peer handles, no
+/// `fi_addr_t` in this PE's address vector plus the job-wide heap key
+/// (and data-segment key, when the job has a data segment) and the
+/// peer's heap base — plain data, no per-peer handles, no
 /// teardown. All data-plane operations go through the transport's own
 /// endpoint with `fi_addr` selecting the peer.
 #[derive(Debug, Clone, Copy)]
@@ -1799,11 +1800,15 @@ impl Transport for FiTransport {
         // SAFETY: the PE's owning thread runs this post (the
         // single-thread contract); `data` is a live readable borrow
         // that stays valid and untouched until the completion below
-        // is claimed (the wait consumes it); `remote`/`key`
-        // address exactly the peer's registered symmetric heap — the
-        // hot path bounds-checked the offset against the heap
-        // geometry, and the peer registered [0, capacity) with remote
-        // write access.
+        // is claimed (the wait consumes it). `remote`/`key` name a
+        // range of a peer registration, not this process's memory:
+        // `Self::remote` picks the heap MR key (`HEAP_MR_KEY`, whose MR
+        // covers the user capacity plus the internal block past it) or
+        // the data-segment MR key (`DATA_MR_KEY`) by `target`'s segment
+        // and passes the raw offset (mr_mode 0, no virtual addresses).
+        // The callers bound the range: the public RMA path by the user
+        // region (`rma::hot_peer_and_target`), the library's own
+        // engines (barrier, collectives) by their internal block.
         unsafe {
             self.post_counted(
                 |ctx| self.ep.write(data, peer.fi_addr, remote, key, ctx),
