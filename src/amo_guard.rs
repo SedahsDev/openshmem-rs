@@ -786,22 +786,129 @@ fn check_allowlist(
     (violations, used)
 }
 
+/// The source files of the crate whose root module is `root_rel`
+/// (relative to the repo root), derived from its module tree the way the
+/// compiler finds them: every out-of-line `mod name;` declaration (with
+/// any visibility and attributes, `#[cfg(..)]`-gated ones included) in a
+/// file maps to `name.rs` or `name/mod.rs` next to a `lib.rs`/`mod.rs`,
+/// or inside the declaring file's own directory otherwise. Inline
+/// `mod name { .. }` blocks have no file of their own. Independent of the
+/// directory walk [`scan_library`] does, so it can tell when that walk
+/// misses a module.
+fn module_files(root_rel: &str) -> Vec<String> {
+    let root = repo_root();
+    let mut out = Vec::new();
+    let mut pending = vec![PathBuf::from(root_rel)];
+    while let Some(file) = pending.pop() {
+        let src = std::fs::read_to_string(root.join(&file))
+            .unwrap_or_else(|error| panic!("amo_guard: cannot read {}: {error}", file.display()));
+        let parent = file.parent().expect("a module file has a parent dir");
+        let stem = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        let child_dir = if matches!(stem, "lib" | "mod" | "main") {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        for line in src.lines() {
+            // Strip a leading `#[..]` attribute and a visibility, then
+            // require exactly `mod <ident>;`.
+            let mut rest = line.trim();
+            while rest.starts_with("#[") {
+                match rest.find(']') {
+                    Some(end) => rest = rest[end + 1..].trim_start(),
+                    None => break,
+                }
+            }
+            if let Some(after) = rest.strip_prefix("pub") {
+                rest = match after.trim_start().strip_prefix('(') {
+                    Some(scope) => scope.split_once(')').map_or("", |(_, r)| r).trim_start(),
+                    None => after.trim_start(),
+                };
+            }
+            let Some(decl) = rest.strip_prefix("mod ") else {
+                continue;
+            };
+            let Some(name) = decl.trim().strip_suffix(';') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let flat = child_dir.join(format!("{name}.rs"));
+            let nested = child_dir.join(name).join("mod.rs");
+            let found = if root.join(&flat).is_file() {
+                flat
+            } else if root.join(&nested).is_file() {
+                nested
+            } else {
+                panic!(
+                    "amo_guard: {} declares `mod {name};` but neither {} nor {} exists",
+                    file.display(),
+                    flat.display(),
+                    nested.display()
+                );
+            };
+            pending.push(found);
+        }
+        out.push(file.to_string_lossy().replace('\\', "/"));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn module_files_follows_the_module_tree() {
+    let core = module_files("src/lib.rs");
+    let c_api = module_files("openshmem-c/src/lib.rs");
+    // Files at each kind of position: a crate root, a flat module, a
+    // `mod.rs` directory module and its children, a cfg-gated module, and
+    // a child of a non-mod.rs file (openshmem-c's rma.rs -> rma/nbi.rs).
+    for expected in [
+        "src/lib.rs",
+        "src/rma.rs",
+        "src/transport/mod.rs",
+        "src/transport/ucx.rs",
+        "src/transport/libfabric.rs",
+        "src/progress.rs",
+        "src/amo_guard.rs",
+    ] {
+        assert!(
+            core.iter().any(|f| f == expected),
+            "{expected} not in {core:?}"
+        );
+    }
+    for expected in [
+        "openshmem-c/src/lib.rs",
+        "openshmem-c/src/rma.rs",
+        "openshmem-c/src/rma/nbi.rs",
+        "openshmem-c/src/rma/longdouble_abi.rs",
+        "openshmem-c/src/reductions/extended.rs",
+    ] {
+        assert!(
+            c_api.iter().any(|f| f == expected),
+            "{expected} not in {c_api:?}"
+        );
+    }
+}
+
 #[test]
 fn no_cpu_atomic_rmw_on_symmetric_memory_outside_the_allowlist() {
     let (hits, scanned) = scan_library();
 
-    // Not vacuous: the files where a self-AMO fast path would go were
-    // actually read (a wrong root or glob would otherwise pass).
-    for required in [
-        "src/rma.rs",
-        "src/init.rs",
-        "src/transport/mod.rs",
-        "src/transport/ucx.rs",
-        "src/transport/libfabric.rs",
-        "openshmem-c/src/lib.rs",
-        "openshmem-c/src/amo.rs",
-        "openshmem-c/include/shmem.h",
-    ] {
+    // Not vacuous: every file of both crates' module trees, the shipped
+    // header and the cc-built C helper were actually read (a wrong root,
+    // glob or extension filter would otherwise pass). The list is derived
+    // from the module declarations, so a new module is covered without
+    // editing this test.
+    let mut required = module_files("src/lib.rs");
+    required.extend(module_files("openshmem-c/src/lib.rs"));
+    required.push("openshmem-c/include/shmem.h".to_owned());
+    required.push("openshmem-c/src/reductions/combine.c".to_owned());
+    for required in &required {
         assert!(
             scanned.iter().any(|path| path == required),
             "amo_guard did not scan {required} (scanned {} files)",

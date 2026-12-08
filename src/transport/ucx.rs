@@ -326,7 +326,7 @@ impl UcxTransport {
                 Completion::Pending(request) => request,
             };
             loop {
-                worker.progress();
+                progress_round(worker);
                 match request.try_complete() {
                     Ok(Ok(data)) => return Ok(data),
                     Ok(Err(failed)) => return Err(Error::from(failed.status)),
@@ -462,7 +462,36 @@ impl UcxTransport {
 /// per-call lock acquisition covers it.
 #[inline]
 fn progress_after_immediate(worker: &ucx_sys::worker::Worker) {
+    progress_round(worker);
+}
+
+/// One `ucp_worker_progress` round on a blocking operation's completion
+/// path: the round [`progress_after_immediate`] adds and every round of
+/// the completion loops ([`UcxTransport::drive_owned`], [`complete_amo`],
+/// [`complete_fetch`], [`flush_endpoint`]).
+///
+/// Test builds count the rounds per thread ([`progress_rounds`]), so a
+/// unit test can assert that each blocking call made at least one round
+/// (#102) on any transport — whether or not the call completed inline
+/// there (`tests::every_blocking_call_counts_a_progress_round`, #94).
+/// Release builds compile to the bare call.
+#[inline(always)]
+fn progress_round(worker: &ucx_sys::worker::Worker) {
+    #[cfg(test)]
+    PROGRESS_ROUNDS.with(|rounds| rounds.set(rounds.get() + 1));
     worker.progress();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`progress_round`] calls made on this thread (test builds only).
+    static PROGRESS_ROUNDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of [`progress_round`] calls this thread has made so far.
+#[cfg(test)]
+fn progress_rounds() -> u64 {
+    PROGRESS_ROUNDS.with(std::cell::Cell::get)
 }
 
 /// Drive a UCX AMO completion to completion: the pending arm's loop
@@ -477,7 +506,7 @@ fn complete_amo(
         return Ok(());
     };
     loop {
-        worker.progress();
+        progress_round(worker);
         match request.try_complete() {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(status)) => return Err(Error::from(status)),
@@ -501,7 +530,7 @@ fn complete_fetch<T: ucx_sys::rma::AmoWord>(
         Completion::Pending(request) => request,
     };
     loop {
-        worker.progress();
+        progress_round(worker);
         match request.try_complete() {
             Ok(Ok(old)) => return Ok(old),
             Ok(Err(status)) => return Err(Error::from(status)),
@@ -1566,7 +1595,7 @@ fn flush_endpoint(endpoint: &ep::Ep, worker: &ucx_sys::worker::Worker) -> Result
     match endpoint.flush(worker, &params).map_err(Error::from)? {
         Completion::Immediate(()) => Ok(false), // flushed inline
         Completion::Pending(mut request) => loop {
-            worker.progress();
+            progress_round(worker);
             match request.try_complete() {
                 Ok(Ok(())) => return Ok(true),
                 Ok(Err(failed)) => return Err(Error::from(failed.status)),
@@ -2422,6 +2451,67 @@ mod tests {
         }
     }
 
+    /// One blocking backend call per case, on the loopback endpoint `p`
+    /// of transport `t` (RMA/AMO on heap words 1-2): the set of calls #102
+    /// requires to make a worker progress round even when UCX completes
+    /// them inline. Shared by the two tests below so they cover the same
+    /// calls.
+    type BlockingCase = (
+        &'static str,
+        fn(&UcxTransport, &UcxPeerEndpoint) -> Result<()>,
+    );
+
+    fn blocking_cases() -> [BlockingCase; 9] {
+        [
+            ("amo", |t, p| {
+                t.amo(p, AmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
+            }),
+            ("amo_post", |t, p| {
+                t.amo_post(p, AmoPostOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
+            }),
+            ("amo_fetch", |t, p| {
+                t.amo_fetch(p, FetchAmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
+                    .map(|_| ())
+            }),
+            ("amo_cswap", |t, p| {
+                t.amo_cswap(p, AmoWidth::W64, 0, 0, SymAddr::heap(8))
+                    .map(|_| ())
+            }),
+            ("put_blocking", |t, p| {
+                t.put_blocking(p, &[0; 8], SymAddr::heap(16))
+            }),
+            ("get_blocking", |t, p| {
+                t.get_blocking(p, &mut [0; 8], SymAddr::heap(16))
+            }),
+            ("quiet", |t, p| t.quiet(&[p])),
+            ("quiet_ep", |t, p| t.quiet_ep(p)),
+            ("fence", |t, _p| t.fence()),
+        ]
+    }
+
+    /// #102's rule, transport-independently (#94): each blocking call in
+    /// [`blocking_cases`] makes at least one worker progress round, counted
+    /// by the test-build hook in `progress_round`. Unlike
+    /// `immediately_completing_ops_still_progress_the_worker`, which needs
+    /// a peer AMO that only the target's progress can apply and SKIPs on a
+    /// lane that applies it without (an offload TLS), this cannot be
+    /// vacuous: on any transport, removing the round an inline completion
+    /// adds (`progress_after_immediate`) leaves an inline-completing call
+    /// at zero rounds and fails here. It does NOT show that the round
+    /// served a peer (the two-transport test and the C `progress_self_amo`
+    /// DVM example do, where the lane allows), and a call that completes
+    /// pending passes through its wait loop's rounds.
+    #[test]
+    fn every_blocking_call_counts_a_progress_round() {
+        let lb = loopback(UcxTransport::new(1).expect("UCX transport"));
+        for (name, op) in blocking_cases() {
+            let before = progress_rounds();
+            op(&lb.transport, &lb.peer).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let rounds = progress_rounds() - before;
+            assert!(rounds >= 1, "{name}: made no worker progress round (#102)");
+        }
+    }
+
     /// #102, in process: every blocking operation this backend completes
     /// INLINE still runs one worker progress round, so a PE whose only
     /// library calls are such operations keeps applying a peer's AMO
@@ -2449,7 +2539,9 @@ mod tests {
     /// existing wait loop progresses anyway, and the assertion holds for
     /// that reason), anything about the fence's ordering guarantee, or
     /// anything across processes (the C
-    /// `progress_self_amo` DVM example covers that).
+    /// `progress_self_amo` DVM example covers that). The
+    /// transport-independent check that every such call progresses is
+    /// `every_blocking_call_counts_a_progress_round`.
     #[test]
     fn immediately_completing_ops_still_progress_the_worker() {
         let lb = loopback(UcxTransport::new(2).expect("UCX transport B"));
@@ -2503,35 +2595,7 @@ mod tests {
             }
         });
 
-        type Case = (
-            &'static str,
-            fn(&UcxTransport, &UcxPeerEndpoint) -> Result<()>,
-        );
-        let cases: [Case; 9] = [
-            ("amo", |t, p| {
-                t.amo(p, AmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
-            }),
-            ("amo_post", |t, p| {
-                t.amo_post(p, AmoPostOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
-            }),
-            ("amo_fetch", |t, p| {
-                t.amo_fetch(p, FetchAmoOp::Add, AmoWidth::W64, 0, SymAddr::heap(8))
-                    .map(|_| ())
-            }),
-            ("amo_cswap", |t, p| {
-                t.amo_cswap(p, AmoWidth::W64, 0, 0, SymAddr::heap(8))
-                    .map(|_| ())
-            }),
-            ("put_blocking", |t, p| {
-                t.put_blocking(p, &[0; 8], SymAddr::heap(16))
-            }),
-            ("get_blocking", |t, p| {
-                t.get_blocking(p, &mut [0; 8], SymAddr::heap(16))
-            }),
-            ("quiet", |t, p| t.quiet(&[p])),
-            ("quiet_ep", |t, p| t.quiet_ep(p)),
-            ("fence", |t, _p| t.fence()),
-        ];
+        let cases = blocking_cases();
         let mut expected = read_word();
         for (i, (name, op)) in cases.iter().enumerate() {
             let add = 1_u64 << i;
