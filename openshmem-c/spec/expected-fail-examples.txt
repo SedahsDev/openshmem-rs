@@ -3,10 +3,11 @@
 # the change that makes it pass) or if an unlisted example fails, the same
 # discipline as expected-missing.txt + symbol_audit.py.
 #
-# Format: <example>  <stage>  <reason>
-#   stage = compile | link | run: where the example fails today. A listed
-#   example that starts failing at a different stage is reported as a NOTE
-#   (update the stage and reason), not a failure.
-#   Reasons name the missing routines and the slice that adds them.
+# Format: <example>  <stage>  <names>  <reason>
+#   stage = compile | link | run: where the example fails today.
+#   names = the comma-joined symbols the failure reports, or "-" when it
+#   reports none. A listed example that starts failing at a different stage
+#   or with different names is reported as a NOTE (update the entry), not a
+#   silent pass. The 1.3 list has no entries today.
 
 # --- routines libopenshmem does not export yet

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Check the printed output of one OpenSHMEM 1.3 spec example run (#66).
+"""Check the printed output of one OpenSHMEM spec example run (#66, #129).
 
 Usage:
-    tools/spec_examples_check.py <example> <np> <stdout-file> <example-src-dir>
-    tools/spec_examples_check.py --self-test <example-src-dir>
+    tools/spec_examples_check.py [--spec 1.3|1.4] <example> <np> <stdout-file> <example-src-dir>
+    tools/spec_examples_check.py [--spec 1.3|1.4] --self-test <example-src-dir>
+
+`--spec` defaults to 1.3, the set the 1.3 claim was measured on. 1.4 checkers
+cover the examples v1.4 still runs on a 1.3 library; examples that fail to
+compile are not checked (the harness never calls this for them).
 
 <example> is the example's file stem (`shmem_put_example`), <np> the PE
 count it ran at, <stdout-file> the launch's stdout, <example-src-dir> the
@@ -244,6 +248,91 @@ def writing_shmem_example(np, out, src):
     return expected
 
 
+# --------------------------------------------------------- v1.4 checkers
+# Only the examples whose printed text changed, or that v1.4 added. The
+# rest reuse the 1.3 functions: a `%ld`/`%hd` of a small integer prints the
+# same characters as `%d`.
+
+def shmem_barrier_example_14(np, out, src):
+    # v1.4 dropped the unordered local store. After the even-PE barrier each
+    # even PE's x is 4 (the predecessor's put); odd PEs are never targeted
+    # at an even np and stay 10101. At an odd np the active set includes a
+    # PE that never enters the barrier, so the example is not judged there
+    # (table rule `even`).
+    def verdict():
+        if np % 2:
+            return "shmem_barrier_example is only checked at an even np (got %d)" % np
+        want = ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]
+        if Counter(out) != Counter(want):
+            return "expected %s" % want
+        return None
+    return verdict
+
+
+def shmem_collect_example_14(np, out, src):
+    # §shmem_collect: PE me contributes me+1 elements, the values
+    # me*(me+1)/2 .. through the next me elements, which concatenate to
+    # 0 .. total-1 on every PE. total = np*(np+1)/2.
+    total = np * (np + 1) // 2
+    row = ", ".join(str(v) for v in range(total))
+    return ["%d: %s" % (i, row) for i in range(np)]
+
+
+def shmem_init_example_14(np, out, src):
+    # receiver = 1 % npes. At np 1 that is PE 0 (a self-put); otherwise PE 1.
+    # Only the receiver prints.
+    return ["PE %d targ=33 (expect 33)" % (1 % np)]
+
+
+def shmem_lock_example_14(np, out, src):
+    # §shmem_set_lock: each PE, holding the lock, reads count on PE 0, prints
+    # it and puts the incremented value back. A correct run prints each PE
+    # once and each count 0..np-1 once. Which PE observes which count is the
+    # arrival order and is not checked (not a proof of FCFS, only that the
+    # lock serialized the increment).
+    def verdict():
+        parsed = []
+        other = []
+        for line in out:
+            m = re.fullmatch(r"(\d+): count is (\d+)", line)
+            if m:
+                parsed.append((int(m.group(1)), int(m.group(2))))
+            elif line:
+                other.append(line)
+        pes = sorted(pe for pe, _ in parsed)
+        counts = sorted(c for _, c in parsed)
+        if other or pes != list(range(np)) or counts != list(range(np)):
+            return "expected each PE once and counts 0..%d once, got %s" % (np - 1, out)
+        return None
+    return verdict
+
+
+def shmem_npes_example_14(np, out, src):
+    return ["I am #%d of %d PEs executing this program" % (i, np) for i in range(np)]
+
+
+def shmem_ptr_example_14(np, out, src):
+    # §shmem_ptr may return NULL when PE 1 is not directly accessible; both
+    # outcomes are conforming. This library returns NULL for a peer (rkey_ptr
+    # is not implemented), so the NULL lines are what a run prints today.
+    # Does NOT prove a non-NULL return where direct access is possible.
+    direct = ["PE 1 dest: 1, 2, 3, 4"]
+    null = ["can't use pointer to directly access PE 1's dest array",
+            "PE 1 dest: 0, 0, 0, 0"]
+
+    def verdict():
+        if Counter(out) in (Counter(direct), Counter(null)):
+            return None
+        return "neither the direct-access nor the NULL-pointer output (%d lines)" % len(out)
+    return verdict
+
+
+def shmem_quiet_example_14(np, out, src):
+    # doc: the example's comments state x: { 1, 2, 3 } and y: 90. v1.4
+    # prints spaces inside the braces; the 1.3 listing did not.
+    return ["x: { 1, 2, 3 }", "y: 90"]
+
+
 CHECKERS = {
     "hello-openshmem": hello_openshmem,
     "shmem_alltoall_example": shmem_alltoall_example,
@@ -275,17 +364,53 @@ CHECKERS = {
 # (`old = shmem_add(...)`), which no conforming shmem.h compiles, so it
 # is never built or run (see spec/ignored-examples.txt).
 
+# v1.4 examples the FUNNELED run actually executes. Compile-fail examples
+# (the shmem_atomic_* programs, shmem_sync_example, shmem_test_example1,
+# shmem_ctx_pipelined_reduce) and the deferred shmem_ctx have no checker:
+# the harness does not call one unless the program ran.
+CHECKERS_14 = {
+    "hello-openshmem": hello_openshmem,
+    "shmem_alltoall_example": shmem_alltoall_example,
+    "shmem_alltoalls_example": shmem_alltoalls_example,
+    "shmem_barrier_example": shmem_barrier_example_14,
+    "shmem_barrierall_example": shmem_barrierall_example,
+    "shmem_broadcast_example": shmem_broadcast_example,
+    "shmem_collect_example": shmem_collect_example_14,
+    "shmem_fence_example": shmem_fence_example,
+    "shmem_finalize_example": shmem_finalize_example,
+    "shmem_g_example": shmem_g_example,
+    "shmem_global_exit_example": shmem_global_exit_example,
+    "shmem_init_example": shmem_init_example_14,
+    "shmem_iput_example": shmem_iput_example,
+    "shmem_lock_example": shmem_lock_example_14,
+    "shmem_npes_example": shmem_npes_example_14,
+    "shmem_p_example": shmem_p_example,
+    "shmem_ptr_example": shmem_ptr_example_14,
+    "shmem_put_example": shmem_put_example,
+    "shmem_quiet_example": shmem_quiet_example_14,
+    "writing_shmem_example": writing_shmem_example,
+}
+
 WS_COLLAPSED = {"writing_shmem_example"}
 # Checkers whose expected output is defined only at an even np (the table's
 # `even` rule); at an odd np they reject every output.
 EVEN_NP_ONLY = {"shmem_barrier_example"}
 
 
-def check(name, np, out, src):
+def tables_for(spec):
+    if spec == "1.3":
+        return CHECKERS, VERDICT_SAMPLES, VERDICT_WRONG
+    if spec == "1.4":
+        return CHECKERS_14, VERDICT_SAMPLES_14, VERDICT_WRONG_14
+    raise SystemExit("spec %s is not 1.3 or 1.4" % spec)
+
+
+def check(name, np, out, src, checkers=None):
     """None when `out` (stdout lines) is a correct result, else a message."""
+    checkers = CHECKERS if checkers is None else checkers
     if name in WS_COLLAPSED:
         out = [ws(l) for l in out]
-    result = CHECKERS[name](np, out, src)
+    result = checkers[name](np, out, src)
     if callable(result):
         problem = result()
     else:
@@ -323,8 +448,32 @@ VERDICT_WRONG = {
         ["bigd on PE 1 is:"] + [" %d" % (i + 1) for i in range(99)] + [""]],
 }
 
+VERDICT_SAMPLES_14 = {
+    "shmem_barrier_example": lambda np: [
+        ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]],
+    "shmem_lock_example": lambda np: [
+        ["%d: count is %d" % (i, i) for i in range(np)],
+        ["%d: count is %d" % (i, (np - 1) - i) for i in range(np)]],
+    "shmem_ptr_example": lambda np: [
+        ["PE 1 dest: 1, 2, 3, 4"],
+        ["can't use pointer to directly access PE 1's dest array",
+         "PE 1 dest: 0, 0, 0, 0"]],
+}
+VERDICT_WRONG_14 = {
+    "shmem_barrier_example": lambda np: [
+        ["%d: x = 10101" % i for i in range(np)],
+        ["%d: x = 4" % i for i in range(np)]],
+    "shmem_lock_example": lambda np: [
+        ["%d: count is 0" % i for i in range(np)],
+        ["%d: count is %d" % (i, i) for i in range(np)] + ["extra"]],
+    "shmem_ptr_example": lambda np: [
+        ["PE 1 dest: 0, 0, 0, 0"],
+        ["PE 1 dest: 1, 2, 3, 4",
+         "can't use pointer to directly access PE 1's dest array"]],
+}
 
-def self_test(src):
+
+def self_test(src, spec="1.3"):
     """Exercise every checker on correct and corrupted outputs at np 2..4.
 
     No reference OpenSHMEM implementation is available to produce real
@@ -335,52 +484,66 @@ def self_test(src):
     generalized hello/writing_shmem expectations equal the spec's .output
     listings.
     """
+    checkers, samples, wrong = tables_for(spec)
     problems = []
-    for name, fn in sorted(CHECKERS.items()):
+    for name, fn in sorted(checkers.items()):
         for np in (2, 3, 4):
             if name in EVEN_NP_ONLY and np % 2:
                 # Undefined at odd np: any output, even an even-np-correct
                 # one, must be rejected rather than judged.
-                for out in VERDICT_SAMPLES[name](np):
-                    if check(name, np, out, src) is None:
+                for out in samples[name](np):
+                    if check(name, np, out, src, checkers) is None:
                         problems.append("%s np%d accepted an output at an odd np" % (name, np))
                 continue
-            if name in VERDICT_SAMPLES:
-                good, bad = VERDICT_SAMPLES[name](np), VERDICT_WRONG[name](np)
+            if name in samples:
+                good, bad = samples[name](np), wrong[name](np)
             else:
                 exp = fn(np, [], src)
                 good = [list(reversed(exp))]  # order must not matter
                 bad = [exp + ["unexpected line"]] + ([exp[:-1]] if exp else [])
             for out in good:
-                msg = check(name, np, out, src)
+                msg = check(name, np, out, src, checkers)
                 if msg:
                     problems.append("%s np%d rejected a correct output: %s" % (name, np, msg))
             for out in bad:
-                if check(name, np, out, src) is None:
+                if check(name, np, out, src, checkers) is None:
                     problems.append("%s np%d accepted a wrong output %r" % (name, np, out[:3]))
     for name, gen in (("hello-openshmem", lambda: ["Hello from %d of 4" % i for i in range(4)]),
                       ("writing_shmem_example",
                        lambda: ["dest on PE %d is %s" % (i, " ".join(map(str, range(16))))
                                 for i in range(1, 4)])):
-        if Counter(CHECKERS[name](4, [], src)) != Counter(gen()):
+        if Counter(checkers[name](4, [], src)) != Counter(gen()):
             problems.append("%s: the np-4 .output listing differs from the generalized lines" % name)
     for p in problems:
         print("self-test FAIL: " + p)
-    print("self-test: %d checkers, %s" % (len(CHECKERS), "FAIL" if problems else "ok"))
+    print("self-test: %d checkers, %s" % (len(checkers), "FAIL" if problems else "ok"))
     return 1 if problems else 0
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
-        return self_test(sys.argv[2])
-    if len(sys.argv) != 5:
+    args = sys.argv[1:]
+    spec = "1.3"
+    if args and args[0] == "--spec":
+        if len(args) < 2:
+            print(__doc__, file=sys.stderr)
+            return 2
+        spec = args[1]
+        args = args[2:]
+    if len(args) == 2 and args[0] == "--self-test":
+        return self_test(args[1], spec)
+    if len(args) != 4:
         print(__doc__, file=sys.stderr)
         return 2
-    name, np, path, src = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-    if name not in CHECKERS:
+    try:
+        checkers, _, _ = tables_for(spec)
+    except SystemExit as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    name, np, path, src = args[0], int(args[1]), args[2], args[3]
+    if name not in checkers:
         print("no output checker for %s" % name, file=sys.stderr)
         return 2
-    problem = check(name, np, lines_of(path), src)
+    problem = check(name, np, lines_of(path), src, checkers)
     if problem:
         print("output mismatch: %s" % problem)
         return 1
