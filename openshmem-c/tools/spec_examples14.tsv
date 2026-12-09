@@ -1,0 +1,84 @@
+# spec_examples14.tsv — per-example run table for `SPEC_VERSION=1.4
+# tools/spec_examples.sh` (#129).
+#
+# One row per C program in the OpenSHMEM 1.4 specification's example_code/
+# (openshmem-org/specification tag v1.4, commit bc79f9a), plus the two
+# documented-output files the C programs reference. v1.4 has 30 C programs:
+# it dropped shmem_{add,cswap,fadd,finc,inc,mype,swap}_example.c, added the
+# six shmem_atomic_*_example.c programs, shmem_ctx.c,
+# shmem_ctx_pipelined_reduce.c, shmem_init_example.c, shmem_sync_example.c
+# and shmem_test_example1.c, and rewrote most of the rest (so the 1.3
+# output checks do not carry over; tools/spec_examples_check.py --spec 1.4
+# has its own). Columns are those of tools/spec_examples.tsv plus one:
+#
+#   file     file name under example_code/ (the example's name is its stem)
+#   nps      PE counts the example is meaningful at: "N+" (N or more) or
+#            "even" (even counts only)
+#   timeout  seconds before timeout(1) kills the launch (a hang = FAIL)
+#   rc       the job exit status a correct run produces
+#   output   doc | derived | none (see tools/spec_examples.tsv)
+#   sha256   sha256 of the file at bc79f9a (`git show v1.4:example_code/<f>`).
+#            spec_examples.sh refuses to build a file whose bytes differ.
+#   thread   the thread level the program requests: "-" when it calls
+#            shmem_init (runs in every configuration), else the level it
+#            passes to shmem_init_thread. spec_examples.sh builds the
+#            program only when the run's THREAD_LEVEL (default FUNNELED,
+#            what shmem_init provides, decision D1) is at least this level;
+#            otherwise it is sha-verified, reported DEFER and not counted as
+#            pass, fail or expected-fail.
+#
+# Thread levels (checked by grepping every program for shmem_init_thread):
+# only shmem_ctx.c requests one; the other 29 call shmem_init(). It asks for
+# SHMEM_THREAD_MULTIPLE and calls shmem_global_exit(1) when that is not
+# provided (shmem_ctx.c:18-19), and it uses `#pragma omp parallel`
+# (shmem_ctx.c:24), so the MULTIPLE configuration
+# (slice 27, #152) must build it with OpenMP enabled to exercise threads;
+# without -fopenmp the pragma is ignored and it runs single-threaded.
+# shmem_ctx_pipelined_reduce.c calls shmem_init (line 14) and runs in the
+# FUNNELED run.
+#
+# shmem_barrier_example and shmem_sync_example synchronize an even-PE active
+# set (PE_start 0, logPE_stride 1, size ceil(npes/2)). At an odd np that set
+# includes a PE that never enters the call, so the rule is "even", as in the
+# 1.3 table. shmem_sync_example is expected-fail at compile today; the rule
+# is set now so the slice that makes it pass does not hang at np 3.
+#
+# rc notes: every v1.4 C program returns 0 from main (1.3's cswap/fence/ptr
+# examples returned 1). The global_exit example runs in an empty directory
+# (no input.txt), so PE 0 calls shmem_global_exit(EXIT_FAILURE) and the
+# status is EXIT_FAILURE (1). shmem_ctx.c returns 0 only when the reduced
+# task count equals ntasks * npes.
+#
+# file                              nps   timeout rc output  sha256                                                            thread
+hello-openshmem.c                   1+    60      0  doc     b89d1f56c6587632035e4cd40f0875e4819ec9b11c078012a5a763bc02bb2e7d  -
+hello-openshmem-c.output            -     -       -  -       4813d5b3b10c3a9f6078bfb89053f0017f2a594675c36ef33bed3976c15654b2  -
+shmem_alltoall_example.c            1+    60      0  derived f0d0c6ac34f9323ed987bc3e7d745eec4acb9406ad404c47b8de55a9186ebcba  -
+shmem_alltoalls_example.c           1+    60      0  derived 43c67d3b77f97b7769cca6f89b748ce404b64d5bec9b35b56b17d1e8be3c25bc  -
+shmem_atomic_add_example.c          2+    60      0  derived 1fef1012d850066bc6cce9a9decfd799f5394df63fe162bf687d27bbbc66512d  -
+shmem_atomic_compare_swap_example.c 1+    60      0  doc     dbdeddbb0a779a48a766233bf2afa77f2fefc2e50c03a96576cc2c81c5fa772b  -
+shmem_atomic_fetch_add_example.c    2+    60      0  derived a1146b0a640a0bed6e5181d156c8d821da90d99a55dd72c84560956f1801f3c9  -
+shmem_atomic_fetch_inc_example.c    2+    60      0  derived 25833d6ea69d1c00628811625a18ebcdb6d96b39a4765396206a20b5cfaf8122  -
+shmem_atomic_inc_example.c          2+    60      0  derived 75fb6f5c20c707950ec031dfb9b7d4e5d3ac878bfd6c821331be7b39e56ea62b  -
+shmem_atomic_swap_example.c         2+    60      0  derived b547be35371b1f504bb0819007b030dbbc4844e34d29c1f9728a9cc872d58f55  -
+shmem_barrier_example.c             even  60      0  derived 837b3d45b51370857c40bb234fab90cbd3ed4adbe7c75d96896bae52569ada55  -
+shmem_barrierall_example.c          1+    60      0  derived 50cdfe8d24a13027ff29f68dc0482692670331c6b8d88ba8e1a990cb5725faff  -
+shmem_broadcast_example.c           1+    60      0  derived dae23c71bb979e05f8f7e46be946ac91debad1e0703d213b50f5afe30a13856b  -
+shmem_collect_example.c             1+    60      0  derived 1ccbe6bec1754c86ed7cd799675746e8b9a565a8d80ea57e6ba134daca386504  -
+shmem_ctx.c                         1+    120     0  derived 6a688c70a9abc2e2797bee48f200b3c0f7d8a7005147377856dc9887eb6e6dcb  MULTIPLE
+shmem_ctx_pipelined_reduce.c        1+    60      0  derived 5b4ac1f0d81a024cc7c0097d36a443ef78c10027df9e2621ca5ef1c1eaba331e  -
+shmem_fence_example.c               3+    60      0  derived c411a7fbc7b0ac4da09d6d9907451dc372987530f110dcf8d8b3fc0aa4ff2830  -
+shmem_finalize_example.c            1+    60      0  derived 24ed49957d47f8ff10921e448378e89a10a0b534c5f4620ddb233d4d4c9781a3  -
+shmem_g_example.c                   1+    60      0  derived 09447ce01e22d0c88b997cd09240b8ee6a96c6f206ef80ccb9e958cdfa3ec778  -
+shmem_global_exit_example.c         1+    60      1  derived 432c29abae90b61b752d6a2edffe1abb1f8d4f4517ff580b834a45221b3a0b8d  -
+shmem_init_example.c                1+    60      0  doc     f479b9573ac6252bc376b1b47a644521f30149446ebb95bf84030242542ea9ea  -
+shmem_iput_example.c                2+    60      0  derived fd08e5794379341d97e96bc84ff3108f4f454cc5337c2c49d0ae3436d620268a  -
+shmem_lock_example.c                1+    60      0  derived 47ccd9c3cc3587942a765bcf94712d480c25e37514f207a3249904965b394eb6  -
+shmem_npes_example.c                1+    60      0  derived 19bcbb73648d103490493b6ed198580610ffe4645734075b6fe05ee45792d319  -
+shmem_p_example.c                   2+    60      0  derived 1707ea96449c0c88203b0525dfee86c06e2dd7919fe4576cd737267b50679bc4  -
+shmem_ptr_example.c                 2+    60      0  derived ce506e4ce3998e84e1789fa4a0083e4981bfc2b7f0d074883b09cf9e2995bea0  -
+shmem_put_example.c                 2+    60      0  derived 223c091dcae067e2e4293f25e425bddd7fff57cdb49b8ef149689e71da4e820a  -
+shmem_quiet_example.c               3+    60      0  doc     733700e8d5000422b3303d43563e78fbf1b4296769d7bee15b75c9ab39ff7db7  -
+shmem_sync_example.c                even  60      0  derived 16e76e02a3d6de51773c2752206b23445010ad23bfc73a91ca4e9e3cd5fad52c  -
+shmem_test_example1.c               2+    60      0  derived c9d4962f532892c0ceebd3ce11b0c713e5c3c9aee92b3033d6b0b6331f15d40f  -
+writing_shmem_example.c             2+    60      0  doc     f906cd7d5c14dfbfc6973cc4605454dc5bdf22bb463d03f73dcee07bcdf3fc6a  -
+writing_shmem_example.output        -     -       -  -       78a982412e684e17990c784515a630ccce816c03eddf66e0fd9c4debb23f4ec4  -
