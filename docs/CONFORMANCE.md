@@ -211,9 +211,15 @@ document. Each is specified in full in
 - **Threading.** 1.3 has no thread-support API. The C library assumes the
   1.3 model: one application thread calls OpenSHMEM. The opt-in progress
   thread is internal.
-- **Header contents.** `shmem.h` contains only names defined by the 1.3
-  specification, apart from its include guard `OPENSHMEM_RS_SHMEM_H`. This
-  is checked by `tools/header_namespace.py`, which allowlists the guard. `shmemx.h` exists
+- **Header contents.** `shmem.h` contains only names defined by the
+  specification, apart from a reviewed set of implementation macros: its
+  include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation attribute macro
+  `SHMEM_DEPRECATED` (with the `SHMEM_NO_DEPRECATION_WARNINGS` opt-out it
+  tests) and, in C11 and later, `_OSHRS_C11_FIRST`, the argument splitter
+  of the context-arity generics. Since #128 it declares the whole 1.4
+  surface, a superset of the 226 1.3 routines; the 1.4-only routines are not
+  exported yet (see below). This is checked by `tools/header_namespace.py`,
+  which allowlists exactly those macros. `shmemx.h` exists
   and declares no extensions.
 - **Environment.** The four 1.3 variables (`SMA_VERSION`, `SMA_INFO`,
   `SMA_SYMMETRIC_SIZE`, `SMA_DEBUG`) are implemented, and each is also read
@@ -222,11 +228,20 @@ document. Each is specified in full in
   fine for a 1.3 claim, since 1.3 defines only the `SMA_` names.
 - **Deprecated 1.3 surface.** The cache-management routines are no-ops, as
   1.3 allows. The `_SHMEM_*` constant spellings equal their 1.3 names.
+  Since #128 every routine 1.4 deprecates (including 1.3 names such as
+  `shmem_int_fadd` and `shmem_long_wait`) is declared with a deprecation
+  attribute, so a 1.3 program that calls one gets a compiler warning (an
+  error under `-Werror`); the symbols are still exported. Defining
+  `SHMEM_NO_DEPRECATION_WARNINGS` before `#include <shmem.h>` removes the
+  attribute.
 
 ## Not part of a 1.3 claim
 
-These are OpenSHMEM 1.4 and later features. They are not declared in
-`shmem.h`, and the claim above neither requires nor includes them. (Similar
+These are OpenSHMEM 1.4 and later features. The 1.4 ones are declared in
+`shmem.h` (#128) but not exported by `libopenshmem` yet
+(`openshmem-c/spec/expected-missing.txt`), so a program that calls one does
+not link; the claim above neither requires nor includes them. The later
+ones are not declared. (Similar
 1.3 names are in the claim. For example, `shmem_test_lock` is a 1.3 routine,
 one of the 226, and it is declared in `shmem.h`.)
 

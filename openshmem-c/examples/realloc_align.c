@@ -10,6 +10,10 @@
  * power of two, clamped to [16 B, 1 GiB], so every power-of-two alignment
  * up to A succeeds (given room) and every larger one returns NULL on every
  * PE, whatever addresses ASLR gave the heaps. */
+/* Also exercises the deprecated shrealloc/shmemalign/shfree on purpose (1.4
+ * still requires them): opt out of shmem.h's deprecation attribute
+ * (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdint.h>
 #include <stdio.h>

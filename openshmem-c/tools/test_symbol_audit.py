@@ -74,6 +74,24 @@ class Audit(unittest.TestCase):
         self.assertTrue(any("non-spec" in p and "shmem_bogus" in p and "SHMEM_BOGUS" in p for p in problems),
                         problems)
 
+    def test_non_spec_exports_of_either_kind_fail(self):
+        # A SHMEM_* code symbol and a shmem_* data symbol are non-spec too.
+        _, problems = self.run_audit(text=self.text | {"SHMEM_BOGUS_FN"}, data={"shmem_bogus_obj"})
+        self.assertTrue(any("non-spec" in p and "SHMEM_BOGUS_FN" in p and "shmem_bogus_obj" in p
+                            for p in problems), problems)
+
+    def test_handle_exported_as_text_fails(self):
+        # #153 gate note 1: a code symbol named like the handle is not the
+        # handle; it must fail even while the handle is still listed.
+        _, problems = self.run_audit(text=self.text | {"SHMEM_CTX_DEFAULT"})
+        self.assertTrue(any("wrong symbol kind" in p and "SHMEM_CTX_DEFAULT" in p for p in problems), problems)
+
+    def test_function_exported_as_data_fails(self):
+        _, problems = self.run_audit(data={"shmem_sync_all"})
+        self.assertTrue(any("wrong symbol kind" in p and "shmem_sync_all" in p for p in problems), problems)
+        _, problems = self.run_audit(missing=self.missing - {"shmem_sync_all"}, data={"shmem_sync_all"})
+        self.assertTrue(any("wrong symbol kind" in p and "shmem_sync_all" in p for p in problems), problems)
+
     def test_unknown_or_duplicate_lines_fail(self):
         _, problems = self.run_audit(missing=self.missing | {"shmem_nonesuch"}, dups={"shmem_sync"})
         self.assertTrue(any("not in the v1.4 inventory: shmem_nonesuch" in p for p in problems), problems)
@@ -85,8 +103,14 @@ class Audit(unittest.TestCase):
 
 
 class Surface(unittest.TestCase):
-    def test_surface_is_a_subset(self):
+    def test_v13_baseline_is_a_subset(self):
         self.assertEqual(inventory.check_surface(inventory.baseline(), inventory.inventory()), [])
+
+    def test_header_surface_is_the_v14_inventory(self):
+        # #128: shmem.h declares the whole 1.4 inventory.
+        surface = inventory.header_surface()
+        self.assertEqual(surface, inventory.inventory())
+        self.assertEqual(inventory.check_surface(surface, inventory.inventory()), [])
 
     def test_surface_drift_is_caught(self):
         surface = inventory.baseline()
@@ -95,6 +119,36 @@ class Surface(unittest.TestCase):
         problems = inventory.check_surface(surface, inventory.inventory())
         self.assertTrue(any("shmem_bogus" in p for p in problems), problems)
         self.assertTrue(any("shmem_long_add" in p for p in problems), problems)
+
+    def generic(self, surface, name):
+        return next(g for g in surface["generics"] if g["name"] == name)
+
+    def test_ctx_table_drift_is_caught(self):
+        # #153 gate note 3: the context selection table is compared too.
+        surface = inventory.header_surface()
+        self.generic(surface, "shmem_put")["ctx_types"].append({"type": "int", "function": "shmem_ctx_long_put"})
+        problems = inventory.check_surface(surface, inventory.inventory())
+        self.assertTrue(any("shmem_put maps ctx_types" in p and "shmem_ctx_long_put" in p for p in problems),
+                        problems)
+
+    def test_ctx_table_on_a_generic_without_a_context_form(self):
+        surface = inventory.header_surface()
+        self.generic(surface, "shmem_test")["ctx_types"] = [{"type": "int", "function": "shmem_int_test"}]
+        problems = inventory.check_surface(surface, inventory.inventory())
+        self.assertTrue(any("shmem_test has a context table" in p for p in problems), problems)
+
+    def test_generic_target_must_be_declared(self):
+        surface = inventory.header_surface()
+        surface["functions"] = [f for f in surface["functions"] if f["name"] != "shmem_ctx_int_put"]
+        problems = inventory.check_surface(surface, inventory.inventory())
+        self.assertTrue(any("shmem_put targets functions the surface does not declare (ctx_types): "
+                            "shmem_ctx_int_put" in p for p in problems), problems)
+
+    def test_non_spec_handle_is_caught(self):
+        surface = inventory.header_surface()
+        surface["handles"].append({"name": "SHMEM_CTX_BOGUS"})
+        problems = inventory.check_surface(surface, inventory.inventory())
+        self.assertTrue(any("handles not in the v1.4 inventory: SHMEM_CTX_BOGUS" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

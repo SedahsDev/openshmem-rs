@@ -36,6 +36,9 @@
  * releases only after PE 0's "spinning" put, i.e. once PE 0 has left the
  * barrier and is about to spin, so on the base commit the hang does not
  * depend on barrier exit order (it hung on every launch on Beast). */
+/* Uses 1.3 AMO names (deprecated in 1.4, still required): opt out of
+ * shmem.h's deprecation attribute (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdio.h>
 #include <stdlib.h>

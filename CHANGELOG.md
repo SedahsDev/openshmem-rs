@@ -8,6 +8,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem.h` declares the OpenSHMEM 1.4 C surface (#128, slice 02 of
+  #126).** `tools/gen_header.py` renders the whole v1.4 inventory
+  (`spec/shmem14-api.json`): all 901 prototypes in their 1.4 spelling (the
+  wait and lock routines lose `volatile`, the complex reductions take
+  `_Complex`, 13 parameters are renamed), `SHMEM_THREAD_*` = 0..3,
+  `SHMEM_CTX_{SERIALIZED,PRIVATE,NOSTORE}` = 1L/2L/4L, `SHMEM_SYNC_SIZE` =
+  16, `typedef struct shmem_ctx_opaque *shmem_ctx_t`, the declaration
+  `extern const shmem_ctx_t SHMEM_CTX_DEFAULT` (the object is #145's; it
+  stays in `expected-missing.txt`), `_Noreturn shmem_global_exit` under
+  C11, and the 32 C11 generics, the RMA and `shmem_atomic_*` ones in both
+  arities (`shmem_put(ctx, ...)`). The `long` `shmem_wait_until` routine is
+  declared before its generic, so `#undef shmem_wait_until` reaches it.
+  The 49 deprecated routines are declared `SHMEM_DEPRECATED`
+  (`__attribute__((deprecated))`, or `[[deprecated]]` in C23 / C++14,
+  decision D3); defining `SHMEM_NO_DEPRECATION_WARNINGS` before the include
+  removes it. A 1.3 program that calls a deprecated name now gets a
+  warning. The `_SHMEM_*` constants stay plain aliases. Adds
+  `<mpp/shmem.h>` and `<mpp/shmemx.h>`. No new symbol is exported; a 1.4
+  routine is a link error until its slice lands. Version macros stay 1/3.
+  `header_namespace.py` classifies the typedef, the handle, the
+  deprecation attribute (exactly the deprecated routines carry it, none
+  under the opt-out) and `_Noreturn`, allowlists `SHMEM_DEPRECATED`,
+  `SHMEM_NO_DEPRECATION_WARNINGS` and the C11-only argument splitter
+  `_OSHRS_C11_FIRST`, checks the `mpp/` wrappers, and gains an opt-out C11
+  mode and C++14. `header_matrix.py` gains C++14 and TUs for the 1.4
+  constants, a `shmem_int_fadd` call that must fail under
+  `-Werror=deprecated-declarations`, per-routine deprecation coverage, the
+  opt-out, the `shmem_wait_until` address after `#undef`, `_Noreturn`, the
+  context-arity generics and `<mpp/shmem.h>`; its `_SHMEM_*` list now
+  rejects a deprecated constant that is not a `_SHMEM_` spelling.
+  `symbol_audit.py` fails on a routine exported as data or a handle as code,
+  and on a non-spec `SHMEM_*` code or `shmem_*` data symbol.
+  `inventory.check_surface` also compares the context selection tables.
+  Our examples and tests that call deprecated names on purpose define the
+  opt-out.
+
 - **SOS v1.4.5 scope list (#130, slice 04 of #126).**
   `openshmem-c/spec/sos145-scope.txt` classes all 134 files under
   `test/unit/` (118) and `test/spec-example/` (16) of the cached Sandia
