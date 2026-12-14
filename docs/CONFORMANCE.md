@@ -216,11 +216,10 @@ document. Each is specified in full in
   is checked by `tools/header_namespace.py`, which allowlists the guard. `shmemx.h` exists
   and declares no extensions.
 - **Environment.** The four 1.3 variables (`SMA_VERSION`, `SMA_INFO`,
-  `SMA_SYMMETRIC_SIZE`, `SMA_DEBUG`) are implemented. `SHMEM_SYMMETRIC_SIZE`
-  (the 1.4 spelling) is accepted as an alias, read only when
-  `SMA_SYMMETRIC_SIZE` is unset. When both are set, `SMA_SYMMETRIC_SIZE`
-  wins, which is the reverse of 1.4's rule. That is fine for a 1.3 claim,
-  since 1.3 defines only the `SMA_` name.
+  `SMA_SYMMETRIC_SIZE`, `SMA_DEBUG`) are implemented, and each is also read
+  under its 1.4 `SHMEM_` spelling. When both spellings are set, the
+  `SHMEM_` one wins, which is 1.4's rule; `SMA_` is still accepted. That is
+  fine for a 1.3 claim, since 1.3 defines only the `SMA_` names.
 - **Deprecated 1.3 surface.** The cache-management routines are no-ops, as
   1.3 allows. The `_SHMEM_*` constant spellings equal their 1.3 names.
 
