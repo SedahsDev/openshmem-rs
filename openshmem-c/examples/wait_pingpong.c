@@ -18,6 +18,10 @@
  * timeout reports it as a FAIL. Does NOT test partial updates (see
  * tests-c/wait_tear_probe.c) or passive progress (the waiter is inside the
  * library throughout). */
+/* Covers the deprecated shmem_wait / shmem_TYPE_wait / long shmem_wait_until
+ * on purpose (1.4 still requires them): opt out of shmem.h's deprecation
+ * attribute (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdio.h>
 

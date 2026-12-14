@@ -15,6 +15,10 @@
  * the writer's store is a property of the transport (see the core's
  * `sync` module docs for the per-transport table).
  * Exit status: 0 (counts are printed by PE 0; tears do not fail the run). */
+/* Probes the deprecated shmem_wait / shmem_TYPE_wait routines too (1.4 still
+ * requires them): opt out of shmem.h's deprecation attribute (decision D3,
+ * #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdio.h>
 #include <stdlib.h>

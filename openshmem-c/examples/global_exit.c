@@ -19,6 +19,9 @@
  * exit-event handler is the only way out. A survivor that did pass would
  * print the line below and exit 1; the smoke script fails the run on that
  * line, on any status other than 3, and on a missing flushed line. */
+/* Uses the 1.3 name shmem_long_inc (deprecated in 1.4, still required):
+ * opt out of shmem.h's deprecation attribute (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdio.h>
 

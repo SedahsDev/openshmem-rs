@@ -98,10 +98,16 @@ def audit(api, baseline, expected_missing, dups, text, data):
     if stale:
         problems.append("exported but still listed in expected-missing.txt (%d): %s"
                         % (len(stale), ", ".join(stale)))
-    extra = sorted(s for s in text - functions if s.startswith("shmem_"))
-    extra += sorted(s for s in data - handles if s.startswith("SHMEM_"))
+    extra = sorted(s for s in (text | data) - spec if s.startswith(("shmem_", "SHMEM_")))
     if extra:
         problems.append("non-spec shmem_*/SHMEM_* exports (use shmemx_ in shmemx.h): %s" % ", ".join(extra))
+    # A routine must be a text symbol and a handle a data symbol. Without
+    # this, a handle exported as code (or a routine as data) would be
+    # neither "exported" for the stale check nor an extra symbol.
+    wrong_kind = sorted((handles & text) | (functions & data))
+    if wrong_kind:
+        problems.append("spec symbols exported with the wrong symbol kind (routines must be text, handles "
+                        "data): %s" % ", ".join(wrong_kind))
     dropped = sorted(v13 - functions)
     if dropped:
         problems.append("v1.3 routines missing from the %s inventory: %s" % (api["version"], ", ".join(dropped)))
