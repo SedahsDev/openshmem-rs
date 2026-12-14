@@ -5,9 +5,10 @@
 # under each environment configuration below, at every np given.
 #
 #   capacity rows   the heap holds exactly SMA_TEST_EXPECT_BYTES on every
-#                   PE (SMA_SYMMETRIC_SIZE, its K/M/G extension, 16-byte
-#                   rounding, SMA-over-alias precedence, the alias alone,
-#                   the 64 MiB default); rc 0; no version/info output.
+#                   PE (SHMEM_SYMMETRIC_SIZE and the deprecated
+#                   SMA_SYMMETRIC_SIZE, the K/M/G extension, 16-byte
+#                   rounding, SHMEM-over-SMA precedence (#139), each name
+#                   alone, the 64 MiB default); rc 0; no version/info output.
 #   abort rows      a malformed / overflowing / non-UTF-8 size value aborts
 #                   shmem_init on EVERY PE: each rank exits rc 1, each
 #                   rank's stderr carries the error naming the variable, and
@@ -19,9 +20,11 @@
 #                   policy, not the library's. One extra row per np keeps
 #                   the default launcher policy and checks the job fails
 #                   (rc != 0) with the error reported and no rank initialized.
-#   info rows       SMA_VERSION / SMA_INFO print exactly once, from rank 0
-#                   (stdout); SMA_DEBUG prints init/finalize trace lines on
-#                   every rank (stderr).
+#   info rows       SHMEM_VERSION / SHMEM_INFO (and their SMA_ names) print
+#                   exactly once, from rank 0 (stdout); SHMEM_DEBUG or
+#                   SMA_DEBUG prints init/finalize trace lines on every rank
+#                   (stderr), including one "is ignored" line per variable
+#                   set under both names.
 #
 # Usage: openshmem-c/tools/sma_env_check.sh [np ...]   (default: 2 3)
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (PRRTE lib
@@ -58,7 +61,8 @@ chmod +x "$wrap"
 
 # The variables under test are cleared for every row, then set per row.
 clean=(-u SMA_SYMMETRIC_SIZE -u SHMEM_SYMMETRIC_SIZE -u SMA_VERSION -u SMA_INFO
-       -u SMA_DEBUG -u SMA_TEST_EXPECT_BYTES)
+       -u SMA_DEBUG -u SHMEM_VERSION -u SHMEM_INFO -u SHMEM_DEBUG
+       -u SMA_TEST_EXPECT_BYTES)
 
 fail=0
 verdict() { # verdict <ok?> <label> <np> <rc> <dir> <detail>
@@ -140,62 +144,93 @@ default_launcher_abort_row() { # as abort_row, under prterun's default policy
 }
 
 info_rows() {
-    local np r rc ok
+    local np r rc ok name
     for np in "${nps[@]}"; do
-        launch "SMA_VERSION" "$np" -- SMA_TEST_EXPECT_BYTES=67108864 SMA_VERSION=1
-        rc=$? ok=1
-        [ "$rc" -eq 0 ] || ok=0
-        local rank0 others=0
-        rank0=$(count "^openshmem-rs [0-9]+\.[0-9]+\.[0-9]+ \(OpenSHMEM 1\.3, [a-z]+ transport\)$" "$row_dir/rank0.out")
-        for ((r = 1; r < np; r++)); do
-            others=$((others + $(count "openshmem-rs [0-9]" "$row_dir/rank$r.out")))
+        for name in SHMEM_VERSION SMA_VERSION; do
+            launch "$name" "$np" -- SMA_TEST_EXPECT_BYTES=67108864 "$name=1"
+            rc=$? ok=1
+            [ "$rc" -eq 0 ] || ok=0
+            local rank0 others=0
+            rank0=$(count "^openshmem-rs [0-9]+\.[0-9]+\.[0-9]+ \(OpenSHMEM 1\.3, [a-z]+ transport\)$" "$row_dir/rank0.out")
+            for ((r = 1; r < np; r++)); do
+                others=$((others + $(count "openshmem-rs [0-9]" "$row_dir/rank$r.out")))
+            done
+            for ((r = 0; r < np; r++)); do
+                others=$((others + $(count "openshmem-rs [0-9]" "$row_dir/rank$r.err")))
+            done
+            { [ "$rank0" -eq 1 ] && [ "$others" -eq 0 ]; } || ok=0
+            verdict "$ok" "$name=1: one version line, rank 0" "$np" "$rc" "$row_dir" "rank0=$rank0 elsewhere=$others"
         done
-        for ((r = 0; r < np; r++)); do
-            others=$((others + $(count "openshmem-rs [0-9]" "$row_dir/rank$r.err")))
-        done
-        { [ "$rank0" -eq 1 ] && [ "$others" -eq 0 ]; } || ok=0
-        verdict "$ok" "SMA_VERSION=1: one version line, rank 0" "$np" "$rc" "$row_dir" "rank0=$rank0 elsewhere=$others"
 
         # "any" value (§Environment Variables): an empty value enables it.
-        launch "SMA_INFO" "$np" -- SMA_TEST_EXPECT_BYTES=67108864 SMA_INFO=
-        rc=$? ok=1
-        [ "$rc" -eq 0 ] || ok=0
-        local header vars=0 v
-        header=$(count "^openshmem-rs environment variables" "$row_dir/rank0.out")
-        for v in SMA_VERSION SMA_INFO SMA_SYMMETRIC_SIZE SMA_DEBUG SHMEM_SYMMETRIC_SIZE; do
-            [ "$(count "^  $v$" "$row_dir/rank0.out")" -eq 1 ] && vars=$((vars + 1))
+        # The help text lists the SHMEM_ names, then the SMA_ aliases.
+        for name in SHMEM_INFO SMA_INFO; do
+            launch "$name" "$np" -- SMA_TEST_EXPECT_BYTES=67108864 "$name="
+            rc=$? ok=1
+            [ "$rc" -eq 0 ] || ok=0
+            local header vars=0 v
+            header=$(count "^openshmem-rs environment variables" "$row_dir/rank0.out")
+            for v in SHMEM_VERSION SHMEM_INFO SHMEM_SYMMETRIC_SIZE SHMEM_DEBUG \
+                     SMA_VERSION SMA_INFO SMA_SYMMETRIC_SIZE SMA_DEBUG; do
+                [ "$(count "^  $v$" "$row_dir/rank0.out")" -eq 1 ] && vars=$((vars + 1))
+            done
+            [ "$(count "^deprecated aliases" "$row_dir/rank0.out")" -eq 1 ] || ok=0
+            others=0
+            for ((r = 1; r < np; r++)); do
+                others=$((others + $(count "openshmem-rs environment|^  SMA_|^  SHMEM_" "$row_dir/rank$r.out")))
+            done
+            { [ "$header" -eq 1 ] && [ "$vars" -eq 8 ] && [ "$others" -eq 0 ]; } || ok=0
+            verdict "$ok" "$name='': help text once, rank 0" "$np" "$rc" "$row_dir" "rank0-header=$header vars=$vars/8 elsewhere=$others"
         done
-        others=0
-        for ((r = 1; r < np; r++)); do
-            others=$((others + $(count "openshmem-rs environment|^  SMA_" "$row_dir/rank$r.out")))
-        done
-        { [ "$header" -eq 1 ] && [ "$vars" -eq 5 ] && [ "$others" -eq 0 ]; } || ok=0
-        verdict "$ok" "SMA_INFO='': help text once, rank 0" "$np" "$rc" "$row_dir" "rank0-header=$header vars=$vars/5 elsewhere=$others"
 
-        launch "SMA_DEBUG" "$np" -- SMA_TEST_EXPECT_BYTES=1048576 SMA_SYMMETRIC_SIZE=1048576 \
-            SHMEM_SYMMETRIC_SIZE=4194304 SMA_DEBUG=1
+        # Both names of the size and debug variables set: the SHMEM_ ones
+        # win, and the trace says which SMA_ ones were ignored.
+        launch "SHMEM_DEBUG + SMA_DEBUG" "$np" -- SMA_TEST_EXPECT_BYTES=1048576 \
+            SHMEM_SYMMETRIC_SIZE=1048576 SMA_SYMMETRIC_SIZE=4194304 SHMEM_DEBUG=1 SMA_DEBUG=1
         rc=$? ok=1
         [ "$rc" -eq 0 ] || ok=0
         local traced=0 e
         for ((r = 0; r < np; r++)); do
             e="$row_dir/rank$r.err"
-            if [ "$(count "^openshmem\[debug\] pe $r: init: symmetric heap capacity 1048576 bytes \(requested 1048576 via SMA_SYMMETRIC_SIZE\)" "$e")" -eq 1 ] &&
-               [ "$(count "^openshmem\[debug\] pe $r: init: SHMEM_SYMMETRIC_SIZE is ignored" "$e")" -eq 1 ] &&
+            if [ "$(count "^openshmem\[debug\] pe $r: init: symmetric heap capacity 1048576 bytes \(requested 1048576 via SHMEM_SYMMETRIC_SIZE\)" "$e")" -eq 1 ] &&
+               [ "$(count "^openshmem\[debug\] pe $r: init: SMA_SYMMETRIC_SIZE is ignored: SHMEM_SYMMETRIC_SIZE takes precedence$" "$e")" -eq 1 ] &&
+               [ "$(count "^openshmem\[debug\] pe $r: init: SMA_DEBUG is ignored: SHMEM_DEBUG takes precedence$" "$e")" -eq 1 ] &&
+               [ "$(count "^openshmem\[debug\] pe $r: init: [A-Z_]+ is ignored" "$e")" -eq 2 ] &&
                [ "$(count "^openshmem\[debug\] pe $r: init: complete$" "$e")" -eq 1 ] &&
                [ "$(count "^openshmem\[debug\] pe $r: finalize: complete$" "$e")" -eq 1 ]; then
                 traced=$((traced + 1))
             fi
         done
         [ "$traced" -eq "$np" ] || ok=0
-        verdict "$ok" "SMA_DEBUG=1: trace lines on every rank" "$np" "$rc" "$row_dir" "ranks-traced=$traced/$np"
+        verdict "$ok" "SHMEM_DEBUG=1 SMA_DEBUG=1: trace, SHMEM wins" "$np" "$rc" "$row_dir" "ranks-traced=$traced/$np"
+
+        # Each debug name alone: trace lines, and no "is ignored" line.
+        for name in SHMEM_DEBUG SMA_DEBUG; do
+            launch "$name alone" "$np" -- SMA_TEST_EXPECT_BYTES=67108864 "$name="
+            rc=$? ok=1
+            [ "$rc" -eq 0 ] || ok=0
+            traced=0
+            for ((r = 0; r < np; r++)); do
+                e="$row_dir/rank$r.err"
+                if [ "$(count "^openshmem\[debug\] pe $r: init: symmetric heap capacity 67108864 bytes \(requested 67108864 via default\)" "$e")" -eq 1 ] &&
+                   [ "$(count "is ignored" "$e")" -eq 0 ] &&
+                   [ "$(count "^openshmem\[debug\] pe $r: finalize: complete$" "$e")" -eq 1 ]; then
+                    traced=$((traced + 1))
+                fi
+            done
+            [ "$traced" -eq "$np" ] || ok=0
+            verdict "$ok" "$name='': trace lines on every rank" "$np" "$rc" "$row_dir" "ranks-traced=$traced/$np"
+        done
     done
 }
 
 capacity_row "SMA_SYMMETRIC_SIZE=1048576"              1048576  SMA_SYMMETRIC_SIZE=1048576
 capacity_row "SMA_SYMMETRIC_SIZE=1M (K/M/G extension)" 1048576  SMA_SYMMETRIC_SIZE=1M
 capacity_row "SMA_SYMMETRIC_SIZE=1000 (16-byte round)" 1008     SMA_SYMMETRIC_SIZE=1000
-capacity_row "SMA=1048576 + alias=4194304: SMA wins"   1048576  SMA_SYMMETRIC_SIZE=1048576 SHMEM_SYMMETRIC_SIZE=4194304
-capacity_row "SHMEM_SYMMETRIC_SIZE=2097152 (alias)"    2097152  SHMEM_SYMMETRIC_SIZE=2097152
+capacity_row "SHMEM=1M + SMA=2M: SHMEM wins"           1048576  SHMEM_SYMMETRIC_SIZE=1M SMA_SYMMETRIC_SIZE=2M
+capacity_row "SHMEM=4096 + SMA=garbage: SMA not parsed" 4096    SHMEM_SYMMETRIC_SIZE=4096 SMA_SYMMETRIC_SIZE=garbage
+capacity_row "SHMEM_SYMMETRIC_SIZE=2097152"            2097152  SHMEM_SYMMETRIC_SIZE=2097152
+capacity_row "SHMEM_SYMMETRIC_SIZE=1000 (16-byte round)" 1008   SHMEM_SYMMETRIC_SIZE=1000
 capacity_row "neither set: 64 MiB default"             67108864
 
 abort_row "SMA_SYMMETRIC_SIZE=garbage" \
@@ -221,11 +256,13 @@ abort_row "SMA_SYMMETRIC_SIZE=MAX_SYMMETRIC_SIZE+1" \
 # an overflow of the variable.
 abort_row "SMA_SYMMETRIC_SIZE=isize::MAX & ~15 (the pre-#94 maximum)" \
     "SMA_SYMMETRIC_SIZE overflows" SMA_SYMMETRIC_SIZE=9223372036854775792
-abort_row "SMA garbage + valid alias: no fallback" \
-    "SMA_SYMMETRIC_SIZE is not a non-negative integer" SMA_SYMMETRIC_SIZE=garbage SHMEM_SYMMETRIC_SIZE=1048576
+abort_row "SHMEM garbage + valid SMA: no fallback" \
+    "SHMEM_SYMMETRIC_SIZE is not a non-negative integer" SHMEM_SYMMETRIC_SIZE=garbage SMA_SYMMETRIC_SIZE=1048576
 abort_row "SMA_SYMMETRIC_SIZE non-UTF-8" \
     "SMA_SYMMETRIC_SIZE is not valid UTF-8" "SMA_SYMMETRIC_SIZE=$(printf '64\377')"
-abort_row "SHMEM_SYMMETRIC_SIZE=1.5 (alias)" \
+abort_row "SHMEM_SYMMETRIC_SIZE non-UTF-8" \
+    "SHMEM_SYMMETRIC_SIZE is not valid UTF-8" "SHMEM_SYMMETRIC_SIZE=$(printf '64\377')"
+abort_row "SHMEM_SYMMETRIC_SIZE=1.5" \
     "SHMEM_SYMMETRIC_SIZE is not a non-negative integer" SHMEM_SYMMETRIC_SIZE=1.5
 default_launcher_abort_row "garbage, default prterun policy" \
     "SMA_SYMMETRIC_SIZE is not a non-negative integer" SMA_SYMMETRIC_SIZE=garbage

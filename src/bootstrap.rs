@@ -136,8 +136,8 @@ fn get_u64(peer_proc: &pmix::Proc, get_key: &[u8]) -> Result<u64> {
 /// and capacity (`shmem.heap.size`) alongside the address/heap-descriptor/
 /// base triple, and each PE verifies every peer published the same values
 /// before an endpoint is created. A job that disagrees on
-/// `SHMEM_SYMMETRIC_HEAP_ALLOCATE` or the heap size (`SMA_SYMMETRIC_SIZE`,
-/// or its alias `SHMEM_SYMMETRIC_SIZE`; see
+/// `SHMEM_SYMMETRIC_HEAP_ALLOCATE` or the heap size (`SHMEM_SYMMETRIC_SIZE`,
+/// or its deprecated alias `SMA_SYMMETRIC_SIZE`; see
 /// [`crate::symheap::HeapConfig`]) fails
 /// initialization instead of producing a silently misaligned heap: symmetric
 /// offsets only denote the same range on every PE when the mode and size
@@ -218,8 +218,8 @@ pub fn handshake(
         if peer_alloc != heap.alloc_mode().as_u64() || peer_heap_size != heap.capacity() as u64 {
             return Err(Error::Internal(
                 "peer PE bootstrapped a mismatched symmetric heap: every PE \
-                 must run with the same SMA_SYMMETRIC_SIZE (or alias \
-                 SHMEM_SYMMETRIC_SIZE) and SHMEM_SYMMETRIC_HEAP_ALLOCATE",
+                 must run with the same SHMEM_SYMMETRIC_SIZE (or deprecated \
+                 SMA_SYMMETRIC_SIZE) and SHMEM_SYMMETRIC_HEAP_ALLOCATE",
             ));
         }
         // Executable identity (§shmem_pe_accessible): only a peer running

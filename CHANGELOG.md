@@ -594,6 +594,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **`SHMEM_*` environment variables win over `SMA_*` (#139, slice 12 of
+  #126).** `SHMEM_VERSION`, `SHMEM_INFO`, `SHMEM_SYMMETRIC_SIZE` and
+  `SHMEM_DEBUG` are read, and so are their deprecated 1.3 names
+  `SMA_VERSION`, `SMA_INFO`, `SMA_SYMMETRIC_SIZE` and `SMA_DEBUG`. When both
+  names of a variable are set, the `SHMEM_` one wins (1.4
+  §Environment Variables); before, `SMA_SYMMETRIC_SIZE` beat
+  `SHMEM_SYMMETRIC_SIZE`, and `SHMEM_VERSION`/`SHMEM_INFO`/`SHMEM_DEBUG`
+  were not read at all. One helper decides it for all four
+  (`env::SpecVar::select`). The ignored `SMA_` value is never parsed, so a
+  malformed one next to a valid `SHMEM_` value is not an error. The
+  `SHMEM_DEBUG` trace prints one `init: SMA_<X> is ignored: SHMEM_<X> takes
+  precedence` line per variable set under both names, and the `SHMEM_INFO`
+  text lists the `SHMEM_` names first and the `SMA_` names as deprecated
+  aliases. Breaking (Rust API): `symheap::SYMMETRIC_SIZE_ENV`,
+  `symheap::SYMMETRIC_SIZE_ALIAS_ENV` and `env::{VERSION,INFO,DEBUG}_ENV`
+  are replaced by the `env::SpecVar` constants `env::{VERSION, INFO,
+  SYMMETRIC_SIZE, DEBUG}`; `SizeSource` is `Shmem | Sma | Default` (was
+  `Sma | Alias | Default`); `HeapConfig::from_values` takes the `SHMEM_`
+  value first. `docs/CONFORMANCE.md`'s environment sentence and
+  `openshmem-c/README.md` state the new rule; `tools/sma_env_check.sh`
+  covers both names of all four variables. Version macros stay 1/3.
+
 - **Pure refactor, extraction for the upcoming compile-time transport option**:
   the transport surface (`UcxTransport` and the operations the crate's modules
   perform on it) moved into a sealed internal abstraction,

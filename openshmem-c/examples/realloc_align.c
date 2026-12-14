@@ -27,13 +27,14 @@ static void die(const char *what) {
     shmem_global_exit(1);
 }
 
-/* The heap size libopenshmem uses: SMA_SYMMETRIC_SIZE, else
- * SHMEM_SYMMETRIC_SIZE, else 64 MiB; bytes with an optional K/M/G suffix
- * (the library rejects malformed values at init, so none reach here). */
+/* The heap size libopenshmem uses: SHMEM_SYMMETRIC_SIZE, else the
+ * deprecated SMA_SYMMETRIC_SIZE, else 64 MiB; bytes with an optional K/M/G
+ * suffix (the library rejects malformed values at init, so none reach
+ * here). */
 static size_t heap_size(void) {
-    const char *value = getenv("SMA_SYMMETRIC_SIZE");
+    const char *value = getenv("SHMEM_SYMMETRIC_SIZE");
     if (value == NULL) {
-        value = getenv("SHMEM_SYMMETRIC_SIZE");
+        value = getenv("SMA_SYMMETRIC_SIZE");
     }
     if (value == NULL) {
         return (size_t) 64 << 20;
