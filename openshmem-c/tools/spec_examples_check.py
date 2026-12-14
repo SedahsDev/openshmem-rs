@@ -256,9 +256,10 @@ def writing_shmem_example(np, out, src):
 def shmem_barrier_example_14(np, out, src):
     # v1.4 dropped the unordered local store. After the even-PE barrier each
     # even PE's x is 4 (the predecessor's put); odd PEs are never targeted
-    # at an even np and stay 10101. At an odd np the active set includes a
-    # PE that never enters the barrier, so the example is not judged there
-    # (table rule `even`).
+    # at an even np and stay 10101. The active set is exactly the even PEs
+    # at any np, but at an odd np the last even PE's (me+2)%npes put lands
+    # in PE 1, which is outside the barrier, so PE 1's x is unordered (as in
+    # the 1.3 checker): the example is not judged there (table rule `even`).
     def verdict():
         if np % 2:
             return "shmem_barrier_example is only checked at an even np (got %d)" % np

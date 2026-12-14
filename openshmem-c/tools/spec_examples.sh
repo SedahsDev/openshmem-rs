@@ -24,7 +24,9 @@
 # commit. 1.3 only: with no usable SPEC_DIR the commit is fetched into
 # $SPEC_CACHE (default ~/.cache/openshmem-rs/specification-74902a8). 1.4
 # never fetches: it sets GIT_NO_LAZY_FETCH=1 (so a blobless clone cannot
-# reach the network either) and exits 2 without a local clone. Every file's
+# reach the network either) and exits 2 when SPEC_DIR holds neither the
+# commit nor an example_code/ directory (a directory without the commit's
+# bytes exits 2 at the sha256 check instead). Every file's
 # sha256 must match the table before anything is built: the harness only
 # ever runs the exact bytes that were inspected. The table must list exactly
 # the C files example_code/ holds at that commit, and the output checkers
@@ -41,11 +43,16 @@
 #   1. compile with `oshcc -O2 -DSHMEM_NO_DEPRECATION_WARNINGS
 #      -Werror=deprecated-declarations -c` in the compiler's default C
 #      dialect, under LC_ALL=C (ASCII quotes in the diagnostics). The opt-out
-#      macro is decision D3's: shmem.h marks deprecated names and the
-#      examples still call some, so the macro must silence them, and the
-#      -Werror=deprecated-declarations makes a broken opt-out fail here.
+#      macro is decision D3's: shmem.h declares the 49 deprecated routines
+#      SHMEM_DEPRECATED (#128) and the examples still call some, so the macro
+#      must silence them, and -Werror=deprecated-declarations makes a broken
+#      opt-out fail here. The pair discriminates: with this shmem.h a call of
+#      shmem_int_fadd fails under -Werror=deprecated-declarations alone and
+#      compiles once -DSHMEM_NO_DEPRECATION_WARNINGS is added (gcc 14.2).
 #      There is no other -Werror (the sources are the specification's, not
-#      ours; warnings stay in the compile log). That is the compile stage;
+#      ours; warnings stay in the compile log). tools/spec_examples14_xfail.py
+#      reads the `cflags` array below, so its objects are built the same
+#      way. That is the compile stage;
 #      then link with `oshcc -lm` (link stage; a routine libopenshmem does
 #      not export yet fails here);
 #   2. run it through oshrun at every requested np its rule admits (others
@@ -128,6 +135,10 @@ mode=
 if git -C "$spec_dir" cat-file -e "$commit^{commit}" 2>/dev/null; then
     mode=git
 elif [ -d "$spec_dir/example_code" ]; then
+    # Copy the files from the directory as they are. This includes a git
+    # checkout that lacks the pinned commit: it is not refused here, but by
+    # the sha256 check below (exit 2) unless its example_code/ holds exactly
+    # the pinned bytes. Nothing is fetched on this path either.
     mode=dir
 elif [ "$may_fetch" -eq 1 ]; then
     spec_dir=${SPEC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/openshmem-rs/specification-74902a8}

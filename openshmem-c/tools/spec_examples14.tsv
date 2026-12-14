@@ -38,10 +38,13 @@
 # FUNNELED run.
 #
 # shmem_barrier_example and shmem_sync_example synchronize an even-PE active
-# set (PE_start 0, logPE_stride 1, size ceil(npes/2)). At an odd np that set
-# includes a PE that never enters the call, so the rule is "even", as in the
-# 1.3 table. shmem_sync_example is expected-fail at compile today; the rule
-# is set now so the slice that makes it pass does not hang at np 3.
+# set (PE_start 0, logPE_stride 1, size ceil(npes/2)): exactly the even PEs,
+# and every one of them makes the call, at any np. The rule is still "even",
+# as in the 1.3 table, because each even PE puts into (me+2)%npes: at an odd
+# np the last even PE targets PE 1, which is outside the active set and
+# prints x without synchronizing, so PE 1 may print 10101 or 4.
+# shmem_sync_example is expected-fail at link today; the rule is set now so
+# the slice that makes it pass is judged only where its output is defined.
 #
 # rc notes: every v1.4 C program returns 0 from main (1.3's cswap/fence/ptr
 # examples returned 1). The global_exit example runs in an empty directory
