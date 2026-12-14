@@ -39,6 +39,8 @@ CONFIGS = {
     "N2": ("documented non-conformant", "libfabric", "libfabric, FI_PROVIDER='tcp;ofi_rxm', "
            "OPENSHMEM_RS_FI_PROGRESS unset (MANUAL progress)", False,
            "recorded, not gated (§Execution Model, progress without offload)"),
+    "SOS145": ("recorded", "default", "UCX, UCX_TLS unset (sysv/posix + cma on one host)", False,
+               "SOS v1.4.5 in-scope unit tests; recorded, not gated until slice 22"),
 }
 SUITES = {
     "sos_negative": "SOS harness negative checks",
@@ -48,10 +50,11 @@ SUITES = {
     "spec_examples": "OpenSHMEM 1.3 specification example_code (74902a8, tools/spec_examples.sh)",
     "sos_unit": "SOS v1.3.5 test/unit (tools/sos_tests.sh)",
     "sos_spec_example": "SOS v1.4.5 test/spec-example (SOS_SUITE=spec-example tools/sos_tests.sh)",
+    "sos_unit145": "SOS v1.4.5 test/unit in-scope (SOS_SUITE=unit145 tools/sos_tests.sh)",
     "smoke": "openshmem-c/examples (tools/dvm_smoke.sh)",
 }
 ORDER = ["sos_negative", "progress_matrix", "init_mode", "symbols", "spec_examples", "sos_unit",
-         "sos_spec_example", "smoke"]
+         "sos_spec_example", "sos_unit145", "smoke"]
 
 RUN_RE = re.compile(r"^(PASS|FAIL|SKIP)\s+np(\d+)\s+(\S+)\s*(.*)$")
 VERDICT_RE = re.compile(r"^(pass|xfail|STALE|FAIL|ignored|skip|NOTE)\s+(\S+)\s*(.*)$")
@@ -122,7 +125,7 @@ def parse_suite(suite, log, out):
             t = test(m.group(1))
             t["verdict"], t["detail"] = "FAIL", "build failed"
             continue
-        if suite in ("spec_examples", "sos_unit", "sos_spec_example"):
+        if suite in ("spec_examples", "sos_unit", "sos_spec_example", "sos_unit145"):
             m = VERDICT_RE.match(line)
             if m:
                 t = test(m.group(2))

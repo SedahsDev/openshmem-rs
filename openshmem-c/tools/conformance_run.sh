@@ -25,6 +25,10 @@
 #                 progress (OPENSHMEM_RS_FI_PROGRESS unset): documented as NOT
 #                 conformant for the same §Progress reason as N1 (#59
 #                 decision). Recorded, never gated.
+#   SOS145 recorded default build, UCX_TLS unset: SOS v1.4.5 test/unit
+#                 in-scope class only (SOS_SUITE=unit145). Recorded, never
+#                 gated, so the matrix can show the number without failing
+#                 the 1.3 claim. Slice 22 adds the gated row.
 # Suites per C1/C2/N1/C3/C4/N2 configuration, each one an existing tool run
 # unchanged:
 #   symbols           tools/symbol_audit.py <that build's libopenshmem.so>
@@ -95,20 +99,20 @@
 # PKG_CONFIG_PATH for UCX, FI_PREFIX (default ~/opt/libfabric; its lib dir is
 # prepended to LD_LIBRARY_PATH for the libfabric builds and rows), NPS
 # (default "2 3 4", every configuration), CONFIGS (default
-# "C1 C2 N1 C3 C4 N2"), SUITE_TIMEOUT (seconds per suite run, default 5400; a
+# "C1 C2 N1 C3 C4 N2 SOS145"), SUITE_TIMEOUT (seconds per suite run, default 5400; a
 # suite that hits it is recorded as TIMEOUT), OUT, RESULTS_DIR, ALLOW_DIRTY.
 # OSHMEM_LIBDIR and UCX_TLS from the caller's environment are ignored: each
 # row sets its own; the libfabric rows also set FI_PROVIDER and their own
 # OPENSHMEM_RS_FI_PROGRESS / OPENSHMEM_RS_FI_QUIET /
 # OPENSHMEM_RS_PROGRESS_THREAD (unset unless the configuration names it).
 #
-# Gated rows: H, P, C1, C2, C3, C4 (N1 and N2 are recorded only).
+# Gated rows: H, P, C1, C2, C3, C4 (N1, N2 and SOS145 are recorded only).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$here/.." && pwd)
 read -r -a nps <<< "${NPS:-2 3 4}"
-read -r -a configs <<< "${CONFIGS:-C1 C2 N1 C3 C4 N2}"
+read -r -a configs <<< "${CONFIGS:-C1 C2 N1 C3 C4 N2 SOS145}"
 suite_timeout=${SUITE_TIMEOUT:-5400}
 fi_prefix=${FI_PREFIX:-$HOME/opt/libfabric}
 unset OSHMEM_LIBDIR UCX_TLS
@@ -313,7 +317,7 @@ declare -A libdir_of
 
 want() { [[ " ${configs[*]} " == *" $1 "* ]]; }
 
-if want C1 || want N1; then
+if want C1 || want N1 || want SOS145; then
     if build default "$base_target" && identity default "$libdir/libopenshmem.so" "$ucx_ldp"; then
         libdir_of[default]=$libdir
     fi
@@ -388,6 +392,12 @@ for cfg in "${configs[@]}"; do
              else
                  lf_config N2 "$lib" manual
              fi) ;;
+        SOS145)
+            lib=${libdir_of[default]:-}
+            [ -n "$lib" ] || { row SOS145 build BUILDFAIL "$out/build-default.log" - - - "default build failed"; continue; }
+            echo "== SOS145 default build, SOS_SUITE=unit145 (recorded, not gated)"
+            (unset UCX_TLS FI_PROVIDER OPENSHMEM_RS_FI_PROGRESS OPENSHMEM_RS_FI_QUIET OPENSHMEM_RS_PROGRESS_THREAD
+             suite SOS145 sos_unit145 "$lib" "$ucx_ldp" env SOS_SUITE=unit145 "$here/tools/sos_tests.sh" "${nps[@]}") ;;
         *) echo "FAIL: unknown configuration '$cfg' in CONFIGS"; exit 2 ;;
     esac
 done
@@ -395,10 +405,10 @@ done
 # ------------------------------------------------------------ the report
 python3 "$here/tools/conformance_report.py" "$out" "$results" || { echo "FAIL: report generation"; exit 2; }
 
-# Gated rows: H, P, C1, C2, C3, C4 (N1 and N2 are recorded only).
+# Gated rows: H, P, C1, C2, C3, C4 (N1, N2 and SOS145 are recorded only).
 fail=0
 while IFS=$'\t' read -r cfg name result _; do
-    case $cfg in N1|N2) continue ;; esac
+    case $cfg in N1|N2|SOS145) continue ;; esac
     [ "$result" = OK ] || { fail=1; echo "gated row not OK: $cfg $name $result"; }
 done < "$matrix"
 [ "$fail" -eq 0 ] && echo "conformance_run: OK ($label)" || echo "conformance_run: FAIL ($label)"
