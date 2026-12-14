@@ -297,16 +297,18 @@ fn leak_hot(hot: Option<Box<HotContext>>) {
 /// the first hot call through [`with_hot`] observes a fully bootstrapped
 /// context.
 ///
-/// ## Environment (1.3 §Environment Variables)
+/// ## Environment (§Environment Variables)
 ///
 /// The symmetric-heap configuration ([`crate::symheap::HeapConfig`]:
-/// `SMA_SYMMETRIC_SIZE`, its alias `SHMEM_SYMMETRIC_SIZE`, and
+/// `SHMEM_SYMMETRIC_SIZE`, its deprecated alias `SMA_SYMMETRIC_SIZE`, and
 /// `SHMEM_SYMMETRIC_HEAP_ALLOCATE`) is parsed FIRST, before PMIx is
 /// contacted: a malformed value is an [`Error::Usage`] naming the
 /// variable, returned by every PE on its own with nothing to unwind and
 /// no peer to wait on. Once PMIx reports this PE's rank, PE 0 prints the
-/// `SMA_VERSION` / `SMA_INFO` output, and `SMA_DEBUG` enables the
-/// init/finalize trace lines (see [`crate::env`]).
+/// `SHMEM_VERSION` / `SHMEM_INFO` output, and `SHMEM_DEBUG` enables the
+/// init/finalize trace lines. Each of the four also answers to its
+/// deprecated `SMA_*` name; when both are set the `SHMEM_*` one wins
+/// ([`crate::env::SpecVar::select`]).
 pub fn init() -> Result<()> {
     let mut state = lock_state()?;
     if state.is_some() {
@@ -316,8 +318,8 @@ pub fn init() -> Result<()> {
     // connected, so a malformed value fails init with nothing to unwind.
     #[cfg(feature = "progress-thread")]
     let progress_config = crate::progress::Config::from_env()?;
-    // Same for the heap configuration (1.3 §Environment Variables): a
-    // malformed SMA_SYMMETRIC_SIZE fails every PE here, before any PE can
+    // Same for the heap configuration (§Environment Variables): a
+    // malformed heap size fails every PE here, before any PE can
     // block in PMIx waiting for a peer that already failed.
     let heap_config = crate::symheap::HeapConfig::from_env()?;
     // And the global-exit window (#114). It is stored before PMIx is
@@ -373,7 +375,7 @@ pub fn init() -> Result<()> {
     // The heap registers the internal sync block (barrier counters, #75,
     // plus the collective framework's block, #80) past the user-visible
     // capacity, so the user still gets exactly the requested
-    // `SMA_SYMMETRIC_SIZE` bytes (#68).
+    // heap-size bytes (#68).
     let barrier_bytes = match crate::barrier::SyncState::block_bytes(size) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -402,12 +404,19 @@ pub fn init() -> Result<()> {
             heap.alloc_mode(),
             heap.local_base(),
         ));
-        if heap_config.size_source == crate::symheap::SizeSource::Sma
-            && std::env::var_os(crate::symheap::SYMMETRIC_SIZE_ALIAS_ENV).is_some()
-        {
-            crate::env::debug(format_args!(
-                "init: SHMEM_SYMMETRIC_SIZE is ignored: SMA_SYMMETRIC_SIZE takes precedence"
-            ));
+        // Every variable set under both names: the SMA_ one is ignored
+        // (the shared rule, `env::SpecVar::select`).
+        for var in crate::env::ALL {
+            if let Some(crate::env::Setting {
+                name,
+                ignored: Some(ignored),
+                ..
+            }) = var.get()
+            {
+                crate::env::debug(format_args!(
+                    "init: {ignored} is ignored: {name} takes precedence"
+                ));
+            }
         }
     }
     // The internal sync block — the native barrier engine's counters (#75)
@@ -1874,9 +1883,9 @@ mod tests {
     }
 
     /// Run under a PMIx DVM with `OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES` set
-    /// to the 16-byte-rounded heap size the job's `SMA_SYMMETRIC_SIZE` /
-    /// `SHMEM_SYMMETRIC_SIZE` configuration must produce (for example
-    /// `SMA_SYMMETRIC_SIZE=1M OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES=1048576
+    /// to the 16-byte-rounded heap size the job's `SHMEM_SYMMETRIC_SIZE` /
+    /// `SMA_SYMMETRIC_SIZE` configuration must produce (for example
+    /// `SHMEM_SYMMETRIC_SIZE=1M OPENSHMEM_RS_TEST_EXPECT_HEAP_BYTES=1048576
     /// prterun -np 2 <lib-test-binary> --ignored --exact
     /// init::tests::dvm_heap_capacity_follows_sma_symmetric_size`). The
     /// expectation is a separate plain integer on purpose: it is not

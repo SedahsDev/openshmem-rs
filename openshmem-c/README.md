@@ -525,10 +525,10 @@ core crate, so the Rust and C surfaces read them identically:
   2^30. The capacity is the value rounded up to the heap's 16-byte
   allocation unit, and a value below 16 (including `0`) gives the
   16-byte minimum heap.
-- **`SHMEM_SYMMETRIC_SIZE`** (the 1.4 name) is accepted as an alias with
-  the same syntax. It is read only when `SMA_SYMMETRIC_SIZE` is unset.
-  When both are set, `SMA_SYMMETRIC_SIZE` wins and the alias is not
-  parsed at all.
+- **The 1.4 `SHMEM_` names** (`SHMEM_SYMMETRIC_SIZE`, `SHMEM_VERSION`,
+  `SHMEM_INFO`, `SHMEM_DEBUG`) are read too, with the same syntax. When
+  both spellings of a variable are set, the `SHMEM_` one wins (1.4's
+  rule) and the `SMA_` value is not parsed at all.
 - A malformed value (empty, signed, fractional, any other suffix), an
   overflowing one (above the largest heap size, 9223354444668731376 =
   `isize::MAX` minus 16 TiB, rounded down to 16 bytes, or a suffix
@@ -558,9 +558,9 @@ core crate, so the Rust and C surfaces read them identically:
 
 `tools/sma_env_check.sh [np ...]` (default `2 3`) runs
 `tests-c/sma_symmetric_size.c` under each configuration: sizes, the
-suffix, rounding, precedence, the alias, the default, the abort cases
+suffix, rounding, precedence, the `SHMEM_` names, the default, the abort cases
 (it checks every rank's exit status and stderr), and the three
-informational variables.
+informational variables under both names.
 
 The library's own variables (not 1.3 names; read at `shmem_init`, and a
 malformed value is a fatal `shmem_init` usage error naming the variable):

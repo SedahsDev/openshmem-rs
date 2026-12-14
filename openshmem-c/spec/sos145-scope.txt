@@ -1,0 +1,178 @@
+# sos145-scope.txt — OpenSHMEM 1.4 scope of the Sandia OpenSHMEM (SOS) v1.4.5
+# C tests (#130, slice 04 of #126). Gate: tools/sos145_scope_check.py.
+#
+# One line per file under test/unit/ (118) and test/spec-example/ (16) of SOS
+# tag v1.4.5, commit 1f89a0f04f1e303c09b3f482d1476adab1c21691. The tarball's
+# sha256 is pinned in tools/sos_tests.sh, and the check reads the pin from
+# there. Each class below was re-derived by reading the file in the cached
+# tarball, and the check re-derives the mechanical part from the bytes. Nothing
+# was built or run.
+#
+# Format: <dir>/<file> <sha256 of the file> <class> <reason>
+#
+# Classes:
+#   in-scope        A C test that uses only OpenSHMEM 1.4 names (routines,
+#                   generics, constants, shmem_ctx_t; checked against
+#                   spec/shmem14-api.json) and initializes with shmem_init or a
+#                   thread level no higher than SHMEM_THREAD_FUNNELED. These
+#                   are compiled without ENABLE_SHMEMX_TESTS, TEST_PSHMEM or
+#                   ENABLE_DEPRECATED_TESTS, as sos_tests.sh compiles them.
+#                   Slice 05 runs this class.
+#   needs-multiple  Requests SHMEM_THREAD_MULTIPLE, or is a non-main source of
+#                   a program that does. These are in the 1.4 claim (decision
+#                   D2) but outside the FUNNELED run, and slice 27 runs them on
+#                   the MULTIPLE configurations.
+#   needs-shmemx    Includes <shmemx.h> or calls a shmemx_* extension in code
+#                   that is compiled without ENABLE_SHMEMX_TESTS. These are out
+#                   of the claim.
+#   cxx             C++ source. Out: the claim is C only (decision D4).
+#   fortran         Fortran source. Out: there is no Fortran binding.
+#   not-a-test      Build script or header.
+#   non-conforming  Uses only 1.4 names, but relies on behaviour the 1.4 spec
+#                   leaves undefined. The reason cites the section. Out, as in
+#                   the 1.3 claim's tools/sos_tests.tsv.
+#
+# Totals: unit 82 in-scope, 8 needs-multiple, 5 needs-shmemx, 16 cxx,
+# 4 fortran, 2 not-a-test, 1 non-conforming; spec-example 1 in-scope,
+# 1 needs-multiple, 13 needs-shmemx, 1 not-a-test.
+#
+# A reason that reads "v1.3 API only" means that the file's live code names no
+# routine or constant new in 1.4. The names that iput*.c, rma_coverage.c and
+# set_fetch.c build with `##` token pasting were checked by hand, because
+# the check script cannot see them.
+#
+# path                                       sha256                                                            class           reason
+unit/Makefile.am                             24f23bae8e487c5407056ffe5ff4fed999117b777e63fa19cd00656eed7b7dff  not-a-test      SOS automake build script (check_PROGRAMS, *_SOURCES, SHMEMX_TESTS -> -DENABLE_SHMEMX_TESTS); inspected, never run
+unit/accessible_ping.c                       95a1f5307c30928dc4d28557216cdf29f7bd3360b825c3719b3241edac0430b6  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/alltoall.c                              84208ef48cd0ce40ce5ff111f39b997388b7103982f7f076b4d69e43672492d5  in-scope        v1.3 API only
+unit/alltoalls.c                             743ce0252825ba560e5b8f8b2bce356e751c6dff0bfc1dc2dad2503bb9fea887  in-scope        v1.3 API only
+unit/asym_alloc.c                            4b9656c81f128c513f30db30a238be0ca6c73a1727b56394789b4d2c4adbd2f0  non-conforming  each PE calls shmem_malloc with a different size (me + 1 ints); v1.4 §shmem_malloc (shmem_malloc.tex:67-70): differing size arguments make the call and any later OpenSHMEM call undefined. The file's synopsis says SOS keeps this 1.1 behaviour for backward compatibility
+unit/atomic_bitwise.c                        917ea174ff47a065d6cffb20da9ef2c04de885f4f1267ffc69f47e559c770e9a  in-scope        v1.4: shmem_{uint,ulong,ulonglong,int32,int64,uint32,uint64}_atomic_{and,or,xor} and _atomic_fetch_{and,or,xor}
+unit/atomic_inc.c                            6379649d3127563605f8d189def1cdfbfcf067edb1c6c0a35080125b8aee4bd1  in-scope        v1.4: shmem_int_atomic_inc
+unit/barrier.c                               b7d76583e49c4016e11df68c9017a3d00fe3fc36baf8a85c8d52813fa0aa69fc  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/bcast.c                                 09eeb47fd7fd1e2519aa46082cae41baa520e2ce1cdab92f93d568abb3c380fd  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/bcast_flood.c                           e192688e52a0aa101fc30441bf1611a0314dca37db57bf7b7ca3bf5b3b27bb5a  needs-shmemx    #include <shmemx.h> and shmemx_wtime, both unconditional
+unit/big_reduction.c                         f3d16a7b948ccf4f1aa49a8f057d8061737d2cce5b2e68d8db824ae7dd04226d  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/bigget.c                                cca6f1c8155c2211b28939c17c087babaa1855436052d3d582f6b01f5ca83488  needs-shmemx    #include <shmemx.h> and shmemx_wtime, both unconditional
+unit/bigput.c                                ba7f5cf1666df1a7e8dd11cf05e53a1df9084db717d70da054b94f9409f587d4  needs-shmemx    #include <shmemx.h> and shmemx_wtime, both unconditional
+unit/broadcast_active_set.c                  f510ead2ece5fec01e27d55bd2639a070cfd75bbee1c089d2f79d7a6b4325d15  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/c11_test_shmem_atomic_add.c             b656acea1c68d5f751935f9bc7304436eadfd8c659c2b6b55b7a65ca7b74a080  in-scope        v1.4: C11 shmem_atomic_add/shmem_atomic_fetch_add, ctx arity with SHMEM_CTX_DEFAULT; shmemx.h and shmemx_atomic_fetch_add_nbi only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_and.c             ea9963b5e393c90af6f1601b6395a24426fdba7273f4969a301203ddc532bf15  in-scope        v1.4: C11 shmem_atomic_and/shmem_atomic_fetch_and, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_cswap.c           280c61610facd060d41fca4a8499b975cfaa33199c79b2749097fca9cbd73faa  in-scope        v1.4: C11 shmem_atomic_compare_swap, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_fetch.c           24a0ee8ceefeea0e5453ef158b7e6cfd58333fca36ee12deb8d512a8e8ab185a  in-scope        v1.4: C11 shmem_atomic_fetch, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_inc.c             79ffe4954684f16a0ab4e5cb06a1ff943cd403c302b7627892dd9899c0d695ed  in-scope        v1.4: C11 shmem_atomic_inc/shmem_atomic_fetch_inc, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_or.c              3aecf9b14ce55f1ab1a9574210820fd70f876b764756bdb64fab6d439549189d  in-scope        v1.4: C11 shmem_atomic_or/shmem_atomic_fetch_or, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_set.c             f4c7351fb6c890a947037a8fb2892946a57d1a17ac9ee9fd21d35f929b0dda29  in-scope        v1.4: C11 shmem_atomic_set, ctx arity with SHMEM_CTX_DEFAULT
+unit/c11_test_shmem_atomic_swap.c            5cb510ba224ec5b7b4ab40302da819b37274ed81fcc01ebe88a430796c4cabcf  in-scope        v1.4: C11 shmem_atomic_swap, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_atomic_xor.c             c311af49457742fd895ec0d6b1fdf7c19e65b60192e521c29b86ee132f431afd  in-scope        v1.4: C11 shmem_atomic_xor/shmem_atomic_fetch_xor, ctx arity with SHMEM_CTX_DEFAULT; shmemx only under ENABLE_SHMEMX_TESTS (left undefined)
+unit/c11_test_shmem_g.c                      a08335cef20ff50c06f76b154a96ebbf107c07b22c5ce5dd5f7a258a7661c0d8  in-scope        v1.4: C11 shmem_g with the ctx arity (SHMEM_CTX_DEFAULT) and the extended type list
+unit/c11_test_shmem_get.c                    f7552bdb7ee7a275fee79a0ff465cd2617f61da0bb964a60aee9e75a65769760  in-scope        v1.4: C11 shmem_get with the ctx arity (SHMEM_CTX_DEFAULT) and the extended type list
+unit/c11_test_shmem_p.c                      cbc9658ef57ab631423823572fb6b9a6428fca5f68c6fbbaa214c92674e85963  in-scope        v1.4: C11 shmem_p with the ctx arity (SHMEM_CTX_DEFAULT) and the extended type list
+unit/c11_test_shmem_put.c                    d0c07b571fdf65b23de8c650186fc49c2231113d17d796a083f8e69b36404fdf  in-scope        v1.4: C11 shmem_put with the ctx arity (SHMEM_CTX_DEFAULT) and the extended type list
+unit/c11_test_shmem_test.c                   828a0fe6a035ed52bf788ff1a25e0e6ddd94719819b4bb6dbb2bd8d5a486db38  in-scope        v1.4: C11 shmem_test
+unit/c11_test_shmem_wait_until.c             a26b7453104a3cab37720011f0f56169649a45ea1beede1bcb08da67a2977a87  in-scope        v1.3 API only (C11 shmem_wait_until)
+unit/circular_shift.c                        208b46f851afbd64d82e00d6933584dccdd8fd42fc06a6ea71cbb502b07de6e5  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/collect.c                               d995d373a8fcb0bc07fb48d6b8d82347b81a4ed8b67b3bd43e78ced444f5e03a  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/collect_active_set.c                    9e695f96d75f5a9207b818856d3011f1f2460318865089ff6ff189373a4dc745  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/complex_reductions_f.f90                baa3493165cfd677406f1ad361e66c7cc6ea4cc668b87c4457c8f9974fd7f23d  fortran         Fortran test
+unit/cswap.c                                 2012c093f327f340adf6d22eb23dc6cdbed76a93b9e3a58ded772f81ce345f7e  in-scope        v1.4: shmem_{int,long,longlong}_atomic_{compare_swap,fetch_add,fetch_inc}
+unit/cxx_test_shmem_atomic_add.cpp           e3f299b0eb56307444daaa40480a8c6c9e4d7d1b6ca4558a9889c9f8ed2ca8ad  cxx             C++ test
+unit/cxx_test_shmem_atomic_and.cpp           470211ba5d7fe9163754753d74298c451b7934aa64cbb51d0e11bbae42a47f46  cxx             C++ test
+unit/cxx_test_shmem_atomic_cswap.cpp         18351d7eecb588a6ecdd177f331bf403e364a4f552979a331b38d82d63b863a5  cxx             C++ test
+unit/cxx_test_shmem_atomic_fetch.cpp         b4448b77ce1f58f984213fc368a5eb7d1aadc4dffe042329ad8b1f161b77120f  cxx             C++ test
+unit/cxx_test_shmem_atomic_inc.cpp           644eef90223afed80fbcd0b5857ab86fb3a2e30b2511cc0de9c4e980c00c2c1e  cxx             C++ test
+unit/cxx_test_shmem_atomic_or.cpp            dda2840a0ee77dbaf4647abdd853482e32632cf793a4a1b53693591c3b718d1f  cxx             C++ test
+unit/cxx_test_shmem_atomic_set.cpp           524d08253e2f8f475b572ff82d7e9d2e1f609fb218fcf566280fbbb44a93e594  cxx             C++ test
+unit/cxx_test_shmem_atomic_swap.cpp          7190fc3c55e16df3ee72e1cdf572f73b0cb5fa4b15eb4f7011f907bc12c15f9c  cxx             C++ test
+unit/cxx_test_shmem_atomic_xor.cpp           16b2f2819421e2c79088e76cc7a3142c8aa893dfd4163549c455d136d37995d8  cxx             C++ test
+unit/cxx_test_shmem_complex.cpp              40beb41b7001dca08bb68bd955b757bfeee0b939834e25395d91386910fe0dff  cxx             C++ test
+unit/cxx_test_shmem_g.cpp                    6022a344b7f87a0248feddf3eff5d50633383cb1896ba8ece47e894673a1fccb  cxx             C++ test
+unit/cxx_test_shmem_get.cpp                  a2a765331d0b2b803e83894efc229203ce74fc8dbd52082585cbe1acb68344ca  cxx             C++ test
+unit/cxx_test_shmem_p.cpp                    2f4496bbd8714531c32491ae0aefedae47cb4546b52957f2acc2cfebe89a56ba  cxx             C++ test
+unit/cxx_test_shmem_put.cpp                  b93f84ae378b1aa6fae1be5adde6b80f5ba4b0339e8381ca792873bab93b241f  cxx             C++ test
+unit/cxx_test_shmem_test.cpp                 1345adfc0d9759212828cac22077093ec615e17f8cca57b0b93534fc4a519d61  cxx             C++ test
+unit/cxx_test_shmem_wait_until.cpp           63274bd057e106bbc3e03c8fd5b4ec7edfcb374567c93814d489a199748450c7  cxx             C++ test
+unit/fcollect64.c                            6f583ea1e895cd2d0d3b8c638b5a1b921bb8f1f73ce30e4681490afb637f58d0  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/get1.c                                  961548900af4a4090eea17a9136d1d3a2f474b9f4dacc9137155652b212a8004  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/get_g.c                                 86549d1c247e5a2241bebefc7aa6aea5c2a4e6225fe4d48be1ff0f89678fe350  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/get_nbi.c                               5150076296a23de83afffadb692921af7a148903d622abc24094ad8bd8a3a664  in-scope        v1.3 API only
+unit/global_exit.c                           7ab22afd5d814e4ccba33964f0fd349602a80143acea622d3ab22f4cd95ec458  in-scope        v1.3 API only
+unit/hello.c                                 6b5c2e3233ceb82746f9100e5086386519401cf93bc4cbb679ba0d9f3ff7608c  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/hello_f.f90                             ce3e0fb5188beae3b983834a4457bc225785351a4b9b48ce18038c4d5a23e167  fortran         Fortran test
+unit/ipgm.c                                  d023087a0a304dbf501e7240f0cb71b444c75fdf3ec604f79823a161ef249ec7  in-scope        v1.3 API only
+unit/iput-iget.c                             e475d354612f1a1ce2251937d61d9fe30197e237568da212d06567ec388c8df3  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput128.c                               b6833d0165b4af948201cbfee962ff63e8faa06125ab3866386c87127915be04  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput32.c                                c37c88667d910d41cb6cec190fa61cc369a6f6e683dd58b56694c209149f3266  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput64.c                                c7bf1a5a44e0aa9411633782a9a6c98cebef2b90524bf92a8b0fce9985923c3d  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput_double.c                           56f2646c6b0a3c81cda10f0c3742dc26fb701d9e35d76ae6de57245c9d83052b  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput_float.c                            23b043444d7bf000dde4b5e23c626a329f0df6bac1fe0b3cf9fd9049cd57ae4a  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput_long.c                             5dd31c1c6151353e2bcad5780b2fadb7655dfd013e31322e53911853438b430b  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput_longdouble.c                       41cfe48a375cdba65e162a651d6ad38409ccbeeb2d5d06ba2474a6fe651d15ed  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput_longlong.c                         9819591ef17dc4c13943e29cab3237d401e1cffb57a6870de7b0bbeaf50cacc4  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/iput_short.c                            7903679e6ca035c2faf725102c8343fad0553132759077967dd8331f3dae21f3  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/lfinc.c                                 98f825d4290c37899fd2647baa1eead440eea868a57d9210015b2e8d9919ca27  needs-shmemx    #include <shmemx.h> and shmemx_wtime, both unconditional
+unit/many-ctx.c                              581091ca251aa42d887d03bc137fe3def57733b3452a056ce85f620bfcac5576  in-scope        v1.4: shmem_init, then 32 x shmem_ctx_create(0, ...) (falls back to SHMEM_CTX_DEFAULT), shmem_ctx_long_atomic_inc, shmem_ctx_quiet, shmem_sync_all
+unit/max_reduction.c                         a4fe9811984683b87e2f3973001ca952b7f821e3ad7824518487cb37e66b4b20  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/micro_unit_shmem.c                      7c62e66d38c5e30841e2f5a202ab3afc70f95f87f3b2cbdebbee1a13a04c6034  in-scope        v1.4: shmem_int_atomic_{add,compare_swap,fetch_add,fetch_inc,inc,swap}
+unit/mt_a2a.c                                79e61d6fa6364afed6205112fcdb222dc64d622b64051dd3c3ee62f60e563610  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 121) + pthreads; includes "pthread_barrier.h" from SOS test/include/
+unit/mt_contention.c                         0da1af632b972b5a27b911bcfa3d4a174c4a16466c5fdf37f31dd9cd476b702c  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 66) + pthreads
+unit/mt_lock.c                               261428efbb821b4c32b1664235ea76adbebe5fa37e7a5c33067691f0efb20697  needs-multiple  no main(): the MTL lock library, a source of mt_lock_test (Makefile.am: mt_lock_test_SOURCES = mt_lock_test.c mt_lock.c mt_lock.h); shmem_query_thread, pthread mutexes, includes "uthash.h" from SOS test/include/; not built on its own
+unit/mt_lock.h                               b28856b6dd72e435b8bfd69b6a8c96a49b697d06ec9a7eb8a671222cd0d9a165  not-a-test      header of mt_lock.c (mtl_set_lock/mtl_clear_lock/mtl_test_lock/mtl_cleanup)
+unit/mt_lock_test.c                          56bcc087a8003c7ca4b6375c9d739d6f20cfb014fd13162d6cc77c457e9ef057  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 77) + pthreads; links with mt_lock.c
+unit/mt_membar.c                             e351d1f9ca8bd0fec302eac44dd5289de258b67d92ce1443d74e9e26e3a15f82  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 191) + pthreads; includes "pthread_barrier.h" from SOS test/include/
+unit/nop_collectives.c                       0085a3502b7a75dcb81f63ee7ec352385934391f6508b7da49cb76a4c96bd446  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/ns.c                                    06637c2057869f934b5fd1262cd84c61a43f5fc1fe41dc026abe9d88d47e3648  in-scope        v1.4: shmem_long_atomic_swap
+unit/pi.c                                    1fb62163c32ce986e93aa38c68544ffbfcb606ed1c47eb25aeb13c47584c510a  in-scope        v1.3 API only
+unit/ping.c                                  c6cee43168a797dd75fc6759df158bd9e1056a321f529f00654847b95b8f621c  in-scope        v1.3 API only
+unit/pingpong-short.c                        becb1b93c0e3feb2e89923b384963c542a1a37d10f5cf13ddee513a5dc60fb97  in-scope        v1.3 API only
+unit/pingpong.c                              51bad569d95af384fe8496b3a986bfd9ee4eefa973c86de2600317e9624b92cb  in-scope        v1.3 API only
+unit/put1.c                                  831d0b83111e30829c336e5ca17c7684b684d5fb281a65dfac4ef2989f2873e1  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/put_nbi.c                               184b338798c45cdb9f57c5884624dd9a0993d8f14b2223c09e56b96b6b69f397  in-scope        v1.4: shmem_int_atomic_inc
+unit/query_thread.c                          78c3f63ddca340fc90f78f70972a6613aff54342f94a7ceadda211753805cf8b  in-scope        v1.4: with -DENABLE_THREADS (SOS builds it so as query_thread_funneled) it calls shmem_init_thread(SHMEM_THREAD_FUNNELED) and requires provided == FUNNELED; without it, shmem_init + shmem_query_thread and any valid level; slice 05 should build the -DENABLE_THREADS variant
+unit/reduce_active_set.c                     163b3d915fa5ba90a2941d48b8988f4b27803a9a6d43da6b63830cc95904ce77  in-scope        v1.3 API only
+unit/reduce_in_place.c                       8869713977969b5bf4ce2f8c261b7be2f3c0f520904075cd6a9f8088df8c50b2  in-scope        v1.3 API only (not in v1.3.5): shmem_long_max_to_all with source == dest
+unit/repeated_barriers.c                     0e61c5e12ce4702d53efa0dcaf5f824bedfa38025930aadab58e8aaf649774d6  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/repeated_syncs.c                        7fe6ba50de4439f9b342a2ec02ec88337234cda752226f02b6a691c5126a384c  in-scope        v1.4: shmem_sync, shmem_sync_all
+unit/rma_coverage.c                          08106a15d677ecc4ff3864fc18d396e33348ece2e013f79ec735361c5cd23d03  in-scope        v1.3 API only; pshmem.h/pshmem_* only under TEST_PSHMEM (SOS's rma_coverage_pshmem, ENABLE_PROFILING), left undefined
+unit/self_collectives.c                      d9848b27c37ee401266c6c57a6e5e3b6fa533ce1fa86a258e34a0f714a5093a3  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/set_fetch.c                             81a55a490862285b7e79f5beacb1fc574b282d913a0dd60b581a075d615887ad  in-scope        v1.4: shmem_{int,long,longlong,float,double}_atomic_{set,fetch}, built with ## token pasting (lines 46-50)
+unit/set_fetch_f.f90                         2e208b76b60327f5e92d54dac4d8008048875b88139cde0ed38151e885747ff2  fortran         Fortran test
+unit/set_lock.c                              cf33872db5f217e1b9044faec00e63905faf2026b5947893b88bb270dd6572d5  in-scope        v1.4: shmem_int_atomic_add
+unit/shmalloc.c                              50b62c6fd78b8f21ee2226f39b96be688648136b431cd4ad057f16473aca17f4  in-scope        v1.3 API only
+unit/shmem_calloc.c                          81caa7d917f1128fc7c4f1ab0fdeb3d08d8d14eb03971eef6becce3f0c4685cb  in-scope        v1.4: shmem_calloc
+unit/shmem_info.c                            ec4672bdc291d4ed79f5caaa580f75c5fe32448222ab7e3239fc6b25500e4bf0  in-scope        v1.3 API only
+unit/shmem_info_f.f90                        e44ae70a8c345ef8acc5ddd94e80899144368a762c3935952223bafb84feeb8a  fortran         Fortran test
+unit/shmem_ptr.c                             a24d371dcbe7b77217cf72502d28e9984dca6c4d64cd7e9f479cdb3e29b0235b  in-scope        v1.3 API only (not in v1.3.5): shmem_ptr on data and heap; a NULL result is an error only for the calling PE
+unit/shmem_test.c                            8e573fb29300c66a8680d26e4b99c3e239ef5d6748a13ef32ce9bb97c121a445  in-scope        v1.4: shmem_long_test, shmem_calloc
+unit/shmemalign.c                            ce8bea3d590d62c604404e3275e0770a202c5c7abb8a8bc8e06d45772a7a1b3a  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/shrealloc.c                             edeea0b438a3edcdb1ecb96fce6baf50a872efb719ae03939dc937847db9aa6d  in-scope        v1.3 API only
+unit/spam.c                                  1f40fa19b91bf1fa525c327701640ef9db726d8c684a30ceba3e125e2bec1c95  needs-shmemx    #include <shmemx.h> and shmemx_wtime, both unconditional; not in SOS's own check_PROGRAMS
+unit/sping.c                                 43ba9fd157a561655edcc40ea4a83e5ab409e05057e2ac5882c1f75c6e5c3c08  in-scope        v1.3 API only
+unit/strided_put.c                           46ec6470e1e2d20807711e826780adcc46dfa738e08d3a1584b4cb887bca3682  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/swap1.c                                 ad73924574c530a068a2c4dd836e7f87be3bce0d2055cba14adf22ab76f3559a  in-scope        v1.4: shmem_long_atomic_swap
+unit/swapm.c                                 78b09c237e07ae3a39d7a7c470c24a5ec6ca42cf1ca7a0e70d09eb132941938f  in-scope        v1.4: shmem_{int,long,longlong,float,double}_atomic_swap
+unit/sync-size.c                             2aa1bea917fe018d7086975faeba36308292771a7c54e38b441c65be5eafba57  in-scope        v1.4: SHMEM_SYNC_SIZE (one pSync reused by shmem_barrier, shmem_broadcast32/64, shmem_fcollect32/64, shmem_long_max_to_all)
+unit/test_lock.c                             356ecbf454685d4e59765bd3c838d0094b2d2f0fbd4beaecaab713d43e11693b  in-scope        v1.4: shmem_int_atomic_add
+unit/test_lock_cswap.c                       f24bd34ac2fa7e451f8daacf556132814760f87c1f8a87110fb078911db9a734  in-scope        v1.4: shmem_long_atomic_compare_swap
+unit/thread_wait.c                           9d8ae9505f10ace30f32e8a3fd062087659df9a9fb1cf8a9e7076db4a7867a74  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 59) + pthreads
+unit/threading.c                             b354276d3ff348651328be0ce866711f7b4a7e391414bacb53a035386beab3fb  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 84) + pthreads; includes "pthread_barrier.h" from SOS test/include/
+unit/to_all.c                                b2d75883c3eb1c6b189459872fff1f001a3c7507249febd1d1dbad0cb2dcaa42  in-scope        v1.3 API only (same bytes as v1.3.5)
+unit/waituntil.c                             c86239196e5270f1f5d00d509906aedfe29074f51bfbb91add325b3683eb0643  in-scope        v1.3 API only
+unit/web.c                                   a7ed53094a2393e77ea2a1d20a2896f8bd68bf8d7c5cbbc5a0cfa08791121d62  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 148) + pthreads; shmem_ctx_create(SHMEM_CTX_SERIALIZED), shmem_ctx_long_p/fence/quiet/destroy
+unit/zero_comm.c                             21392e0f6b080599e3526075be667ba07fe7bfd67dff0917d6ed2805e01418e0  in-scope        v1.3 API only (same bytes as v1.3.5)
+spec-example/Makefile.am                     8251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b  not-a-test      SOS automake build script (shmem_ctx only under HAVE_OPENMP, the shmemx_* programs only under SHMEMX_TESTS); inspected, never run
+spec-example/shmem_ctx.c                     605ca051ca55a7558ce64c2668860d963600fe23569e0381869df991976cc662  needs-multiple  shmem_init_thread(SHMEM_THREAD_MULTIPLE) (line 49), then an OpenMP parallel region (line 65; SOS builds it only under HAVE_OPENMP) in which each thread calls shmem_ctx_create(SHMEM_CTX_PRIVATE) (line 69) and shmem_ctx_long_atomic_fetch_inc
+spec-example/shmem_ctx_pipelined_reduce.c    cddff8d53994064b9bf4ff21fff1dc6fe80d8a1e44dc52e4997eb340c966da40  in-scope        v1.4: shmem_init (line 45), two shmem_ctx_create(0, ...) contexts (falls back to SHMEM_CTX_DEFAULT), shmem_ctx_int_put_nbi, shmem_ctx_quiet, shmem_sync_all
+spec-example/shmemx_team_alltoall.c          e1ef11ae636f44136fbbbe7666e98a146c7cecc9008a55c59c54662369d6a08a  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_team_sync, shmemx_int64_alltoall on SHMEMX_TEAM_WORLD
+spec-example/shmemx_team_alltoalls.c         a8cec900ca875760975e3a41c2e9d850230f532e5a76e28dc8a853d00d586076  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_team_sync, shmemx_int64_alltoalls on SHMEMX_TEAM_WORLD
+spec-example/shmemx_team_broadcast.c         ac76b656454311ec5e4651706cc3a125b130d434dec8ff860a88f17ecbfe4270  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_long_broadcast on SHMEMX_TEAM_WORLD
+spec-example/shmemx_team_collect.c           e2dada00ebf41e691f67076d8f38e54c6e3696356b519df38f770ceb222fc06f  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_team_sync, shmemx_int_collect on SHMEMX_TEAM_WORLD
+spec-example/shmemx_team_split_strided.c     ad9dfd0cd7e714c3f61caae17d0e36543bd42014e23403077cbb7b7634abc9ee  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_team_split_strided, shmemx_team_n_pes/my_pe
+spec-example/shmemx_team_sync.c              b1e1ecdbd912fdd2700601d623beb7879d9d695fdcd43a88d62d85bdb93cac2e  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_team_split_strided, shmemx_sync, shmemx_team_translate_pe
+spec-example/shmemx_team_translate.c         f070f619a119084b8c8e30de663f2ce411f4a4b6d6a99b3bc24044f22bcd317c  needs-shmemx    shmemx.h teams (OpenSHMEM 1.5): shmemx_team_split_strided, shmemx_team_translate_pe
+spec-example/shmemx_test_any.c               e02413f606e40e138cdbbe09aac1a245e7ea96e2ca72f69cf0a18740fe0a8259  needs-shmemx    shmemx_int_test_any (pointwise test, OpenSHMEM 1.5); also shmem_calloc, shmem_int_atomic_set
+spec-example/shmemx_test_some.c              61524a3d64dd8f4c64ad9db9b0375afd0a14864c21e61d963c75e64aedcc7c5d  needs-shmemx    shmemx_int_test_some (pointwise test, OpenSHMEM 1.5); also shmem_calloc, shmem_int_atomic_set
+spec-example/shmemx_wait_until_all.c         451147d673eb2a530fe770bffcc715fec3c7078ccff597ed7fbc31605e735ae7  needs-shmemx    shmemx_int_wait_until_all (pointwise wait, OpenSHMEM 1.5); also shmem_calloc, shmem_int_atomic_set
+spec-example/shmemx_wait_until_any.c         b5d2d4e9189fa980a419e04c72b7e99f876ef619f6c6600d775cd18ed4aac76e  needs-shmemx    shmemx_int_wait_until_any (pointwise wait, OpenSHMEM 1.5); also shmem_calloc, shmem_int_atomic_set
+spec-example/shmemx_wait_until_any_vector.c  671fcdeb7c7e4a044c03799f296bb5fecee81978236724a37df0971aca2cdd4f  needs-shmemx    shmemx_int_wait_until_any_vector (pointwise wait, OpenSHMEM 1.5); also shmem_calloc, shmem_int_atomic_set
+spec-example/shmemx_wait_until_some.c        d2ed2f987e76fb3e78e167cc4c995b673d313bd65fd0d2206f6e528ab8327676  needs-shmemx    shmemx_int_wait_until_some (pointwise wait, OpenSHMEM 1.5); also shmem_calloc, shmem_int_atomic_set
