@@ -39,10 +39,12 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "226/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "228/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
 
-    def test_today_exports_are_exactly_the_v13_names(self):
-        self.assertEqual(self.text, {f["name"] for f in self.baseline["functions"]})
+    def test_v13_names_stay_exported_and_the_new_ones_are_named(self):
+        v13 = {f["name"] for f in self.baseline["functions"]}
+        self.assertTrue(v13 <= self.text)
+        self.assertEqual(self.text - v13, {"shmem_init_thread", "shmem_query_thread"})
 
     def test_new_export_without_deleting_its_line_fails(self):
         _, problems = self.run_audit(text=self.text | {"shmem_sync_all"})
@@ -53,7 +55,7 @@ class Audit(unittest.TestCase):
         summary, problems = self.run_audit(missing=self.missing - {"shmem_sync_all"},
                                            text=self.text | {"shmem_sync_all"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("227/901 implemented"), summary)
+        self.assertTrue(summary.startswith("229/901 implemented"), summary)
 
     def test_handle_export(self):
         _, problems = self.run_audit(data={"SHMEM_CTX_DEFAULT"})
