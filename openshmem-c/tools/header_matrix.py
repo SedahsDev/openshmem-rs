@@ -534,6 +534,18 @@ def mentions(text, needle):
 
 def self_test(cc, cxx):
     failures = []
+    # #153 gate note 2: a deprecated constant must be a `_SHMEM_*` spelling,
+    # and the plain name is the spelling minus exactly one underscore.
+    if deprecated_aliases([{"name": "_SHMEM_CMP_EQ", "deprecated": True},
+                           {"name": "SHMEM_CMP_EQ", "deprecated": False}]) != ["SHMEM_CMP_EQ"]:
+        failures.append("deprecated_aliases() does not strip exactly one leading underscore")
+    for bad in ("__SHMEM_CMP_EQ", "SHMEM_OLD_NAME", "_shmem_cmp_eq"):
+        try:
+            deprecated_aliases([{"name": bad, "deprecated": True}])
+            failures.append("deprecated_aliases() accepted %r" % bad)
+            print("self-test %-34s -> FAIL (accepted)" % ("alias spelling " + bad))
+        except SystemExit:
+            print("self-test %-34s -> ok (rejected)" % ("alias spelling " + bad))
     pristine = run_matrix(INCLUDE, cc, cxx, quiet=True)
     if pristine:
         failures.append("pristine headers fail:\n" + "\n".join(pristine))

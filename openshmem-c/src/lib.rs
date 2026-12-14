@@ -17,7 +17,8 @@
 //!
 //! C language only (the specification's Language Bindings and Conformance
 //! section allows a C-only claim when documented); no Fortran bindings.
-//! The header declares the whole 1.3 surface; `tools/symbol_audit.py`
+//! The header declares the whole 1.4 surface (#128; the version macros
+//! and the claim stay 1.3); `tools/symbol_audit.py`
 //! reports which routines this library exports so far (tracking issue #51).
 //!
 //! ## Error model
