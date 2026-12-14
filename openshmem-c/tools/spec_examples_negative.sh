@@ -6,8 +6,11 @@
 #   planted pass   hello-openshmem listed as expected-fail, but it passes
 #                  -> exit 1, a STALE line
 #   missing xfail  shmem_atomic_add_example dropped from the list, and it
-#                  fails to compile -> exit 1, an unlisted FAIL
+#                  fails to link (shmem_int_atomic_add is not exported)
+#                  -> exit 1, an unlisted FAIL
 #
+# Both run with a planted EXPECTED_FAIL, which skips the
+# spec_examples14_xfail.py --check (a planted list is not the derivation).
 # SPEC_DIR must be a local clone that has tag v1.4 (nothing is fetched).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,10 +42,10 @@ printf 'hello-openshmem compile shmem_init planted: this example passes\n' > "$p
 expect planted-pass 1 "^STALE +hello-openshmem" \
     ONLY=hello-openshmem EXPECTED_FAIL="$plant" OUT=$out/plant-pass
 
-# An example that fails to compile, with its line removed, must fail the run.
+# An example that fails to link, with its line removed, must fail the run.
 drop=$out/drop-xfail.txt
 grep -v '^shmem_atomic_add_example ' "$here/spec/expected-fail-examples14.txt" > "$drop"
-expect missing-xfail 1 "^FAIL +shmem_atomic_add_example" \
+expect missing-xfail 1 "^FAIL +shmem_atomic_add_example +<- link failure, not listed" \
     ONLY=shmem_atomic_add_example EXPECTED_FAIL="$drop" OUT=$out/drop-xfail
 
 [ "$fail" -eq 0 ] && echo "spec_examples_negative: OK" || echo "spec_examples_negative: FAIL"

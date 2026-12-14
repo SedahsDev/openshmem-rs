@@ -120,7 +120,7 @@ thread_level=${THREAD_LEVEL:-FUNNELED}
 provided=$(level_rank "$thread_level") || {
     echo "FAIL: THREAD_LEVEL='$thread_level' is not one of: SINGLE FUNNELED SERIALIZED MULTIPLE"; exit 2; }
 
-rm -rf "$out/src" "$out/obj" "$out/bin" "$out/log" "$out/run"
+rm -rf "$out/src" "$out/obj" "$out/bin" "$out/log" "$out/run" "$out/xfail"
 mkdir -p "$out/src" "$out/obj" "$out/bin" "$out/log" "$out/run"
 
 # ------------------------------------------------------------- the sources
@@ -197,11 +197,14 @@ fi
 # corrupted ones before their verdicts on real runs mean anything.
 env -u PYTHONPATH python3 "$checker" --spec "$spec_version" --self-test "$out/src" ||
     { echo "FAIL: output checker self-test"; exit 2; }
-# The 1.4 expected-fail list is generated, not hand-written. A planted list
-# (EXPECTED_FAIL set, tools/spec_examples_negative.sh) skips the check.
+# The 1.4 expected-fail list is generated, not hand-written. The generator
+# compiles every example with oshcc and this run's cflags and reads the
+# objects' undefined symbols against the libopenshmem oshcc links, so it
+# needs the built library. A planted list (EXPECTED_FAIL set,
+# tools/spec_examples_negative.sh) skips the check.
 if [ "$spec_version" = 1.4 ] && [ -z "${EXPECTED_FAIL:-}" ]; then
-    SPEC_DIR="$spec_dir" python3 "$here/tools/spec_examples14_xfail.py" \
-        --src "$out/src" --check || {
+    env -u PYTHONPATH SPEC_DIR="$spec_dir" python3 "$here/tools/spec_examples14_xfail.py" \
+        --src "$out/src" --work "$out/xfail" --check || {
         echo "FAIL: expected-fail-examples14.txt does not match tools/spec_examples14_xfail.py"
         exit 2
     }
