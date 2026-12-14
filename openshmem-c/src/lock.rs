@@ -22,7 +22,7 @@ fn lock_address(routine: &str, lock: *mut c_long) -> shmem::addr::SymAddr {
     symmetric_address(routine, lock.cast::<c_void>(), size_of::<c_long>())
 }
 
-/// `void shmem_set_lock(volatile long *lock)` — waits until the lock is
+/// `void shmem_set_lock(long *lock)` — waits until the lock is
 /// free and sets it; waiting PEs acquire it first-come, first-served
 /// (§shmem_set_lock).
 ///
@@ -39,7 +39,7 @@ pub unsafe extern "C" fn shmem_set_lock(lock: *mut c_long) {
     check(ROUTINE, shmem::lock::set_lock(lock));
 }
 
-/// `void shmem_clear_lock(volatile long *lock)` — completes this PE's
+/// `void shmem_clear_lock(long *lock)` — completes this PE's
 /// outstanding puts and AMOs (a quiet) and then releases the lock
 /// (§shmem_clear_lock).
 ///
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn shmem_clear_lock(lock: *mut c_long) {
     check(ROUTINE, shmem::lock::clear_lock(lock));
 }
 
-/// `int shmem_test_lock(volatile long *lock)` — sets the lock only if it
+/// `int shmem_test_lock(long *lock)` — sets the lock only if it
 /// is clear, without waiting: returns `0` when this call set it and `1`
 /// when it was already set (§shmem_test_lock).
 ///

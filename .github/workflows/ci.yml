@@ -122,10 +122,11 @@ jobs:
         run: cargo test --doc
 
       # ── C API (openshmem-c, #52) ──
-      # The header is generated from the committed v1.3 surface (checked
-      # against the v1.4 inventory, spec/shmem14-api.json, #127) and
-      # must be up to date; it may expose only spec names (#67) and must
-      # compile header-only under C99, C11, C17 and C++11 with gcc and
+      # The header is generated from the committed v1.4 inventory
+      # (spec/shmem14-api.json, #127/#128) and
+      # must be up to date; it may expose only spec names plus the reviewed
+      # implementation macros (#67, #128) and must
+      # compile header-only under C99, C11, C17, C++11 and C++14 with gcc and
       # clang; the library's exports must match the v1.4 inventory minus
       # spec/expected-missing.txt exactly, with every v1.3 routine exported;
       # and every example must compile
@@ -139,6 +140,16 @@ jobs:
         run: |
           python3 openshmem-c/tools/test_extract_spec.py -v
           python3 openshmem-c/tools/test_symbol_audit.py -v
+      # SOS v1.4.5 scope list (#130): the self-test checks the derivation
+      # rules on a synthetic tarball, and the second command checks the
+      # committed list without a tarball (line format, counts, the classes
+      # #130 pins). Coverage, sha256 and the class derivation against the
+      # real tarball are a local gate: CI never downloads SOS.
+      - name: "C API: SOS v1.4.5 scope list"
+        shell: bash -eo pipefail {0}
+        run: |
+          python3 openshmem-c/tools/sos145_scope_check.py --self-test
+          python3 openshmem-c/tools/sos145_scope_check.py --no-tarball
       - name: "C API: shmem.h up to date"
         run: python3 openshmem-c/tools/gen_header.py --check
       # Language Bindings and Conformance: identifiers visible after
@@ -152,7 +163,7 @@ jobs:
           python3 openshmem-c/tools/header_namespace.py --self-test
           python3 openshmem-c/tools/header_namespace.py
           CC=clang CXX=clang++ python3 openshmem-c/tools/header_namespace.py
-      - name: "C API: shmem.h compile matrix (C99, C11, C17, C++11; gcc, clang)"
+      - name: "C API: shmem.h compile matrix (C99, C11, C17, C++11, C++14; gcc, clang)"
         shell: bash -eo pipefail {0}
         run: |
           python3 openshmem-c/tools/header_matrix.py --self-test

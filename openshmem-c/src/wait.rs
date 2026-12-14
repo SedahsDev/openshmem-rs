@@ -2,7 +2,8 @@
 //! `shmem_<TYPE>_wait_until` for `short`, `int`, `long`, `long long`, and
 //! the untyped `shmem_wait` / `shmem_wait_until` (`long`).
 //!
-//! Each routine turns the C `volatile TYPE *ivar` into the matching
+//! Each routine turns the C `TYPE *ivar` (1.3 declared it `volatile TYPE *`;
+//! 1.4 and `shmem.h` since #128 do not) into the matching
 //! `Atomic*` cell and calls the core's [`shmem::sync::wait_until`], the
 //! shared progress-driving wait loop: an `Acquire` load per poll, one
 //! transport progress round per poll, and under the `progress-thread`
@@ -58,7 +59,7 @@ fn cmp_from_c(routine: &str, cmp: c_int) -> Cmp {
 /// Generate the typed wait pair for one C type.
 macro_rules! wait_routines {
     ($ctype:ty, $cname:literal, $atomic:ty, $wait:ident, $wait_until:ident) => {
-        #[doc = concat!("`void ", stringify!($wait), "(volatile ", $cname,
+        #[doc = concat!("`void ", stringify!($wait), "(", $cname,
                     " *ivar, ", $cname, " cmp_value)` — returns once `*ivar != cmp_value`.")]
         ///
         /// # Safety
@@ -76,7 +77,7 @@ macro_rules! wait_routines {
             check(ROUTINE, shmem::sync::wait(cell, cmp_value));
         }
 
-        #[doc = concat!("`void ", stringify!($wait_until), "(volatile ", $cname,
+        #[doc = concat!("`void ", stringify!($wait_until), "(", $cname,
                     " *ivar, int cmp, ", $cname,
                     " cmp_value)` — returns once `*ivar <cmp> cmp_value` holds.")]
         ///

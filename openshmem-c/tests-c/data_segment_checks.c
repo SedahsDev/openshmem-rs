@@ -29,6 +29,9 @@
  *   argv[1] == "stack": shmem_putmem to a stack array, which is not a
  *       symmetric data object; the resolver must terminate the job with
  *       the "not a symmetric data object" diagnostic. */
+/* Uses the 1.3 name shmem_long_fadd (deprecated in 1.4, still required):
+ * opt out of shmem.h's deprecation attribute (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdio.h>
 #include <stdlib.h>

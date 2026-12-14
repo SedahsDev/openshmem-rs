@@ -10,6 +10,10 @@
  * power of two, clamped to [16 B, 1 GiB], so every power-of-two alignment
  * up to A succeeds (given room) and every larger one returns NULL on every
  * PE, whatever addresses ASLR gave the heaps. */
+/* Also exercises the deprecated shrealloc/shmemalign/shfree on purpose (1.4
+ * still requires them): opt out of shmem.h's deprecation attribute
+ * (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,13 +31,14 @@ static void die(const char *what) {
     shmem_global_exit(1);
 }
 
-/* The heap size libopenshmem uses: SMA_SYMMETRIC_SIZE, else
- * SHMEM_SYMMETRIC_SIZE, else 64 MiB; bytes with an optional K/M/G suffix
- * (the library rejects malformed values at init, so none reach here). */
+/* The heap size libopenshmem uses: SHMEM_SYMMETRIC_SIZE, else the
+ * deprecated SMA_SYMMETRIC_SIZE, else 64 MiB; bytes with an optional K/M/G
+ * suffix (the library rejects malformed values at init, so none reach
+ * here). */
 static size_t heap_size(void) {
-    const char *value = getenv("SMA_SYMMETRIC_SIZE");
+    const char *value = getenv("SHMEM_SYMMETRIC_SIZE");
     if (value == NULL) {
-        value = getenv("SHMEM_SYMMETRIC_SIZE");
+        value = getenv("SMA_SYMMETRIC_SIZE");
     }
     if (value == NULL) {
         return (size_t) 64 << 20;

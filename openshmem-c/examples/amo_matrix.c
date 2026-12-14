@@ -47,6 +47,9 @@
  * UCX runs AMOs as CPU atomics inside its self/shared-memory transports); or
  * the 1.3 §Atomicity Guarantees across different datatypes on one word (not
  * guaranteed by the spec, not tested). */
+/* Calls the deprecated 1.3 AMO names on purpose (1.4 still requires them):
+ * opt out of shmem.h's deprecation attribute (decision D3, #128). */
+#define SHMEM_NO_DEPRECATION_WARNINGS
 #include <shmem.h>
 #include <stdint.h>
 #include <stdio.h>

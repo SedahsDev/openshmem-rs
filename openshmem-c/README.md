@@ -24,6 +24,8 @@ progress caveat below. Every v1.3 routine is exported (the symbol audit's
 v1.3 baseline is 226/226) and every `spec/expected-fail-*.txt` list is
 empty. `spec/expected-missing.txt` lists only symbols of the v1.4
 inventory that are not exported yet; no v1.3 routine may appear on it.
+`shmem.h` already declares the whole 1.4 surface (#128): a 1.4 routine that
+is not exported yet is a link error, and the version macros stay 1 / 3.
 
 ## Conformance and progress (read this)
 
@@ -143,28 +145,76 @@ LaTeX (openshmem-org/specification):
   git history). The v1.3 conformance claim was measured against it.
 
 `tools/gen_header.py` renders `include/shmem.h` from the header surface,
-which is still the v1.3 inventory, with its 1.3 prototypes. Every name it
-renders must also be a v1.4 name (`tools/inventory.py`). The generated
-header contains:
+which is the whole v1.4 inventory (`tools/inventory.py`), with the 1.4
+prototypes. The generated header contains:
 
-- every prototype in the inventory,
-- the library constants, the `SHMEM_CMP_*` constants and the deprecated
-  `_SHMEM_*` spellings,
+- every prototype in the inventory, in its 1.4 spelling: the wait and lock
+  routines take `TYPE *` / `long *` without `volatile`, and the complex
+  reductions take `float _Complex` / `double _Complex`,
+- the library constants, `SHMEM_THREAD_{SINGLE,FUNNELED,SERIALIZED,MULTIPLE}`
+  (0, 1, 2, 3), `SHMEM_CTX_{SERIALIZED,PRIVATE,NOSTORE}` (1L, 2L, 4L),
+  `SHMEM_SYNC_SIZE` (16, like every other pSync size), the `SHMEM_CMP_*`
+  constants and the deprecated `_SHMEM_*` spellings,
+- `typedef struct shmem_ctx_opaque *shmem_ctx_t;` and
+  `extern const shmem_ctx_t SHMEM_CTX_DEFAULT;`,
 - `extern "C"` guards and C++ `std::complex` mapping for the complex
   reductions,
+- `_Noreturn` on `shmem_global_exit` in C11 and later (its C11 synopsis),
 - the C11 `_Generic` interfaces (C11 and later only; absent in C99 and
-  C++).
+  C++), each RMA and `shmem_atomic_*` generic in both arities: `shmem_put(dest,
+  source, nelems, pe)` and `shmem_put(ctx, dest, source, nelems, pe)`.
+  `shmem_wait_until` is both the generic and the deprecated `long` routine:
+  the routine is declared first and is reachable after
+  `#undef shmem_wait_until`.
+
+`SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION` stay 1 / 3: they name the
+version the library claims (`docs/CONFORMANCE.md`), and the 1.4 claim
+(#149) is the commit that moves them.
 
 CI runs `gen_header.py --check`, so a hand edit of the header fails the
-build. The header declares the **whole** 1.3 surface. A routine that is not
-implemented yet causes a link error, never a silent stub.
+build. The header declares the **whole** 1.4 surface. A routine that is not
+implemented yet (`spec/expected-missing.txt`, including every `shmem_ctx_*`
+routine and the `SHMEM_CTX_DEFAULT` object) causes a link error, never a
+silent stub. That includes a context-arity generic call.
+
+`<mpp/shmem.h>` and `<mpp/shmemx.h>` (the deprecated but still required
+`mpp` header directory) only include `shmem.h` / `shmemx.h`. There is no
+`<mpp/shmem.fh>`: the claim is C only.
+
+### Deprecated routines
+
+The 49 routines 1.4 deprecates (the old AMO names, `shmem_wait`,
+`shmem_TYPE_wait`, the `long` `shmem_wait_until`, the cache routines,
+`start_pes`, `shmalloc` and friends) are still declared and exported, and
+each is declared `SHMEM_DEPRECATED`. That is `__attribute__((deprecated))`
+with GCC and Clang, `[[deprecated]]` in C23 and C++14, and nothing when the
+program defines `SHMEM_NO_DEPRECATION_WARNINGS` before including
+`shmem.h`:
+
+```c
+#define SHMEM_NO_DEPRECATION_WARNINGS   /* this program calls 1.3 names */
+#include <shmem.h>
+```
+
+The spec requires the deprecated symbols and says nothing about warnings.
+The deprecated C11 generics (`shmem_fadd`, ...) warn through the routine
+they select. The `_SHMEM_*` constants are plain macros, which cannot carry
+an attribute, so they do not warn. Our own examples and tests that call
+deprecated names on purpose define the opt-out.
 
 ### Header namespace
 
 Per Language Bindings and Conformance, `shmem.h` contains only spec
-names. The only other identifier it leaves defined is its include guard
-`OPENSHMEM_RS_SHMEM_H`. The complex-type helpers `_OSHRS_COMPLEXF` /
-`_OSHRS_COMPLEXD` are `#undef`'d after the prototypes.
+names. The other identifiers it leaves defined are reviewed one by one:
+its include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation macro
+`SHMEM_DEPRECATED` (and `SHMEM_NO_DEPRECATION_WARNINGS`, which it only
+tests), and in C11 and later `_OSHRS_C11_FIRST`, which the context-arity
+generics expand to: it picks the first argument out of `__VA_ARGS__`,
+because one macro serves `shmem_g(source, pe)` and `shmem_g(ctx, source,
+pe)`, and C11 does not allow a variadic macro to name more parameters than
+the shortest call passes. The complex-type helpers `_OSHRS_COMPLEXF` /
+`_OSHRS_COMPLEXD` are `#undef`'d after the prototypes. The struct tag
+`shmem_ctx_opaque` is in the `shmem_` space the spec reserves.
 
 `shmem.h` does **not** include `<complex.h>`, because that header defines
 `complex` and `I` in your program. C99 and later declare the complex
@@ -175,34 +225,54 @@ take `std::complex<float>` / `std::complex<double>`, so `shmem.h` includes
 `<complex>`, whose names live in namespace `std`.
 
 `shmem.h` **does** include `<stdint.h>`, so `int64_t` and the other
-fixed-width types are available after `#include <shmem.h>` alone. The 1.3
-spec does not require this, but its own alltoall/alltoalls examples rely on
-it. Those are C standard library names, so the namespace check treats
-`<stdint.h>` as part of the baseline.
+fixed-width types are available after `#include <shmem.h>` alone. The 1.4
+prototypes use them (`shmem_int64_put`, ...), and the 1.3 spec's own
+alltoall/alltoalls examples already relied on it. Those are C standard
+library names, so the namespace check treats `<stdint.h>` as part of the
+baseline.
+
+The C11 selection tables leave out a `<stdint.h>` type, `size_t` or
+`ptrdiff_t` when the table already lists every standard integer type it can
+be a typedef of (on LP64, ILP32 and LLP64): `_Generic` rejects two
+compatible association types, and such a call selects the standard type's
+routine, of the same width and signedness. The bitwise AMO tables keep
+`int32_t` and `int64_t`, which no standard type of theirs covers.
 
 Two tools check this, and CI runs both with gcc and clang:
 
 ```sh
 python3 openshmem-c/tools/header_namespace.py   # identifiers vs the spec inventory
-python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11, -Wall -Wextra -Werror -pedantic
+python3 openshmem-c/tools/header_matrix.py      # -std=c99/-c11/-c17 + c++11/c++14, -Wall -Wextra -Werror -pedantic
 ```
 
 `header_namespace.py` uses the compiler (`-dM -E`, `-E`, `-M`) to list
 what a translation unit sees after `#include <shmem.h>`, minus a
-`<stddef.h>` + `<stdint.h>` baseline (plus `<complex>` in C++). Every name
-it adds must be a v1.4 spec name (`spec/shmem14-api.json`), and every name
-of the header surface (the v1.3 inventory) must be present. It fails on any
-non-spec macro or declaration, an extra system header, or a missing
-surface name. `shmemx.h` may add only
-`shmemx_` / `SHMEMX_` names. `header_matrix.py` compiles header-only
-translation units: it calls every C11 generic with every type in its
-selection table, checks a program that declares its own `complex` /
-`I`, and checks at compile time that each of the 16 deprecated `_SHMEM_*`
-aliases the v1.4 library_constants.tex lists (the v1.2 set) is defined and
-equals its plain name. The vendor
-string's bytes are compared only in C++11 (constexpr); C modes compare its
-length. Both tools take `--self-test`, which seeds leaks into a copy of the
-headers and asserts that the check fails.
+`<stddef.h>` + `<stdint.h>` baseline (plus `<complex>` in C++), in C99,
+C11, C17, C11 with `SHMEM_NO_DEPRECATION_WARNINGS`, C++11 and C++14. Every
+name it adds must be a v1.4 spec name (`spec/shmem14-api.json`) or one of
+the reviewed implementation macros above, and every name of the header
+surface must be present. Every declaration must be a spec prototype, the
+`shmem_ctx_t` typedef or the `SHMEM_CTX_DEFAULT` handle in exactly the form
+above; exactly the deprecated routines carry the deprecation attribute
+(none of them under the opt-out), and only `shmem_global_exit` is
+`_Noreturn`, in C11 and later. It fails on any non-spec macro or
+declaration, an extra system header, or a missing surface name. `shmemx.h`
+may add only `shmemx_` / `SHMEMX_` names, and the `mpp/` wrappers may add
+nothing. `header_matrix.py` compiles header-only translation units: it
+calls every non-deprecated C11 generic with every type of the spec's
+selection table, in both arities; checks that a call to `shmem_int_fadd`
+fails under `-Werror=deprecated-declarations`, that every deprecated
+routine (and no other) warns, and that the opt-out compiles every
+deprecated routine and generic clean; takes the address of the
+`shmem_wait_until` routine after `#undef shmem_wait_until`; checks that a
+non-void function ending in `shmem_global_exit` compiles under `-Werror`
+in C11; compiles the 1.4 constants and types and `<mpp/shmem.h>`; checks a
+program that declares its own `complex` / `I`; and checks at compile time
+that each of the 16 deprecated `_SHMEM_*` aliases the v1.4
+library_constants.tex lists (the v1.2 set) is defined and equals its plain
+name. The vendor string's bytes are compared only in C++ (constexpr); C
+modes compare its length. Both tools take `--self-test`, which seeds leaks
+into a copy of the headers and asserts that the check fails.
 
 ## Symbol audit
 
@@ -219,8 +289,10 @@ on any of these:
 - a listed symbol that is actually exported (the list is stale; delete
   the line in the change that implements the routine),
 - a listed name that is not a v1.4 symbol, or one listed twice,
-- a non-spec `shmem_*` export or `SHMEM_*` data symbol (extensions belong
+- a non-spec `shmem_*` or `SHMEM_*` export, code or data (extensions belong
   in `shmemx.h` with the `shmemx_` prefix),
+- a spec symbol exported with the wrong kind: a routine as a data symbol,
+  or a handle (`SHMEM_CTX_DEFAULT`) as a code symbol,
 - a v1.3 routine (`spec/shmem13-api.json`) that is not exported, is listed
   in `expected-missing.txt`, or is missing from the v1.4 inventory.
 
@@ -453,10 +525,10 @@ core crate, so the Rust and C surfaces read them identically:
   2^30. The capacity is the value rounded up to the heap's 16-byte
   allocation unit, and a value below 16 (including `0`) gives the
   16-byte minimum heap.
-- **`SHMEM_SYMMETRIC_SIZE`** (the 1.4 name) is accepted as an alias with
-  the same syntax. It is read only when `SMA_SYMMETRIC_SIZE` is unset.
-  When both are set, `SMA_SYMMETRIC_SIZE` wins and the alias is not
-  parsed at all.
+- **The 1.4 `SHMEM_` names** (`SHMEM_SYMMETRIC_SIZE`, `SHMEM_VERSION`,
+  `SHMEM_INFO`, `SHMEM_DEBUG`) are read too, with the same syntax. When
+  both spellings of a variable are set, the `SHMEM_` one wins (1.4's
+  rule) and the `SMA_` value is not parsed at all.
 - A malformed value (empty, signed, fractional, any other suffix), an
   overflowing one (above the largest heap size, 9223354444668731376 =
   `isize::MAX` minus 16 TiB, rounded down to 16 bytes, or a suffix
@@ -486,9 +558,9 @@ core crate, so the Rust and C surfaces read them identically:
 
 `tools/sma_env_check.sh [np ...]` (default `2 3`) runs
 `tests-c/sma_symmetric_size.c` under each configuration: sizes, the
-suffix, rounding, precedence, the alias, the default, the abort cases
+suffix, rounding, precedence, the `SHMEM_` names, the default, the abort cases
 (it checks every rank's exit status and stderr), and the three
-informational variables.
+informational variables under both names.
 
 The library's own variables (not 1.3 names; read at `shmem_init`, and a
 malformed value is a fatal `shmem_init` usage error naming the variable):
