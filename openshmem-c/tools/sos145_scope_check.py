@@ -30,7 +30,8 @@ Checks that need no tarball:
   * there are 118 unit lines and 16 spec-example lines;
   * the classes #130 pins: unit/query_thread.c is in-scope; mt_a2a.c,
     mt_contention.c, mt_lock.c, mt_lock_test.c, mt_membar.c, threading.c,
-    thread_wait.c and web.c are needs-multiple. Also pinned: SOS
+    thread_wait.c and web.c are needs-multiple; unit/asym_alloc.c is
+    non-conforming (a judgement the rules cannot re-derive). Also pinned: SOS
     spec-example/shmem_ctx.c is needs-multiple (line 49 requests
     SHMEM_THREAD_MULTIPLE), and spec-example/shmem_ctx_pipelined_reduce.c is
     in-scope (it calls shmem_init);
@@ -92,6 +93,8 @@ CLASSES = (
 EXPECTED_COUNTS = {"unit": 118, "spec-example": 16}
 REQUIRED = {
     "unit/query_thread.c": "in-scope",
+    # Judgement, not re-derived: the rules would class this in-scope.
+    "unit/asym_alloc.c": "non-conforming",
     "unit/mt_a2a.c": "needs-multiple",
     "unit/mt_contention.c": "needs-multiple",
     "unit/mt_lock.c": "needs-multiple",
@@ -103,7 +106,10 @@ REQUIRED = {
     "spec-example/shmem_ctx.c": "needs-multiple",
     "spec-example/shmem_ctx_pipelined_reduce.c": "in-scope",
 }
-# Macros sos_tests.sh never passes with -D (it compiles with `oshcc -O2 -c`).
+# Macros whose #if branches the FUNNELED run drops. sos_tests.sh never
+# defines these three. unit145 does pass -DSHMEM_NO_DEPRECATION_WARNINGS
+# (no source branch on it) and -DENABLE_THREADS for query_thread.c only;
+# that branch is kept, so query_thread stays in-scope.
 UNDEFINED = ("ENABLE_SHMEMX_TESTS", "TEST_PSHMEM", "ENABLE_DEPRECATED_TESTS")
 # v1.4 type names; spec/shmem14-api.json does not list types.
 SPEC_TYPES = {"shmem_ctx_t"}
@@ -605,7 +611,8 @@ def self_test():
         real_v14 = spec_names(json.load(f))
     expect("real scope file: tarball-free checks pass", check(real_text, None, real_v14)[0], None)
     for path, new in (("unit/query_thread.c", "needs-multiple"), ("unit/web.c", "in-scope"),
-                      ("spec-example/shmem_ctx.c", "in-scope")):
+                      ("spec-example/shmem_ctx.c", "in-scope"),
+                      ("unit/asym_alloc.c", "in-scope")):
         mutated = re.sub(rf"^({re.escape(path)}\s+\S+\s+)\S+", rf"\g<1>{new}", real_text, flags=re.M)
         expect(f"real scope file: {path} as {new} fails", check(mutated, None, real_v14)[0], "#130 pins")
     dropped = re.sub(r"^unit/hello\.c\s.*\n", "", real_text, flags=re.M)
