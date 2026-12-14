@@ -6,8 +6,12 @@
  *   funneled    init_thread(FUNNELED) returns 0 and provides FUNNELED
  *   serialized  init_thread(SERIALIZED) returns 0 and provides FUNNELED
  *   multiple    init_thread(MULTIPLE) returns 0 and provides FUNNELED
- *   bad         init_thread(99) and a NULL provided return nonzero and
- *               do not initialize
+ *   bad         init_thread(99) and a NULL provided return nonzero, do not
+ *               write *provided, and do not initialize. The follow-up
+ *               init_thread(SINGLE) is therefore the first init and
+ *               provides SINGLE. A mutant that initialized as FUNNELED,
+ *               returned nonzero, and left *provided alone no-ops here
+ *               and reports FUNNELED.
  *
  * On every success path, shmem_query_thread reports exactly *provided,
  * and a second init_thread is a no-op that still reports that level.
@@ -61,12 +65,20 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             fail(mode, "NULL provided must not init", rc, 0, 1);
         }
-        /* The library is still uninitialized: a later shmem_init works. */
-        shmem_init();
+        /* Still uninitialized: this is the first successful init, so
+         * SINGLE is provided. shmem_init() would not discriminate — it
+         * provides FUNNELED whether this is the first init or a no-op
+         * after a mutant that already initialized as FUNNELED. */
+        provided = -1;
+        rc = shmem_init_thread(SHMEM_THREAD_SINGLE, &provided);
+        if (rc != 0 || provided != SHMEM_THREAD_SINGLE) {
+            fail(mode, "rejected init_thread must not initialize", rc, provided,
+                 SHMEM_THREAD_SINGLE);
+        }
         int queried = -1;
         shmem_query_thread(&queried);
-        if (queried != SHMEM_THREAD_FUNNELED) {
-            fail(mode, "init after rejected init_thread", 0, queried, SHMEM_THREAD_FUNNELED);
+        if (queried != SHMEM_THREAD_SINGLE) {
+            fail(mode, "query after first successful init", 0, queried, SHMEM_THREAD_SINGLE);
         }
         printf("query_thread bad provided=%d\n", queried);
         shmem_finalize();

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **libfabric default provider no longer calls `setenv` (#140 gate).**
+  When `FI_PROVIDER` is unset, `tcp;ofi_rxm` is passed on the `fi_getinfo`
+  hints. The process environment is not modified: `SHMEM_THREAD_FUNNELED`
+  allows other threads during init, and those threads may call `getenv`.
+  An explicit `FI_PROVIDER` is not also hinted, so it still wins.
+
 ### Added
 
 - **`shmem_init_thread` / `shmem_query_thread` and the default context

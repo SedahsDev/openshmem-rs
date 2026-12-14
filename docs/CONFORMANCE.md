@@ -208,9 +208,11 @@ document. Each is specified in full in
   bounded window (`OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS`,
   default 1000 ms) so that the survivors on a transport without offload leave
   quietly (#114).
-- **Threading.** 1.3 has no thread-support API. The C library assumes the
-  1.3 model: one application thread calls OpenSHMEM. The opt-in progress
-  thread is internal.
+- **Threading.** 1.3 defines no thread-support requirement, and this 1.3
+  claim does not cover one (slice 22 rewrites the claim). The library
+  exports `shmem_init_thread` and `shmem_query_thread`; `shmem_init`
+  provides FUNNELED. Other threads may exist; only the init thread may
+  call the library. The opt-in progress thread is internal.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its
   include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation attribute macro
@@ -238,14 +240,16 @@ document. Each is specified in full in
 ## Not part of a 1.3 claim
 
 These are OpenSHMEM 1.4 and later features. The 1.4 ones are declared in
-`shmem.h` (#128) but not exported by `libopenshmem` yet
+`shmem.h` (#128). Apart from `shmem_init_thread` and `shmem_query_thread`
+(#140), they are not exported by `libopenshmem` yet
 (`openshmem-c/spec/expected-missing.txt`), so a program that calls one does
-not link; the claim above neither requires nor includes them. The later
+not link. The claim above neither requires nor includes any of them. The later
 ones are not declared. (Similar
 1.3 names are in the claim. For example, `shmem_test_lock` is a 1.3 routine,
 one of the 226, and it is declared in `shmem.h`.)
 
-- thread levels and `shmem_init_thread` / `shmem_query_thread` (1.4)
+- `shmem_init_thread` / `shmem_query_thread` are exported (#140);
+  `shmem_init` provides FUNNELED. They are 1.4 and not part of this 1.3 claim.
 - communication contexts, `shmem_ctx_*` (1.4)
 - `shmem_sync` / `shmem_sync_all`, `shmem_test`, `shmem_calloc`, the
   `shmem_atomic_*` names and bitwise AMOs (1.4)
@@ -255,7 +259,8 @@ one of the 226, and it is declared in `shmem.h`.)
 - later additions such as sessions and scans (1.6)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
-one job-wide team, no contexts and no thread-level API, and it makes no claim
+one job-wide team and no communication contexts. `init` provides FUNNELED;
+`init_thread` and `query_thread` report that level. It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked
 separately (#32).
 

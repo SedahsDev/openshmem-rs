@@ -32,7 +32,8 @@ env:
   UCC_BUILD_REV: "1"
   # libfabric 1.22.0 release tarball (ofiwg) — pinned by sha256,
   # mirroring libfabric-rs's own ci.yml recipe. The FI_PROVIDER default
-  # (tcp;ofi_rxm) is set in-code when the environment carries none.
+  # (tcp;ofi_rxm) is passed on the fi_getinfo hints when the environment
+  # carries none. The variable is not written.
   LIBFABRIC_VER: "1.22.0"
   LIBFABRIC_SHA256: 485e6cafa66c9e4f6aa688d2c9526e274c47fda3a783cf1dd8f7c69a07e2d5fe
   LIBFABRIC_BUILD_REV: "1"

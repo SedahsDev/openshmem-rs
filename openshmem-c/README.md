@@ -503,8 +503,11 @@ on any of these:
   the backend's per-operation completion (the transports' posted-AMO
   surfaces have no store opcode). `dest`
   must be a naturally aligned symmetric object (heap or global/static).
-- **Threading.** 1.3 has no thread-support API. The core's
-  SHMEM_THREAD_SINGLE contract applies: all calls on one thread per PE.
+- **Threading.** `shmem_init` provides FUNNELED. `shmem_init_thread` and
+  `shmem_query_thread` are exported. Other threads may exist; only the
+  init thread may call the library. This is not `SHMEM_THREAD_SINGLE`
+  (that level forbids other threads). `SERIALIZED` and `MULTIPLE` are
+  not provided yet. The 1.3 claim does not cover the thread API (slice 22).
 
 ## Environment variables
 
@@ -572,7 +575,7 @@ malformed value is a fatal `shmem_init` usage error naming the variable):
 | `OPENSHMEM_RS_FI_PROGRESS` | `manual` (default) / `auto` | libfabric only. `auto` asks the provider for `FI_PROGRESS_AUTO`, requires the grant, and runs an init self-test (a loopback write must land in this PE's heap within 200 ms with no libfabric call); either failing is a fatal init error. Costs on `tcp;ofi_rxm`: about 2.5x per blocking op, 35-60 % of a core under load, 0 % idle. In a `progress-thread` build a verified `auto` grant leaves the thread unstarted |
 | `OPENSHMEM_RS_FI_QUIET` | `auto` (default) / `read-fence` | libfabric only. `auto`: `FI_DELIVERY_COMPLETE` when granted, else the read-fence quiet; `read-fence` forces the fallback (for testing it on a provider that grants DC) |
 | `OPENSHMEM_RS_GLOBAL_EXIT_TIMEOUT_MS` | non-negative integer | how long a `shmem_global_exit` caller stays alive for the runtime's teardown (default 1000; `0` = exit at once) |
-| `FI_PROVIDER` | libfabric provider list | libfabric's own variable; when unset the library selects `tcp;ofi_rxm` |
+| `FI_PROVIDER` | libfabric provider list | libfabric's own variable; when unset the library passes `tcp;ofi_rxm` on the `fi_getinfo` hints and does not set the variable. An explicit value wins |
 
 With `SMA_DEBUG` set, the libfabric init line names the provider, the
 negotiated quiet mode (`FI_DELIVERY_COMPLETE` or the read fence), the
