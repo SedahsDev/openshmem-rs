@@ -127,14 +127,24 @@
 //! the progress thread is internal and touches only the worker (UCX) or
 //! the counter (libfabric).
 //!
-//! ## Threading contract (SHMEM_THREAD_SINGLE semantics)
+//! ## Threading contract (SHMEM_THREAD_FUNNELED from `shmem_init`)
 //!
-//! SHMEM's model applies, and under the Single-mode worker it is now
-//! LOAD-BEARING: **every library interaction — posts, gets, quiet, held
-//! non-blocking request `test`/`wait`/drop, finalize, collectives — must
-//! happen on ONE thread per PE**, externally serialized by the caller.
-//! There is no worker mutex anywhere to make cross-thread access safe:
-//! concurrent access (including testing or dropping a held
+//! `shmem_init` provides FUNNELED (decision D1). Other threads may exist
+//! and run non-OpenSHMEM code. Only the thread that called `init` or
+//! `init_thread` may call the library. The worker is still
+//! `ThreadMode::Single` behind the lock-free `StWorker` — slice 14
+//! selects Serialized when the caller asked for it — so a library call
+//! from another thread is undefined behavior. This is not SERIALIZED
+//! and not MULTIPLE. `init_thread(SERIALIZED)` and
+//! `init_thread(MULTIPLE)` succeed and provide FUNNELED until those
+//! slices raise the level. The no-ctx put/get path does not load the
+//! level and does not take a lock.
+//!
+//! Under that Single-mode worker the contract is LOAD-BEARING: **every
+//! library interaction — posts, gets, quiet, held non-blocking request
+//! `test`/`wait`/drop, finalize, collectives — must happen on the init
+//! thread**. There is no worker mutex anywhere to make cross-thread
+//! access safe: concurrent access (including testing or dropping a held
 //! `PutmemRequest`/`GetmemRequest` from another thread, which earlier
 //! reviews licensed via the `Serialized`-mode mutex) is undefined
 //! behavior. The handles remain `Send` so a PE's whole session can be
@@ -206,4 +216,5 @@ pub mod reduction;
 pub mod rma;
 pub mod symheap;
 pub mod sync;
+pub mod thread;
 pub mod transport;

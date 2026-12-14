@@ -100,7 +100,8 @@
 //! symmetry (so that peers can address it) is the caller's precondition —
 //! the wait itself never consults the symmetric-heap geometry, so it works
 //! the same for heap and static objects. Every call happens on the PE's
-//! owning thread (the crate's SHMEM_THREAD_SINGLE contract).
+//! owning thread (the crate's SHMEM_THREAD_FUNNELED contract: only the
+//! init thread may call the library).
 
 use std::sync::atomic::{AtomicI16, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 

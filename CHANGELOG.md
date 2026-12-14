@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_init_thread` / `shmem_query_thread` and the default context
+  (#140, slice 13 of #126).** `shmem_init` provides `SHMEM_THREAD_FUNNELED`
+  (decision D1) and still creates today's worker. `shmem_init_thread`
+  provides `SINGLE` or `FUNNELED` as requested. `SERIALIZED` and
+  `MULTIPLE` return 0 and provide `FUNNELED` — the honest lower level
+  this build actually provides — until slices 14/15 and 25/26 raise it.
+  `shmem_query_thread` reports exactly that level. The level is an
+  `AtomicI32` off the hot path; the no-ctx put/get path does not load
+  it, does not take a lock, and does not look up the context registry.
+  A Rust context registry holds exactly one context, the default, whose
+  resources are the existing transport (not a second worker, not a new
+  leak). `ctx_create` returns a recoverable error until slices 16/17.
+  `shmem_ctx_create` and `SHMEM_CTX_DEFAULT` are not exported. Version
+  macros stay 1/3. `WORKER_THREAD_MODE` is unchanged.
+
 - **v1.4 spec-example harness (#129, slice 03 of #126).**
   `SPEC_VERSION=1.4 tools/spec_examples.sh` builds the 30 C programs in
   specification tag `v1.4` (`bc79f9a`), sha256-pinned in

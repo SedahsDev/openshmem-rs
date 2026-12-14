@@ -166,7 +166,8 @@
 //! No UCX worker concept is faked. The transport is `!Send + !Sync`
 //! (pinned by compile_fail doctests): every libfabric-rs handle it embeds
 //! is master-thread-only by the binding's own discipline, and the
-//! `SHMEM_THREAD_SINGLE` contract of this crate is the entire
+//! `SHMEM_THREAD_FUNNELED` contract of this crate (`shmem_init` provides
+//! FUNNELED; only the init thread may call the library) is the entire
 //! serialization story for the crate's own state.
 //!
 //! **No crate lock in the `progress-thread` build.** Unlike UCX (where the
@@ -807,9 +808,9 @@ impl HeapSegment for FiHeap {
 ///
 /// This type is `!Send + !Sync` (see the compile_fail doctests): every
 /// libfabric-rs handle it embeds is master-thread-only by the
-/// binding's own pins, and the crate's `SHMEM_THREAD_SINGLE` contract —
-/// all interaction on ONE thread per PE, externally serialized by the
-/// caller — is the entire serialization story. Concurrent access from
+/// binding's own pins, and the crate's `SHMEM_THREAD_FUNNELED` contract —
+/// only the init thread may call the library, the worker-equivalent
+/// handles stay master-thread-only — is the entire serialization story. Concurrent access from
 /// another thread is undefined behavior.
 ///
 /// ```compile_fail
@@ -930,7 +931,8 @@ struct HeapRecord {
 // needed. The `STATE` static's bounds (`OnceLock<Mutex<Option<ShmemState>>>`)
 // do not consult this type's fields (`ShmemState: Send` in `crate::init`
 // is unconditional, like the UCX backend), and every use happens on the
-// PE's single thread under the SHMEM_THREAD_SINGLE contract. An
+// PE's init thread under the SHMEM_THREAD_FUNNELED contract (only that
+// thread may call the library). An
 // `unsafe impl` would let safe code move master-thread-only libfabric
 // handles to another thread — the exact hole this crate pins shut on
 // `UcxTransport`, re-opened for no bound that exists.
@@ -974,7 +976,7 @@ impl FiTransport {
         // always wins; only an unset one gets the probed default.
         if std::env::var_os("FI_PROVIDER").is_none() {
             // SAFETY: this runs during `init`, before any user
-            // thread exists under the crate's SHMEM_THREAD_SINGLE
+            // thread exists under the crate's SHMEM_THREAD_FUNNELED
             // contract (all library interaction is on ONE thread per
             // PE, externally serialized by the caller); no concurrent
             // getenv can race this set.
@@ -1060,7 +1062,7 @@ impl FiTransport {
         // The extended borrows can therefore never outlive their
         // referents, exactly the justification the domain transmute
         // above carries; all uses are on the PE's single owning thread
-        // under the SHMEM_THREAD_SINGLE contract.
+        // under the SHMEM_THREAD_FUNNELED contract.
         let ep: Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static> =
             unsafe { std::mem::transmute(ep) };
         let name = ep.getname().map_err(Error::from)?;

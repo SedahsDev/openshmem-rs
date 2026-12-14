@@ -14,9 +14,13 @@
 //!
 //! ## Post-init lock freedom: the hot snapshot
 //!
-//! After [`init`] completes, endpoints are never added or removed: the peer
-//! set, transport, worker, UCC runtime (feature `collectives`), and heap
-//! immutable until [`finalize`] begins. Every post-init hot-path
+//! After [`init`] completes, the **default context's** resources are
+//! immutable until [`finalize`] begins: the peer set, transport, worker,
+//! UCC runtime (feature `collectives`), and heap. Other contexts will
+//! own theirs under the context registry (slices 16/17). This slice's
+//! registry holds exactly one context, the default, and its resources
+//! are that same transport — not a second worker, and not a second
+//! leaked allocation. Every post-init hot-path
 //! call (RMA, AMO, `quiet`, collectives, `my_pe`/`n_pes`, the read-only
 //! symheap helpers) therefore resolves through [`HotContext`] — a snapshot
 //! published once at the end of [`init`] and read through a single
@@ -35,17 +39,21 @@
 //! the lifecycle mutex (#43): a collective wait now drives the worker
 //! through the snapshot's transport, and no hot-path code holds `STATE`.
 //!
-//! ## Threading contract (SHMEM_THREAD_SINGLE semantics — breaking)
+//! ## Threading contract (SHMEM_THREAD_FUNNELED — `shmem_init`)
 //!
-//! The worker's Single mode makes the external-serialization contract
-//! LOAD-BEARING: every interaction with the transport — hot calls, quiet,
-//! held-request `test`/`wait`/drop, finalize — happens on ONE thread per
-//! PE. There is no worker mutex to license anything else: cross-thread
-//! request access, which the pre-Single (#45-review) invariant allowed,
-//! is now undefined behavior (see `PutmemRequest`'s contract note). The
-//! snapshot's lock-free reads are safe under this contract
-//! because publication happens-before [`init`] returns, and the snapshot
-//! allocation is never freed (see [`finalize`]'s leak note).
+//! [`init`] provides FUNNELED (decision D1): other threads may exist, but
+//! only the thread that called [`init`] or [`init_thread`] may call the
+//! library. The worker is still `ThreadMode::Single` (slice 14 selects
+//! Serialized when the caller asked for it), so there is no worker mutex
+//! to license a library call from another thread. Cross-thread request
+//! access, which the pre-Single (#45-review) invariant allowed, is
+//! undefined behavior (see `PutmemRequest`'s contract note). This is not
+//! SERIALIZED and not MULTIPLE: [`init_thread`] reports FUNNELED for
+//! those requests until slices 14/15 and 25/26. The level is an
+//! `AtomicI32` the no-ctx path does not load. The snapshot's lock-free
+//! reads are safe under this contract because publication happens-before
+//! [`init`] returns, and the snapshot allocation is never freed (see
+//! [`finalize`]'s leak note).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -107,6 +115,11 @@ pub(crate) struct ShmemState {
     /// resolved `PeerConnection` rkeys are what RMA uses).
     #[allow(dead_code)]
     peer_rkeys: crate::symheap::PeerRkeys,
+    /// Exactly one context: the default. Its resources are [`Self::transport`]
+    /// (the same `Arc`, not a second worker). Drops with this state; it
+    /// does not join the `HotContext` leak. The no-ctx path does not
+    /// look it up.
+    contexts: crate::thread::CtxRegistry,
 }
 
 // SAFETY: the ONLY reason this impl exists is the process-global `STATE`
@@ -116,13 +129,16 @@ pub(crate) struct ShmemState {
 // peers inside are deliberately `!Send`/`!Sync` UCX-backed types), and it
 // is sound ONLY because `ShmemState` is `pub(crate)` — nothing public
 // returns it, and no safe path exists to move it to another thread. A
-// move would already violate the crate's SHMEM_THREAD_SINGLE contract
-// (Single-mode UCX objects are master-thread-only, including the last
-// drop). This impl is the consumer-boundary assertion for that contract;
+// move would already violate the crate's SHMEM_THREAD_FUNNELED contract
+// (only the init thread may call the library; the worker is still
+// ThreadMode::Single, master-thread-only, including the last drop).
+// This impl is the consumer-boundary assertion for that contract;
 // it is NOT a license to touch the PE's state from another thread, and
 // there is deliberately no `Sync` impl — none of the statics in this
-// crate require it. If a multi-threaded surface is ever added, this impl
-// and the Single-mode request must be re-audited.
+// crate require it, and this slice does not add one. SERIALIZED and
+// MULTIPLE are not provided yet (slices 14/15/25/26). If a shareable
+// surface is added, this impl and the Single-mode request must be
+// re-audited.
 unsafe impl Send for ShmemState {}
 
 /// Everything the post-init API surface needs, immutable until `finalize`.
@@ -295,7 +311,9 @@ fn leak_hot(hot: Option<Box<HotContext>>) {
 ///
 /// On success the immutable [`HotContext`] snapshot is published LAST, so
 /// the first hot call through [`with_hot`] observes a fully bootstrapped
-/// context.
+/// context. The provided thread level is [`crate::thread::ThreadLevel::Funneled`]
+/// (decision D1). It is stored off the hot path; the no-ctx put/get path
+/// does not load it.
 ///
 /// ## Environment (§Environment Variables)
 ///
@@ -310,6 +328,48 @@ fn leak_hot(hot: Option<Box<HotContext>>) {
 /// deprecated `SMA_*` name; when both are set the `SHMEM_*` one wins
 /// ([`crate::env::SpecVar::select`]).
 pub fn init() -> Result<()> {
+    init_with_level(crate::thread::ThreadLevel::Funneled)
+}
+
+/// Initialize and report the thread level this build actually provides.
+///
+/// [`crate::thread::ThreadLevel::Single`] and [`crate::thread::ThreadLevel::Funneled`] are provided as
+/// requested. [`crate::thread::ThreadLevel::Serialized`] and [`crate::thread::ThreadLevel::Multiple`]
+/// are not implemented in this slice (the worker mode is unchanged), so
+/// the honest lower level is [`crate::thread::ThreadLevel::Funneled`]. The call still
+/// succeeds: the spec's return code is 0, and the caller reads the
+/// provided level. A second call returns [`Error::AlreadyInitialized`]
+/// and does not change the level the first call provided.
+///
+/// # Errors
+///
+/// [`Error::AlreadyInitialized`] if the library is already initialized.
+/// Any other error is a real init failure, the same class as [`init`];
+/// the library is left uninitialized.
+pub fn init_thread(requested: crate::thread::ThreadLevel) -> Result<crate::thread::ThreadLevel> {
+    let provided = requested.provide();
+    init_with_level(provided)?;
+    Ok(provided)
+}
+
+/// The thread level the last successful init provided.
+///
+/// After [`init`], this is [`crate::thread::ThreadLevel::Funneled`]. After
+/// [`init_thread`], it is the level that call provided, which may be
+/// lower than requested. The no-ctx put/get path does not call this.
+///
+/// # Errors
+///
+/// [`Error::NotInitialized`] before [`init`] / [`init_thread`] or after
+/// a committed [`finalize`].
+pub fn query_thread() -> Result<crate::thread::ThreadLevel> {
+    if !is_initialized() {
+        return Err(Error::NotInitialized);
+    }
+    crate::thread::load_provided()
+}
+
+fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     let mut state = lock_state()?;
     if state.is_some() {
         return Err(Error::AlreadyInitialized);
@@ -458,11 +518,12 @@ pub fn init() -> Result<()> {
     // Allocator determinism input (see `crate::symheap`): every PE checks
     // the same published bases against the capacity's base alignment.
     heap.agree_base_congruence(peers.values().map(|peer| peer.heap_base));
-    // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot,
-    // not for sharing across threads: the backend transport is deliberately
-    // `!Send + !Sync` (master-thread-only handles inside, under both
-    // backends), and every clone lives on this PE's single thread per the
-    // SHMEM_THREAD_SINGLE contract.
+    // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot
+    // and with the default-context registry, not for sharing across
+    // threads: the backend transport is deliberately `!Send + !Sync`
+    // (master-thread-only handles inside, under both backends), and every
+    // clone lives on this PE's init thread per the SHMEM_THREAD_FUNNELED
+    // contract (only that thread may call the library).
     #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
     // The opt-in progress thread (#61; libfabric since #59) starts once
@@ -515,6 +576,20 @@ pub fn init() -> Result<()> {
     } else {
         None
     };
+    // The default context's resources are this transport, not a second
+    // worker and not a new leak. The no-ctx path does not look the
+    // registry up.
+    #[allow(clippy::arc_with_non_send_sync)]
+    let contexts = crate::thread::CtxRegistry::with_default(Arc::clone(&transport));
+    assert!(
+        contexts.shares_transport(&transport),
+        "the default context must be the process transport"
+    );
+    assert_eq!(
+        crate::thread::CtxRegistry::LEN,
+        1,
+        "this slice's registry holds exactly one context"
+    );
     *state = Some(ShmemState {
         #[cfg(feature = "progress-thread")]
         progress,
@@ -527,6 +602,7 @@ pub fn init() -> Result<()> {
         client,
         exit_handler,
         peer_rkeys,
+        contexts,
     });
     #[cfg(feature = "collectives")]
     {
@@ -569,8 +645,13 @@ pub fn init() -> Result<()> {
         data_base: state.data.base(),
         data_size: state.data.size(),
     };
+    // Publish the level before the snapshot, so a query that observes
+    // HOT also observes the level (Release here, Release in publish_hot,
+    // Acquire in query_thread). The no-ctx path does not load it.
+    crate::thread::store_provided(level);
     publish_hot(hot);
     crate::env::debug(format_args!("init: complete"));
+    crate::env::debug(format_args!("init: thread level {}", level.as_str()));
     Ok(())
 }
 
@@ -1757,6 +1838,9 @@ pub fn finalize() -> Result<()> {
         // closed-endpoint state). The state goes back for the retried
         // finalize, which is the only caller that can still use it.
         leak_hot(hot.take());
+        // HOT is not restored. Drop the level with it so a query cannot
+        // observe a level for a snapshot that is gone.
+        crate::thread::clear_provided();
         state.replace(shmem_state);
         return Err(error);
     }
@@ -1768,6 +1852,9 @@ pub fn finalize() -> Result<()> {
     // below consequently become process-exit work, while every FFI-driven
     // teardown step still runs, in the #44 order.
     leak_hot(hot.take());
+    // The snapshot is leaked; the level is not. A later init (the Rust
+    // API allows init after finalize) stores a new one before publishing.
+    crate::thread::clear_provided();
 
     // Dismantle in explicit order: the leaked snapshot keeps the
     // transport's resources alive until process exit (see `leak_hot`),
@@ -1787,8 +1874,12 @@ pub fn finalize() -> Result<()> {
         client,
         exit_handler,
         peer_rkeys,
+        contexts,
         ..
     } = shmem_state;
+    // The registry is an Arc clone of the transport, not a leaked
+    // allocation. Drop it here; the leaked snapshot keeps the transport.
+    drop(contexts);
     drop(peer_rkeys);
     drop(peers);
     drop(heap);

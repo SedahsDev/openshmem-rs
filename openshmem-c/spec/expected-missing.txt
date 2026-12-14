@@ -522,9 +522,6 @@ shmem_ulong_iget
 shmem_ulonglong_iget
 shmem_ushort_iget
 
-# --- shmem_init_thread.tex (1)
-shmem_init_thread
-
 # --- shmem_iput.tex (45)
 shmem_ctx_char_iput
 shmem_ctx_double_iput
@@ -709,9 +706,6 @@ shmem_uint_put_nbi
 shmem_ulong_put_nbi
 shmem_ulonglong_put_nbi
 shmem_ushort_put_nbi
-
-# --- shmem_query_thread.tex (1)
-shmem_query_thread
 
 # --- shmem_quiet.tex (1)
 shmem_ctx_quiet
