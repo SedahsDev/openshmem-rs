@@ -337,7 +337,7 @@ shmem_ctx_destroy
 # --- shmem_fence.tex (1)
 shmem_ctx_fence
 
-# --- shmem_g.tex (40)
+# --- shmem_g.tex (24)
 shmem_ctx_char_g
 shmem_ctx_double_g
 shmem_ctx_float_g
@@ -362,24 +362,8 @@ shmem_ctx_uint_g
 shmem_ctx_ulong_g
 shmem_ctx_ulonglong_g
 shmem_ctx_ushort_g
-shmem_int16_g
-shmem_int32_g
-shmem_int64_g
-shmem_int8_g
-shmem_ptrdiff_g
-shmem_schar_g
-shmem_size_g
-shmem_uchar_g
-shmem_uint16_g
-shmem_uint32_g
-shmem_uint64_g
-shmem_uint8_g
-shmem_uint_g
-shmem_ulong_g
-shmem_ulonglong_g
-shmem_ushort_g
 
-# --- shmem_get.tex (46)
+# --- shmem_get.tex (30)
 shmem_ctx_char_get
 shmem_ctx_double_get
 shmem_ctx_float_get
@@ -410,24 +394,8 @@ shmem_ctx_uint_get
 shmem_ctx_ulong_get
 shmem_ctx_ulonglong_get
 shmem_ctx_ushort_get
-shmem_int16_get
-shmem_int32_get
-shmem_int64_get
-shmem_int8_get
-shmem_ptrdiff_get
-shmem_schar_get
-shmem_size_get
-shmem_uchar_get
-shmem_uint16_get
-shmem_uint32_get
-shmem_uint64_get
-shmem_uint8_get
-shmem_uint_get
-shmem_ulong_get
-shmem_ulonglong_get
-shmem_ushort_get
 
-# --- shmem_get_nbi.tex (46)
+# --- shmem_get_nbi.tex (30)
 shmem_ctx_char_get_nbi
 shmem_ctx_double_get_nbi
 shmem_ctx_float_get_nbi
@@ -458,24 +426,8 @@ shmem_ctx_uint_get_nbi
 shmem_ctx_ulong_get_nbi
 shmem_ctx_ulonglong_get_nbi
 shmem_ctx_ushort_get_nbi
-shmem_int16_get_nbi
-shmem_int32_get_nbi
-shmem_int64_get_nbi
-shmem_int8_get_nbi
-shmem_ptrdiff_get_nbi
-shmem_schar_get_nbi
-shmem_size_get_nbi
-shmem_uchar_get_nbi
-shmem_uint16_get_nbi
-shmem_uint32_get_nbi
-shmem_uint64_get_nbi
-shmem_uint8_get_nbi
-shmem_uint_get_nbi
-shmem_ulong_get_nbi
-shmem_ulonglong_get_nbi
-shmem_ushort_get_nbi
 
-# --- shmem_iget.tex (45)
+# --- shmem_iget.tex (29)
 shmem_ctx_char_iget
 shmem_ctx_double_iget
 shmem_ctx_float_iget
@@ -505,27 +457,11 @@ shmem_ctx_uint_iget
 shmem_ctx_ulong_iget
 shmem_ctx_ulonglong_iget
 shmem_ctx_ushort_iget
-shmem_int16_iget
-shmem_int32_iget
-shmem_int64_iget
-shmem_int8_iget
-shmem_ptrdiff_iget
-shmem_schar_iget
-shmem_size_iget
-shmem_uchar_iget
-shmem_uint16_iget
-shmem_uint32_iget
-shmem_uint64_iget
-shmem_uint8_iget
-shmem_uint_iget
-shmem_ulong_iget
-shmem_ulonglong_iget
-shmem_ushort_iget
 
 # --- shmem_init_thread.tex (1)
 shmem_init_thread
 
-# --- shmem_iput.tex (45)
+# --- shmem_iput.tex (29)
 shmem_ctx_char_iput
 shmem_ctx_double_iput
 shmem_ctx_float_iput
@@ -555,24 +491,8 @@ shmem_ctx_uint_iput
 shmem_ctx_ulong_iput
 shmem_ctx_ulonglong_iput
 shmem_ctx_ushort_iput
-shmem_int16_iput
-shmem_int32_iput
-shmem_int64_iput
-shmem_int8_iput
-shmem_ptrdiff_iput
-shmem_schar_iput
-shmem_size_iput
-shmem_uchar_iput
-shmem_uint16_iput
-shmem_uint32_iput
-shmem_uint64_iput
-shmem_uint8_iput
-shmem_uint_iput
-shmem_ulong_iput
-shmem_ulonglong_iput
-shmem_ushort_iput
 
-# --- shmem_p.tex (40)
+# --- shmem_p.tex (24)
 shmem_ctx_char_p
 shmem_ctx_double_p
 shmem_ctx_float_p
@@ -597,24 +517,8 @@ shmem_ctx_uint_p
 shmem_ctx_ulong_p
 shmem_ctx_ulonglong_p
 shmem_ctx_ushort_p
-shmem_int16_p
-shmem_int32_p
-shmem_int64_p
-shmem_int8_p
-shmem_ptrdiff_p
-shmem_schar_p
-shmem_size_p
-shmem_uchar_p
-shmem_uint16_p
-shmem_uint32_p
-shmem_uint64_p
-shmem_uint8_p
-shmem_uint_p
-shmem_ulong_p
-shmem_ulonglong_p
-shmem_ushort_p
 
-# --- shmem_put.tex (46)
+# --- shmem_put.tex (30)
 shmem_ctx_char_put
 shmem_ctx_double_put
 shmem_ctx_float_put
@@ -645,24 +549,8 @@ shmem_ctx_uint_put
 shmem_ctx_ulong_put
 shmem_ctx_ulonglong_put
 shmem_ctx_ushort_put
-shmem_int16_put
-shmem_int32_put
-shmem_int64_put
-shmem_int8_put
-shmem_ptrdiff_put
-shmem_schar_put
-shmem_size_put
-shmem_uchar_put
-shmem_uint16_put
-shmem_uint32_put
-shmem_uint64_put
-shmem_uint8_put
-shmem_uint_put
-shmem_ulong_put
-shmem_ulonglong_put
-shmem_ushort_put
 
-# --- shmem_put_nbi.tex (46)
+# --- shmem_put_nbi.tex (30)
 shmem_ctx_char_put_nbi
 shmem_ctx_double_put_nbi
 shmem_ctx_float_put_nbi
@@ -693,22 +581,6 @@ shmem_ctx_uint_put_nbi
 shmem_ctx_ulong_put_nbi
 shmem_ctx_ulonglong_put_nbi
 shmem_ctx_ushort_put_nbi
-shmem_int16_put_nbi
-shmem_int32_put_nbi
-shmem_int64_put_nbi
-shmem_int8_put_nbi
-shmem_ptrdiff_put_nbi
-shmem_schar_put_nbi
-shmem_size_put_nbi
-shmem_uchar_put_nbi
-shmem_uint16_put_nbi
-shmem_uint32_put_nbi
-shmem_uint64_put_nbi
-shmem_uint8_put_nbi
-shmem_uint_put_nbi
-shmem_ulong_put_nbi
-shmem_ulonglong_put_nbi
-shmem_ushort_put_nbi
 
 # --- shmem_query_thread.tex (1)
 shmem_query_thread

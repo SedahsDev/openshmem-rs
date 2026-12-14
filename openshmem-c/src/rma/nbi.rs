@@ -1,8 +1,9 @@
-//! Non-blocking-implicit contiguous RMA (#77): `shmem_<TYPENAME>_put_nbi`
-//! / `_get_nbi` for the eight 1.3 TYPENAMEs, the sized
-//! `shmem_put{8,16,32,64,128}_nbi` / `shmem_get{8,16,32,64,128}_nbi`, and
-//! `shmem_putmem_nbi` / `shmem_getmem_nbi` (§shmem_put_nbi,
-//! §shmem_get_nbi). The C11 `shmem_put_nbi` / `shmem_get_nbi` generics
+//! Non-blocking-implicit contiguous RMA (#77, extended by #132):
+//! `shmem_<TYPENAME>_put_nbi` / `_get_nbi` for every standard RMA type in
+//! v1.4 Table stdrmatypes, the sized `shmem_put{8,16,32,64,128}_nbi` /
+//! `shmem_get{8,16,32,64,128}_nbi`, and `shmem_putmem_nbi` /
+//! `shmem_getmem_nbi` (§shmem_put_nbi, §shmem_get_nbi). No `shmem_ctx_*`
+//! form (slice 19). The C11 `shmem_put_nbi` / `shmem_get_nbi` generics
 //! are macros in the generated `shmem.h` that dispatch onto these.
 //!
 //! ## The #71 tables
@@ -12,8 +13,9 @@
 //! tests require the rows to be exactly the parent's `TYPED` / `SIZED`
 //! rows (same C types, element sizes and bit widths, in order), and the
 //! rendered prototypes plus the two `_mem` routines to be exactly the
-//! `spec/shmem13-api.json` functions from `shmem_put_nbi.tex` and
-//! `shmem_get_nbi.tex`. The symbol audit checks the export.
+//! non-ctx `spec/shmem14-api.json` functions from `shmem_put_nbi.tex` and
+//! `shmem_get_nbi.tex` (context forms are slice 19). The symbol audit
+//! checks the export.
 //!
 //! ## Semantics
 //!
@@ -31,7 +33,10 @@
 //! transports do underneath, and the bound on what may accumulate between
 //! quiets, are documented on the core functions.
 
-use std::ffi::{c_char, c_int, c_long, c_longlong, c_short, c_void};
+use std::ffi::{
+    c_char, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulong, c_ulonglong,
+    c_ushort, c_void,
+};
 use std::mem::size_of;
 
 use super::{LongDouble, byte_len};
@@ -177,17 +182,33 @@ macro_rules! sized_nbi {
     };
 }
 
-// The 1.3 RMA TYPENAME table (§shmem_put_nbi: "one of the standard RMA
-// types"), row for row the parent module's `typed_rma!` table.
+// v1.4 Table stdrmatypes, row for row the parent module's `typed_rma!`
+// table. The sixteen rows past the 1.3 eight are #132. No ctx rows.
 typed_nbi! {
-    "float"       => f32,        shmem_float_put_nbi,      shmem_float_get_nbi;
-    "double"      => f64,        shmem_double_put_nbi,     shmem_double_get_nbi;
-    "long double" => LongDouble, shmem_longdouble_put_nbi, shmem_longdouble_get_nbi;
-    "char"        => c_char,     shmem_char_put_nbi,       shmem_char_get_nbi;
-    "short"       => c_short,    shmem_short_put_nbi,      shmem_short_get_nbi;
-    "int"         => c_int,      shmem_int_put_nbi,        shmem_int_get_nbi;
-    "long"        => c_long,     shmem_long_put_nbi,       shmem_long_get_nbi;
-    "long long"   => c_longlong, shmem_longlong_put_nbi,   shmem_longlong_get_nbi;
+    "float"              => f32,         shmem_float_put_nbi,      shmem_float_get_nbi;
+    "double"             => f64,         shmem_double_put_nbi,     shmem_double_get_nbi;
+    "long double"        => LongDouble,  shmem_longdouble_put_nbi, shmem_longdouble_get_nbi;
+    "char"               => c_char,      shmem_char_put_nbi,       shmem_char_get_nbi;
+    "signed char"        => c_schar,     shmem_schar_put_nbi,      shmem_schar_get_nbi;
+    "short"              => c_short,     shmem_short_put_nbi,      shmem_short_get_nbi;
+    "int"                => c_int,       shmem_int_put_nbi,        shmem_int_get_nbi;
+    "long"               => c_long,      shmem_long_put_nbi,       shmem_long_get_nbi;
+    "long long"          => c_longlong,  shmem_longlong_put_nbi,   shmem_longlong_get_nbi;
+    "unsigned char"      => c_uchar,     shmem_uchar_put_nbi,      shmem_uchar_get_nbi;
+    "unsigned short"     => c_ushort,    shmem_ushort_put_nbi,     shmem_ushort_get_nbi;
+    "unsigned int"       => c_uint,      shmem_uint_put_nbi,       shmem_uint_get_nbi;
+    "unsigned long"      => c_ulong,     shmem_ulong_put_nbi,      shmem_ulong_get_nbi;
+    "unsigned long long" => c_ulonglong, shmem_ulonglong_put_nbi,  shmem_ulonglong_get_nbi;
+    "int8_t"             => i8,          shmem_int8_put_nbi,       shmem_int8_get_nbi;
+    "int16_t"            => i16,         shmem_int16_put_nbi,      shmem_int16_get_nbi;
+    "int32_t"            => i32,         shmem_int32_put_nbi,      shmem_int32_get_nbi;
+    "int64_t"            => i64,         shmem_int64_put_nbi,      shmem_int64_get_nbi;
+    "uint8_t"            => u8,          shmem_uint8_put_nbi,      shmem_uint8_get_nbi;
+    "uint16_t"           => u16,         shmem_uint16_put_nbi,     shmem_uint16_get_nbi;
+    "uint32_t"           => u32,         shmem_uint32_put_nbi,     shmem_uint32_get_nbi;
+    "uint64_t"           => u64,         shmem_uint64_put_nbi,     shmem_uint64_get_nbi;
+    "size_t"             => usize,       shmem_size_put_nbi,       shmem_size_get_nbi;
+    "ptrdiff_t"          => isize,       shmem_ptrdiff_put_nbi,    shmem_ptrdiff_get_nbi;
 }
 
 // §shmem_put_nbi / §shmem_get_nbi: the sized forms.
@@ -237,12 +258,15 @@ pub unsafe extern "C" fn shmem_getmem_nbi(
 mod tests {
     use super::*;
 
-    /// The inventory's `(name, prototype)` pairs for the nbi family.
+    /// The inventory's `(name, prototype)` pairs for the non-ctx nbi family
+    /// (`tools/inventory.py`'s `spec/shmem14-api.json`; context forms are
+    /// slice 19).
     fn inventory() -> Vec<(String, String)> {
-        let json = include_str!("../../spec/shmem13-api.json");
+        let json = include_str!("../../spec/shmem14-api.json");
         let functions = json
-            .split("\"generics\":")
-            .next()
+            .split("\"functions\":")
+            .nth(1)
+            .and_then(|rest| rest.split("\"generics\":").next())
             .expect("inventory has a functions section");
         let value = |line: &str, key: &str| {
             line.trim()
@@ -258,7 +282,9 @@ mod tests {
                 prototype = Some(v);
             } else if let Some(source) = value(line, "source") {
                 let (name, prototype) = (name.take().unwrap(), prototype.take().unwrap());
-                if source == "shmem_put_nbi.tex" || source == "shmem_get_nbi.tex" {
+                if (source == "shmem_put_nbi.tex" || source == "shmem_get_nbi.tex")
+                    && !name.starts_with("shmem_ctx_")
+                {
                     out.push((name, prototype));
                 }
             }
@@ -291,8 +317,8 @@ mod tests {
     #[test]
     fn table_matches_the_spec_inventory() {
         let inventory = inventory();
-        // 8 TYPENAMEs x {put, get} + 5 sizes x {put, get} + {putmem, getmem}.
-        assert_eq!(inventory.len(), 28, "inventory nbi family size");
+        // 24 TYPENAMEs x {put, get} + 5 sizes x {put, get} + {putmem, getmem}.
+        assert_eq!(inventory.len(), 60, "inventory nbi family size");
         assert_eq!(rendered(), inventory);
     }
 
@@ -336,7 +362,13 @@ mod tests {
         };
         let typed: Vec<String> = TYPED_NBI
             .iter()
-            .map(|&(ctype, _, _, _)| format!("X({ctype}, {})", ctype.replace(' ', "")))
+            .map(|&(ctype, _, put, _)| {
+                let typename = put
+                    .strip_prefix("shmem_")
+                    .and_then(|s| s.strip_suffix("_put_nbi"))
+                    .unwrap_or_else(|| panic!("{put}"));
+                format!("X({ctype}, {typename})")
+            })
             .collect();
         assert_eq!(rows("NBI_TYPES"), typed);
         let sized: Vec<String> = SIZED_NBI

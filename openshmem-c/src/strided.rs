@@ -1,6 +1,7 @@
-//! Strided blocking RMA (#78): `shmem_<TYPENAME>_iput` / `_iget` for the
-//! eight 1.3 TYPENAMEs and the sized `shmem_iput{8,16,32,64,128}` /
-//! `shmem_iget{8,16,32,64,128}` (§shmem_iput, §shmem_iget). The C11
+//! Strided blocking RMA (#78, extended by #132): `shmem_<TYPENAME>_iput` /
+//! `_iget` for every standard RMA type in v1.4 Table stdrmatypes and the
+//! sized `shmem_iput{8,16,32,64,128}` / `shmem_iget{8,16,32,64,128}`
+//! (§shmem_iput, §shmem_iget). No `shmem_ctx_*` form (slice 19). The C11
 //! `_Generic` forms `shmem_iput` / `shmem_iget` are macros in the generated
 //! `shmem.h` that dispatch onto the typed symbols.
 //!
@@ -9,8 +10,8 @@
 //! As in `rma.rs`: every routine comes from ONE invocation of
 //! [`typed_strided!`] or [`sized_strided!`], and the unit test
 //! `table_matches_the_spec_inventory` requires the rendered prototypes to
-//! equal exactly the `spec/shmem13-api.json` functions from
-//! `shmem_iput.tex` and `shmem_iget.tex` (26).
+//! equal exactly the non-ctx `spec/shmem14-api.json` functions from
+//! `shmem_iput.tex` and `shmem_iget.tex` (context forms are slice 19).
 //!
 //! ## Semantics
 //!
@@ -82,7 +83,10 @@
 //! 16 opaque bytes per element ([`LongDouble`], see `rma.rs`), padding
 //! included; strides scale by 16.
 
-use std::ffi::{c_char, c_int, c_long, c_longlong, c_short, c_void};
+use std::ffi::{
+    c_char, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulong, c_ulonglong,
+    c_ushort, c_void,
+};
 use std::mem::size_of;
 
 use shmem::error::Error;
@@ -378,17 +382,34 @@ macro_rules! sized_strided {
     };
 }
 
-// The 1.3 RMA TYPENAME table (§shmem_put Table "RMA types and names"), as
-// `rma.rs` (the same Rust element types, sized by the asserts there).
+// v1.4 Table stdrmatypes (§rma_intro), as `rma.rs` (the same Rust element
+// types, sized by the asserts there). The sixteen rows past the 1.3 eight
+// are #132. No ctx rows.
 typed_strided! {
-    "float"       => f32,        shmem_float_iput,      shmem_float_iget;
-    "double"      => f64,        shmem_double_iput,     shmem_double_iget;
-    "long double" => LongDouble, shmem_longdouble_iput, shmem_longdouble_iget;
-    "char"        => c_char,     shmem_char_iput,       shmem_char_iget;
-    "short"       => c_short,    shmem_short_iput,      shmem_short_iget;
-    "int"         => c_int,      shmem_int_iput,        shmem_int_iget;
-    "long"        => c_long,     shmem_long_iput,       shmem_long_iget;
-    "long long"   => c_longlong, shmem_longlong_iput,   shmem_longlong_iget;
+    "float"              => f32,         shmem_float_iput,      shmem_float_iget;
+    "double"             => f64,         shmem_double_iput,     shmem_double_iget;
+    "long double"        => LongDouble,  shmem_longdouble_iput, shmem_longdouble_iget;
+    "char"               => c_char,      shmem_char_iput,       shmem_char_iget;
+    "signed char"        => c_schar,     shmem_schar_iput,      shmem_schar_iget;
+    "short"              => c_short,     shmem_short_iput,      shmem_short_iget;
+    "int"                => c_int,       shmem_int_iput,        shmem_int_iget;
+    "long"               => c_long,      shmem_long_iput,       shmem_long_iget;
+    "long long"          => c_longlong,  shmem_longlong_iput,   shmem_longlong_iget;
+    "unsigned char"      => c_uchar,     shmem_uchar_iput,      shmem_uchar_iget;
+    "unsigned short"     => c_ushort,    shmem_ushort_iput,     shmem_ushort_iget;
+    "unsigned int"       => c_uint,      shmem_uint_iput,       shmem_uint_iget;
+    "unsigned long"      => c_ulong,     shmem_ulong_iput,      shmem_ulong_iget;
+    "unsigned long long" => c_ulonglong, shmem_ulonglong_iput,  shmem_ulonglong_iget;
+    "int8_t"             => i8,          shmem_int8_iput,       shmem_int8_iget;
+    "int16_t"            => i16,         shmem_int16_iput,      shmem_int16_iget;
+    "int32_t"            => i32,         shmem_int32_iput,      shmem_int32_iget;
+    "int64_t"            => i64,         shmem_int64_iput,      shmem_int64_iget;
+    "uint8_t"            => u8,          shmem_uint8_iput,      shmem_uint8_iget;
+    "uint16_t"           => u16,         shmem_uint16_iput,     shmem_uint16_iget;
+    "uint32_t"           => u32,         shmem_uint32_iput,     shmem_uint32_iget;
+    "uint64_t"           => u64,         shmem_uint64_iput,     shmem_uint64_iget;
+    "size_t"             => usize,       shmem_size_iput,       shmem_size_iget;
+    "ptrdiff_t"          => isize,       shmem_ptrdiff_iput,    shmem_ptrdiff_iget;
 }
 
 // §shmem_iput / §shmem_iget: the sized forms (SIZE one of 8, 16, 32, 64, 128).
@@ -405,13 +426,14 @@ mod tests {
     use super::*;
 
     /// The inventory's prototypes from `shmem_iput.tex` / `shmem_iget.tex`,
-    /// parsed from `spec/shmem13-api.json` (one `"key": "value"` per line,
-    /// as `rma::tests::inventory`; only the `functions` array).
+    /// parsed from `spec/shmem14-api.json` (one `"key": "value"` per line,
+    /// as `rma::tests::inventory`; only the `functions` array; no ctx).
     fn inventory() -> Vec<(String, String)> {
-        let json = include_str!("../spec/shmem13-api.json");
+        let json = include_str!("../spec/shmem14-api.json");
         let functions = json
-            .split("\"generics\":")
-            .next()
+            .split("\"functions\":")
+            .nth(1)
+            .and_then(|rest| rest.split("\"generics\":").next())
             .expect("inventory has a functions section");
         let value = |line: &str, key: &str| {
             line.trim()
@@ -427,7 +449,9 @@ mod tests {
                 prototype = Some(v);
             } else if let Some(source) = value(line, "source") {
                 let (name, prototype) = (name.take().unwrap(), prototype.take().unwrap());
-                if source == "shmem_iput.tex" || source == "shmem_iget.tex" {
+                if (source == "shmem_iput.tex" || source == "shmem_iget.tex")
+                    && !name.starts_with("shmem_ctx_")
+                {
                     out.push((name, prototype));
                 }
             }
@@ -463,17 +487,19 @@ mod tests {
     #[test]
     fn table_matches_the_spec_inventory() {
         let inventory = inventory();
-        // 8 TYPENAMEs x {iput, iget} + 5 sizes x {iput, iget}.
-        assert_eq!(inventory.len(), 26, "inventory strided family size");
+        // 24 TYPENAMEs x {iput, iget} + 5 sizes x {iput, iget}.
+        assert_eq!(inventory.len(), 58, "inventory strided family size");
         assert_eq!(rendered(), inventory);
     }
 
     #[test]
     fn rows_name_their_typename_and_width() {
         for &(ctype, bytes, iput, iget) in TYPED {
-            let typename = ctype.replace(' ', "");
-            assert_eq!(iput, format!("shmem_{typename}_iput"));
-            assert_eq!(iget, format!("shmem_{typename}_iget"));
+            let typename = iput
+                .strip_prefix("shmem_")
+                .and_then(|s| s.strip_suffix("_iput"))
+                .unwrap_or_else(|| panic!("{iput}"));
+            assert_eq!(iget, format!("shmem_{typename}_iget"), "{ctype}");
             assert!(bytes > 0);
         }
         for &(bits, bytes, iput, iget) in SIZED {
@@ -501,7 +527,13 @@ mod tests {
         };
         let typed: Vec<String> = TYPED
             .iter()
-            .map(|&(ctype, _, _, _)| format!("X({ctype}, {})", ctype.replace(' ', "")))
+            .map(|&(ctype, _, iput, _)| {
+                let typename = iput
+                    .strip_prefix("shmem_")
+                    .and_then(|s| s.strip_suffix("_iput"))
+                    .unwrap_or_else(|| panic!("{iput}"));
+                format!("X({ctype}, {typename})")
+            })
             .collect();
         assert_eq!(rows("STRIDED_TYPES"), typed);
         let sized: Vec<String> = SIZED

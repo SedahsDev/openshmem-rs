@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Extended non-ctx RMA type table (#132, slice 06 of #126).**
+  `shmem_<TYPENAME>_{put,get,p,g,iput,iget,put_nbi,get_nbi}` for the sixteen
+  standard RMA types v1.4 Table stdrmatypes adds to the 1.3 eight: schar,
+  uchar, ushort, uint, ulong, ulonglong, int8/16/32/64, uint8/16/32/64,
+  size, ptrdiff. 128 symbols, generated from the same type-table macros as
+  the 1.3 rows (`openshmem-c/src/rma.rs`, `rma/nbi.rs`, `strided.rs`), each
+  a byte shim onto `putmem` / `getmem` / nbi / strided. `size_t` and
+  `ptrdiff_t` are 8 bytes on LP64 (compile-time asserts). No `shmem_ctx_*`
+  export (slice 19). The C11 generic arms were already in `shmem.h` (#128);
+  exact-width, `size_t` and `ptrdiff_t` stay omitted from `_Generic` where
+  they alias a listed standard type. `tests-c/rma_types.c` puts, gets, and
+  runs the other six operations on every new type.
+
 - **v1.4 spec-example harness (#129, slice 03 of #126).**
   `SPEC_VERSION=1.4 tools/spec_examples.sh` builds the 30 C programs in
   specification tag `v1.4` (`bc79f9a`), sha256-pinned in
