@@ -38,8 +38,7 @@ put_nbi link slice 07: shmem_int_atomic_inc
 repeated_syncs link slice 11: shmem_sync and shmem_sync_all
 set_fetch link slice 07: shmem_{int,long,longlong,float,double}_atomic_{set,fetch}
 set_lock link slice 07: shmem_int_atomic_add
-shmem_calloc link slice 10: shmem_calloc
-shmem_test link slices 09 and 10: shmem_long_test and shmem_calloc
+shmem_test link slice 09: shmem_long_test
 swap1 link slice 07: shmem_long_atomic_swap
 swapm link slice 07: shmem_{int,long,longlong,float,double}_atomic_swap
 test_lock link slice 07: shmem_int_atomic_add

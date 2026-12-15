@@ -348,12 +348,15 @@ pub extern "C" fn shmem_global_exit(status: c_int) -> ! {
 
 // ───────────────────────────── Memory management ─────────────────────────────
 
-/// Allocate `size` symmetric bytes, then the `shmem_barrier_all` every
-/// allocation routine performs before returning (the native engine,
-/// `shmem::barrier::barrier_all`). Heap exhaustion (or a
-/// zero size) yields NULL — the specification's only error report for
-/// these routines — after the barrier, so every PE still participates;
-/// every other core error is fatal (see [`memory::allocation`]).
+/// Allocate `size` symmetric bytes, then the exit barrier (1.4
+/// §shmem_malloc: `shmem_malloc` and `shmem_align` call a barrier on
+/// exit). The barrier is the native engine
+/// `shmem::barrier::barrier_all`, which quiets only the default context.
+/// Heap exhaustion (or a zero size) yields NULL — the specification's
+/// only error report for these routines — after the barrier, so every PE
+/// still participates; every other core error is fatal (see
+/// [`memory::allocation`]). This path is unchanged from the 1.3 placement
+/// (barrier after the allocation, before return).
 fn malloc_impl(routine: &str, size: usize) -> *mut c_void {
     let ptr = if size == 0 {
         std::ptr::null_mut()
@@ -364,14 +367,20 @@ fn malloc_impl(routine: &str, size: usize) -> *mut c_void {
     ptr
 }
 
+/// Free `ptr` after the entry barrier (1.4 §shmem_malloc: `shmem_free`
+/// calls a barrier on entry, before the free). The barrier quiets the
+/// default context, so a peer's in-flight put to the block completes
+/// before the offset returns to the free list. A NULL `ptr` does not
+/// free, but still barriers: the call is collective, and skipping the
+/// barrier here would hang every PE that did not pass NULL.
 fn free_impl(routine: &str, ptr: *mut c_void) {
+    check(routine, shmem::barrier::barrier_all());
     if !ptr.is_null() {
         check(
             routine,
             shmem::symheap::free(shmem::symheap::SymPtr::from_addr(ptr as usize)),
         );
     }
-    check(routine, shmem::barrier::barrier_all());
 }
 
 /// `void *shmem_malloc(size_t size)`.
@@ -384,8 +393,10 @@ pub extern "C" fn shmem_malloc(size: usize) -> *mut c_void {
 ///
 /// # Safety
 ///
-/// `ptr` must be NULL or a pointer returned by `shmem_malloc` on this PE
-/// that has not been freed; every PE must pass its corresponding pointer.
+/// `ptr` must be NULL or a live pointer returned by a symmetric heap
+/// allocation routine on this PE (`shmem_malloc`, `shmem_calloc`,
+/// `shmem_align`, `shmem_realloc`, or a deprecated alias) that has not
+/// been freed; every PE must pass its corresponding pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shmem_free(ptr: *mut c_void) {
     free_impl("shmem_free", ptr);

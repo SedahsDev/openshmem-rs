@@ -95,4 +95,54 @@ for np in "${nps[@]}"; do
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
 done
+
+# calloc.c (#137): basic at every np; realloc-move is the 1.4 entry-barrier
+# discriminator (also under UCX_TLS=tcp,self — sm often completes the put
+# in-call and does not prove the order); barrier-null checks the NULL
+# paths still take the exit barrier (the tcp row is the one with teeth).
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/calloc" \
+    "$here/tests-c/calloc.c"; then
+    echo "BUILD FAIL calloc"
+    exit 1
+fi
+calloc_modes=(basic realloc-move barrier-null)
+for np in "${nps[@]}"; do
+    for mode in "${calloc_modes[@]}"; do
+        name="calloc/$mode"
+        log="$out/calloc.$mode.np$np.log"
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/calloc" "$mode" \
+            > "$log" 2>&1 < /dev/null
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+        got=$(grep -c "calloc $mode ok" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
+done
+# Discriminating rows. Inline UCX_TLS so the rest of this script, and a
+# libfabric caller that exported FI_PROVIDER, is unchanged. On a libfabric
+# build UCX_TLS is ignored; the entry barrier still makes realloc-move pass.
+for np in "${nps[@]}"; do
+    for mode in realloc-move barrier-null; do
+        name="calloc/$mode-tcp"
+        log="$out/calloc.$mode-tcp.np$np.log"
+        UCX_TLS=tcp,self timeout 180 "$here/bin/oshrun" -np "$np" "$out/calloc" "$mode" \
+            > "$log" 2>&1 < /dev/null
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+        got=$(grep -c "calloc $mode ok" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
+done
 exit "$fail"
