@@ -136,6 +136,14 @@ pub(crate) enum FetchAmoOp {
     Add,
     Xor,
     Swap,
+    /// `target &= operand`, return the pre-operation value (SHMEM
+    /// `fetch_and`). On UCX this variant is accepted by the enum and
+    /// rejected by an explicit arm ([`crate::error::Error::FetchBitwiseUnwired`])
+    /// until slice 08a (#135); it is not implemented as a xor.
+    And,
+    /// `target |= operand`, return the pre-operation value (SHMEM
+    /// `fetch_or`). Same UCX rule as [`FetchAmoOp::And`].
+    Or,
 }
 
 /// The operand width of a typed AMO. The 32-bit family reinterprets the

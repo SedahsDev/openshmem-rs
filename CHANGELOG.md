@@ -23,6 +23,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Fetching bitwise AMOs (#134, slice 08 of #126).** `FetchAmoOp::And`
+  and `Or`. libfabric maps them to `fi_fetch_atomic` `FI_BAND` / `FI_BOR`
+  (1.22.0 `tcp;ofi_rxm` accepts those on the 32/64-bit integer types;
+  `FI_FLOAT` / `FI_DOUBLE` return `-FI_EOPNOTSUPP` and are not posted).
+  UCX returns `Error::FetchBitwiseUnwired` from an explicit arm until
+  slice 08a (#135) wires `amo_fand*` / `amo_for*`; that is not a xor and
+  not `Ok`. Non-ctx `shmem_TYPENAME_atomic_{and,or,xor}` and
+  `fetch_{and,or,xor}` for the 7 bitwise types (v1.4 Table bitamotypes),
+  42 symbols. Non-fetching ops are the post family (complete at quiet).
+  No `shmem_ctx_*` (slice 20).
 - **`shmem_<TYPENAME>_atomic_*` names and extended AMO types (#133, slice
   07 of #126).** Non-ctx `shmem_TYPENAME_atomic_{fetch,set,swap}` for the
   14 extended AMO types (v1.4 Table extamotypes: stdamotypes plus float

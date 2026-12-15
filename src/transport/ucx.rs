@@ -1051,6 +1051,14 @@ impl Transport for UcxTransport {
                     .map_err(Error::from)?;
                 complete_fetch(worker, completion)
             }
+            // Slice 08a (#135) replaces each of these four arms with
+            // ucx-rs `amo_fand32/64` / `amo_for32/64`. They are explicit
+            // so a wildcard cannot hide a missing 08a, and they do not
+            // call `amo_fxor*`. Ok from this path is a bug.
+            (FetchAmoOp::And, AmoWidth::W32)
+            | (FetchAmoOp::And, AmoWidth::W64)
+            | (FetchAmoOp::Or, AmoWidth::W32)
+            | (FetchAmoOp::Or, AmoWidth::W64) => Err(Error::FetchBitwiseUnwired),
         })
     }
 
