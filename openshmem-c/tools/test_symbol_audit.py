@@ -39,12 +39,13 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "382/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "383/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
 
     def test_today_exports_are_v13_plus_rma_table_plus_thread_routines(self):
         # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
         # routines (16 types x 8 ops); #140: plus shmem_init_thread and
-        # shmem_query_thread; #138: plus shmem_sync and shmem_sync_all.
+        # shmem_query_thread; #138: plus shmem_sync and shmem_sync_all; #137: plus
+        # shmem_calloc.
         # Ctx forms stay missing.
         v13 = {f["name"] for f in self.baseline["functions"]}
         self.assertTrue(v13 <= self.text)
@@ -56,7 +57,7 @@ class Audit(unittest.TestCase):
         ops = ("put", "get", "p", "g", "iput", "iget", "put_nbi", "get_nbi")
         extra = {f"shmem_{tn}_{op}" for tn in typenames for op in ops}
         self.assertEqual(len(extra), 128)
-        extra |= {"shmem_init_thread", "shmem_query_thread", "shmem_sync", "shmem_sync_all"}
+        extra |= {"shmem_init_thread", "shmem_query_thread", "shmem_sync", "shmem_sync_all", "shmem_calloc"}
         # #136: 14 shmem_TYPENAME_test plus the 10 wait_until names that are
         # not in the 1.3 baseline. Derived from the inventory's
         # p2psynctypes table (shmem14-api.json). Non-ctx. The 1.5
@@ -74,15 +75,15 @@ class Audit(unittest.TestCase):
         self.assertEqual(self.text - v13, extra)
 
     def test_new_export_without_deleting_its_line_fails(self):
-        _, problems = self.run_audit(text=self.text | {"shmem_calloc"})
-        self.assertTrue(any("still listed in expected-missing.txt (1): shmem_calloc" in p for p in problems),
+        _, problems = self.run_audit(text=self.text | {"shmem_ctx_create"})
+        self.assertTrue(any("still listed in expected-missing.txt (1): shmem_ctx_create" in p for p in problems),
                         problems)
 
     def test_new_export_with_its_line_deleted_passes(self):
-        summary, problems = self.run_audit(missing=self.missing - {"shmem_calloc"},
-                                           text=self.text | {"shmem_calloc"})
+        summary, problems = self.run_audit(missing=self.missing - {"shmem_ctx_create"},
+                                           text=self.text | {"shmem_ctx_create"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("383/901 implemented"), summary)
+        self.assertTrue(summary.startswith("384/901 implemented"), summary)
 
     def test_handle_export(self):
         _, problems = self.run_audit(data={"SHMEM_CTX_DEFAULT"})
@@ -127,8 +128,9 @@ class Audit(unittest.TestCase):
         self.assertTrue(any("lists symbols twice: shmem_sync" in p for p in problems), problems)
 
     def test_missing_unlisted_1_4_routine_fails(self):
-        _, problems = self.run_audit(missing=self.missing - {"shmem_calloc"})
-        self.assertTrue(any(p.startswith("missing and not expected-missing (1): shmem_calloc") for p in problems))
+        # The probe needs a name that is still on the expected-missing list.
+        _, problems = self.run_audit(missing=self.missing - {"shmem_ctx_create"})
+        self.assertTrue(any(p.startswith("missing and not expected-missing (1): shmem_ctx_create") for p in problems))
 
 
 class Surface(unittest.TestCase):

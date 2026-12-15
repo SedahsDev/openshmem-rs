@@ -922,10 +922,12 @@ impl SymHeap {
         // memory for as long as `self` lives (the private `HeapUnit`
         // region or the UCX-allocated segment). They are disjoint:
         // `place` chose `moved` from the free list while `ptr` was still
-        // allocated. Remote writes into the old block during the
-        // collective reallocation would be a program error (1.3
-        // §shmem_realloc requires every PE to call it, and the implicit
-        // barrier has not yet released anyone).
+        // allocated. The C API barriers on entry before calling this
+        // (1.4 §shmem_malloc: a moving realloc barriers before the copy),
+        // so a default-context put to the old block has completed. A
+        // remote write into the old block during the copy — another
+        // context, or a PE that is not in this realloc — is a program
+        // error.
         unsafe {
             std::ptr::copy_nonoverlapping(ptr.0 as *const u8, moved.0 as *mut u8, len);
         }

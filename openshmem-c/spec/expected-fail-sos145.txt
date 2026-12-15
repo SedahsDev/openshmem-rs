@@ -35,8 +35,6 @@ ns link slice 07: shmem_long_atomic_swap
 put_nbi link slice 07: shmem_int_atomic_inc
 set_fetch link slice 07: shmem_{int,long,longlong,float,double}_atomic_{set,fetch}
 set_lock link slice 07: shmem_int_atomic_add
-shmem_calloc link slice 10: shmem_calloc
-shmem_test link slice 10: shmem_calloc
 swap1 link slice 07: shmem_long_atomic_swap
 swapm link slice 07: shmem_{int,long,longlong,float,double}_atomic_swap
 test_lock link slice 07: shmem_int_atomic_add

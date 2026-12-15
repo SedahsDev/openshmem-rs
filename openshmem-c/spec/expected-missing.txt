@@ -325,8 +325,6 @@ shmem_uint_atomic_xor
 shmem_ulong_atomic_xor
 shmem_ulonglong_atomic_xor
 
-# --- shmem_calloc.tex (1)
-shmem_calloc
 
 # --- shmem_ctx_create.tex (1)
 shmem_ctx_create

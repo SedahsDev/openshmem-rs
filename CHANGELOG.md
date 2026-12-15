@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Allocation barriers follow the OpenSHMEM 1.4 placement (#137, slice 10
+  of #126).** `shmem_free` barriers on entry, before the free, so a peer's
+  in-flight default-context put completes before the offset can be reused.
+  A moving `shmem_realloc` barriers on entry before the copy, and again on
+  exit. `shmem_malloc` and `shmem_align` still barrier only on exit. The
+  barrier is `shmem_barrier_all` and quiets only the default context.
+
 - **libfabric default provider no longer calls `setenv` (#140 gate).**
   When `FI_PROVIDER` is unset, `tcp;ofi_rxm` is passed on the `fi_getinfo`
   hints. The process environment is not modified: `SHMEM_THREAD_FUNNELED`
@@ -16,6 +23,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_calloc` (#137, slice 10 of #126).** Collective, zeroed, over the
+  existing allocator (not a second heap path). NULL if either argument is
+  0, if `count * size` overflows, or if the allocation fails, and the exit
+  barrier still runs on those paths so every PE participates. Version
+  macros stay 1/3. With `shmem_long_test` (#136) also exported, the v1.4
+  `shmem_test_example1` now links and runs; it gets an output checker
+  (exactly one PE 0 line naming a PE in 1..np-1).
 - **`shmem_TYPENAME_test` and widened `wait_until` (#136, slice 09 of #126).**
   `shmem_<TYPENAME>_test` for the 14 point-to-point types (Table
   p2psynctypes), returning 1 or 0, and `shmem_<TYPENAME>_wait_until` for
