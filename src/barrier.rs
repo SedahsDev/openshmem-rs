@@ -1,15 +1,18 @@
 //! The native active-set barrier engine (#75): [`barrier`] over any
 //! `(PE_start, logPE_stride, PE_size)` active set and [`barrier_all`] over
 //! the whole job, built from transport AMOs and `quiet` only — no PMIx,
-//! no UCC.
+//! no UCC. [`sync`] / [`sync_all`] (OpenSHMEM 1.4 §shmem_sync /
+//! §shmem_sync_all) are the same arrival with the quiet omitted.
 //!
-//! This is the 1.3 §shmem_barrier / §shmem_barrier_all contract: every
-//! store, RMA and AMO a member issued before the call is complete before
-//! any member returns, and no member returns until every member has
-//! entered. User `pSync` arrays are accepted by the C API and left
-//! untouched; the engine's own synchronization state lives in one
-//! internal symmetric block reserved at [`crate::init::init`] (which
-//! also holds the native collective framework's state, see
+//! [`barrier`] is the 1.3 §shmem_barrier / §shmem_barrier_all contract:
+//! every store, RMA and AMO a member issued before the call is complete
+//! before any member returns, and no member returns until every member
+//! has entered. [`sync`] completes and makes visible previously issued
+//! memory stores and does **not** complete remote updates: it does not
+//! call [`crate::rma::quiet`]. User `pSync` arrays are accepted by the C
+//! API and left untouched; the engine's own synchronization state lives
+//! in one internal symmetric block reserved at [`crate::init::init`]
+//! (which also holds the native collective framework's state, see
 //! [`SyncState`] and [`crate::collective`]).
 //!
 //! ## Algorithm: dissemination over per-pair sequence counters
@@ -17,18 +20,22 @@
 //! A call on an active set of `n` members (member index `i` is PE
 //! `PE_start + i * 2^logPE_stride`) runs:
 //!
-//! 1. [`crate::rma::quiet`] — completes every RMA/AMO this PE issued, to
-//!    any PE, before it announces its arrival (the "previously issued ...
-//!    are complete" half of the contract) — followed by a `SeqCst` fence
-//!    so this PE's plain local stores are ordered before its first
-//!    signal too;
+//! 1. On [`barrier`] only: [`crate::rma::quiet`] — completes every RMA/AMO
+//!    this PE issued, to any PE, before it announces its arrival (the
+//!    "previously issued ... are complete" half of the barrier contract).
+//!    [`sync`] skips this step. Both then take a `SeqCst` fence so this
+//!    PE's plain local stores are ordered before its first signal
+//!    (§shmem_sync: completion and visibility of previously issued
+//!    stores, which does not require a quiet);
 //! 2. `ceil(log2 n)` dissemination rounds: in round `r` (distance
 //!    `d = 2^r < n`) the PE posts one signal to member `(i + d) mod n` and
 //!    then waits for the signal from member `(i - d) mod n` (see
 //!    [`schedule`]). After the last round every member has heard,
-//!    transitively, from every other member *of this barrier instance*,
-//!    and each of those members quieted before its first signal — so
-//!    everything every member issued before entering is complete.
+//!    transitively, from every other member *of this arrival*. On
+//!    [`barrier`] each of those members quieted before its first signal,
+//!    so everything every member issued before entering is complete. On
+//!    [`sync`] they did not: the arrival orders previously issued memory
+//!    stores and does not complete remote updates.
 //!
 //! A signal is a 64-bit transport AMO add of 1 ([`AmoPostOp::Add`],
 //! never a CPU atomic on symmetric memory — locked decision #72) into
@@ -81,8 +88,11 @@
 //! alternation, interleaved barriers on overlapping sets (PE 1 in both
 //! `{0,1}` and `{1,2}`) cannot steal each other's signals, and
 //! `barrier_all` is simply the active set `(0, 0, n_pes)` on the same
-//! counters. `tests::model_*` replays the protocol on random
-//! overlapping-set programs and asserts the instance invariant.
+//! counters. [`sync`] / [`sync_all`] are the same arrival on those
+//! counters, so a sync and a barrier on an overlapping set are ordered
+//! by the same argument and cannot steal each other's signals.
+//! `tests::model_*` replays the protocol on random overlapping-set
+//! programs and asserts the instance invariant.
 //!
 //! ## Progress and locking
 //!
@@ -102,10 +112,11 @@
 //! them (a flush would add a round trip, and on UCX tcp its ack needs the
 //! receiver's progress after it may already have left): the receiver of
 //! the final-round signal cannot leave its own barrier before that signal
-//! arrives, and the sender's next `quiet` (every barrier starts with one)
-//! completes it remotely. Where the transport delivers without the
-//! initiator's later progress (UCX shared memory, rc/dc) that is the
-//! whole story. On transports without one-sided offload (UCX tcp,
+//! arrives, and the sender's next `quiet` (every [`barrier`] starts with
+//! one; a [`sync`] does not, so that signal completes at the next quiet
+//! the sender issues) completes it remotely. Where the transport delivers
+//! without the initiator's later progress (UCX shared memory, rc/dc) that
+//! is the whole story. On transports without one-sided offload (UCX tcp,
 //! libfabric `tcp;ofi_rxm`) a sender that leaves the barrier and then
 //! computes without calling the library may delay delivery of its last
 //! signal until its next call — the passive-progress gap of the default
@@ -326,6 +337,54 @@ fn wait_for_signal(hot: &HotContext, slot: &AtomicU64, target: u64) {
     }
 }
 
+/// Validate the active set and this PE's membership. Both checks run
+/// before anything is posted, and before [`barrier`]'s quiet, so a
+/// rejected call has no side effect on peers or on the quiet counter.
+fn checked_arrival(
+    hot: &HotContext,
+    pe_start: usize,
+    log_pe_stride: u32,
+    pe_size: usize,
+) -> Result<(ActiveSet, usize)> {
+    let set = ActiveSet::new(pe_start, log_pe_stride, pe_size, hot.size)?;
+    let index = set
+        .index_of(hot.rank as usize)
+        .ok_or(Error::Usage("the calling PE is not in the active set"))?;
+    Ok((set, index))
+}
+
+/// Dissemination arrival. No quiet.
+///
+/// The `SeqCst` fence orders this PE's plain stores before its first
+/// signal. That is the store-visibility half of both §shmem_barrier and
+/// §shmem_sync. Remote updates are completed only when the caller
+/// quieted first ([`barrier`]); [`sync`] does not.
+fn arrive(hot: &HotContext, set: &ActiveSet, index: usize) -> Result<()> {
+    let me = hot.rank as usize;
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let sync = &hot.barrier;
+    for (to, from) in schedule(index, set.size) {
+        let target = set.member(to);
+        let peer = hot
+            .peers
+            .get(target)
+            .and_then(|peer| peer.as_ref())
+            .ok_or(Error::Internal("active-set member has no peer endpoint"))?;
+        hot.transport.amo_post(
+            &peer.ep,
+            AmoPostOp::Add,
+            AmoWidth::W64,
+            1,
+            SymAddr::heap(sync.slot_offset(me)),
+        )?;
+        let sender = set.member(from);
+        let expected = sync.consumed[sender].load(Ordering::Relaxed) + 1;
+        wait_for_signal(hot, sync.slot(hot, sender), expected);
+        sync.consumed[sender].store(expected, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 /// Barrier over the active set `(pe_start, log_pe_stride, pe_size)`,
 /// mirroring 1.3 §shmem_barrier (without the unused `pSync`).
 ///
@@ -334,52 +393,50 @@ fn wait_for_signal(hot: &HotContext, slot: &AtomicU64, target: u64) {
 /// member issued before its call is complete. A call by a PE outside the
 /// set — undefined behavior in the specification — is rejected with
 /// [`Error::Usage`], as is a set that does not fit in the job; both
-/// checks run before anything is posted. Consecutive calls on the same
-/// set, and interleaved calls on overlapping sets, need no extra
-/// synchronization (see the module docs for why).
+/// checks run before anything is posted and before the quiet. Consecutive
+/// calls on the same set, and interleaved calls on overlapping sets, need
+/// no extra synchronization (see the module docs for why).
 ///
 /// An `Err` from the transport mid-barrier leaves this PE's sequence
 /// state for the failing pair undefined; the C API treats every such
 /// error as fatal to the job.
 pub fn barrier(pe_start: usize, log_pe_stride: u32, pe_size: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
-        let set = ActiveSet::new(pe_start, log_pe_stride, pe_size, hot.size)?;
-        let me = hot.rank as usize;
-        let index = set
-            .index_of(me)
-            .ok_or(Error::Usage("the calling PE is not in the active set"))?;
+        let (set, index) = checked_arrival(hot, pe_start, log_pe_stride, pe_size)?;
         // Quiet BEFORE arriving: everything this PE issued completes
-        // before any member can learn of its arrival; the fence orders
-        // this PE's plain stores (§shmem_barrier: "all previously issued
-        // stores") before its first signal.
+        // before any member can learn of its arrival. [`sync`] is this
+        // function without this call.
         crate::rma::quiet()?;
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let sync = &hot.barrier;
-        for (to, from) in schedule(index, set.size) {
-            let target = set.member(to);
-            let peer = hot
-                .peers
-                .get(target)
-                .and_then(|peer| peer.as_ref())
-                .ok_or(Error::Internal("active-set member has no peer endpoint"))?;
-            hot.transport.amo_post(
-                &peer.ep,
-                AmoPostOp::Add,
-                AmoWidth::W64,
-                1,
-                SymAddr::heap(sync.slot_offset(me)),
-            )?;
-            let sender = set.member(from);
-            let expected = sync.consumed[sender].load(Ordering::Relaxed) + 1;
-            wait_for_signal(hot, sync.slot(hot, sender), expected);
-            sync.consumed[sender].store(expected, Ordering::Relaxed);
-        }
-        Ok(())
+        arrive(hot, &set, index)
     })
 }
 
+/// Arrival over the active set, without a quiet.
+///
+/// OpenSHMEM 1.4 §shmem_sync: returns once every member has called it,
+/// and previously issued memory stores are complete and visible. It does
+/// not complete remote memory updates. The C `pSync` array is not an
+/// argument here; the C wrapper accepts it and does not read it. The
+/// same internal counters as [`barrier`] are used, so a sync and a
+/// barrier on overlapping sets cannot steal each other's signals (module
+/// docs). A non-member call is [`Error::Usage`], checked before any
+/// signal is posted. This function does not call [`crate::rma::quiet`].
+pub fn sync(pe_start: usize, log_pe_stride: u32, pe_size: usize) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let (set, index) = checked_arrival(hot, pe_start, log_pe_stride, pe_size)?;
+        arrive(hot, &set, index)
+    })
+}
+
+/// [`sync`] on the active set `(0, 0, n_pes)`. Does not call
+/// [`crate::rma::quiet`]. [`barrier_all`] is this plus a quiet.
+pub fn sync_all() -> Result<()> {
+    let n_pes = crate::init::n_pes()?;
+    sync(0, 0, n_pes)
+}
+
 /// Barrier over every PE in the job, mirroring 1.3 §shmem_barrier_all:
-/// [`barrier`] on the active set `(0, 0, n_pes)`.
+/// [`barrier`] on the active set `(0, 0, n_pes)`, which quiets first.
 pub fn barrier_all() -> Result<()> {
     let n_pes = crate::init::n_pes()?;
     barrier(0, 0, n_pes)
@@ -595,6 +652,8 @@ mod tests {
     fn barrier_requires_initialization() {
         assert!(matches!(barrier(0, 0, 1), Err(Error::NotInitialized)));
         assert!(matches!(barrier_all(), Err(Error::NotInitialized)));
+        assert!(matches!(sync(0, 0, 1), Err(Error::NotInitialized)));
+        assert!(matches!(sync_all(), Err(Error::NotInitialized)));
     }
 
     // ── DVM tests: run ONE per prterun invocation, e.g.
@@ -841,6 +900,95 @@ mod tests {
             );
         }
         barrier_all().unwrap();
+        crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// `sync` / `sync_all` do not call `quiet`; `barrier_all` does, once.
+    ///
+    /// The proof is [`crate::rma::quiet_calls`], not a value check. A put
+    /// that becomes visible after `sync_all` does not mean quiet ran
+    /// (target progress during the arrival can apply it), and a put that
+    /// stays invisible does not mean quiet was skipped (it may simply not
+    /// have been sent yet). The counter moves only inside `quiet`.
+    ///
+    /// Also: a local store is visible to a peer `get` after `sync_all`,
+    /// and a call from outside the set is `Usage` and does not quiet.
+    #[test]
+    #[ignore = "requires a PMIx DVM"]
+    fn dvm_sync_does_not_call_quiet() {
+        crate::init::init().expect("PMIx init");
+        let me = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap();
+
+        let before = crate::rma::quiet_calls();
+        sync_all().expect("sync_all");
+        assert_eq!(crate::rma::quiet_calls(), before, "sync_all called quiet");
+
+        if n > 1 {
+            let outside = if me == 0 { (1, 0, n - 1) } else { (0, 0, me) };
+            let before = crate::rma::quiet_calls();
+            assert!(matches!(
+                sync(outside.0, outside.1, outside.2),
+                Err(Error::Usage(_))
+            ));
+            assert_eq!(
+                crate::rma::quiet_calls(),
+                before,
+                "a rejected sync called quiet"
+            );
+        }
+
+        let before = crate::rma::quiet_calls();
+        sync(me, 0, 1).expect("size-1 sync");
+        assert_eq!(
+            crate::rma::quiet_calls(),
+            before,
+            "size-1 sync called quiet"
+        );
+
+        // Non-world set {0}: only PE 0 calls. Others must not.
+        if n > 1 && me == 0 {
+            let before = crate::rma::quiet_calls();
+            sync(0, 0, 1).expect("non-world sync");
+            assert_eq!(
+                crate::rma::quiet_calls(),
+                before,
+                "non-world sync called quiet"
+            );
+        }
+        let before = crate::rma::quiet_calls();
+        sync_all().expect("sync_all after non-world");
+        assert_eq!(crate::rma::quiet_calls(), before, "sync_all called quiet");
+
+        let before = crate::rma::quiet_calls();
+        barrier_all().expect("barrier_all");
+        assert_eq!(
+            crate::rma::quiet_calls(),
+            before + 1,
+            "barrier_all must call quiet exactly once"
+        );
+
+        let (offset, local) = dvm_alloc_words(1);
+        // SAFETY: the one-word allocation this PE just zeroed; no peer
+        // writes it before the sync_all below.
+        unsafe { local.write_volatile((me as u64 + 1) << 8) };
+        let before = crate::rma::quiet_calls();
+        sync_all().expect("sync_all after store");
+        assert_eq!(
+            crate::rma::quiet_calls(),
+            before,
+            "store sync_all called quiet"
+        );
+        for peer in (0..n).filter(|&peer| peer != me) {
+            let bytes = crate::rma::getmem(peer, offset, 8).expect("get of peer store");
+            let got = u64::from_ne_bytes(bytes.as_slice().try_into().unwrap());
+            assert_eq!(
+                got,
+                (peer as u64 + 1) << 8,
+                "PE {me} missed PE {peer}'s pre-sync store"
+            );
+        }
+
         crate::init::finalize().expect("PMIx finalize");
     }
 }
