@@ -16,6 +16,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_sync` / `shmem_sync_all` (#138, slice 11 of #126).**
+  The barrier arrival without a quiet. `shmem_barrier` and
+  `shmem_barrier_all` still quiet the default context first.
+  `shmem_sync_all` and `shmem_sync` do not call `quiet`: previously
+  issued memory stores are ordered by the arrival fence, and remote
+  updates are not completed. `pSync` is accepted and not read (internal
+  counters, same rule as the other collectives); the same pointer may
+  be reused when the set is unchanged. A non-member call, a negative
+  argument, and a set that does not fit are usage errors, matching
+  `shmem_barrier`. Version macros stay 1/3.
+
 - **`shmem_init_thread` / `shmem_query_thread` and the default context
   (#140, slice 13 of #126).** `shmem_init` provides `SHMEM_THREAD_FUNNELED`
   (decision D1) and still creates today's worker. `shmem_init_thread`
