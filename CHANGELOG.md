@@ -27,7 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   existing allocator (not a second heap path). NULL if either argument is
   0, if `count * size` overflows, or if the allocation fails, and the exit
   barrier still runs on those paths so every PE participates. Version
-  macros stay 1/3.
+  macros stay 1/3. With `shmem_long_test` (#136) also exported, the v1.4
+  `shmem_test_example1` now links and runs; it gets an output checker
+  (exactly one PE 0 line naming a PE in 1..np-1).
 - **`shmem_TYPENAME_test` and widened `wait_until` (#136, slice 09 of #126).**
   `shmem_<TYPENAME>_test` for the 14 point-to-point types (Table
   p2psynctypes), returning 1 or 0, and `shmem_<TYPENAME>_wait_until` for
