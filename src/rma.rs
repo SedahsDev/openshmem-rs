@@ -10,15 +10,16 @@
 //!
 //! The typed atomic API follows the AMO surface the backends expose:
 //! 32-bit and 64-bit integer families (`u32`/`i32` and `u64`/`i64`)
-//! support add, xor, swap, compare-and-swap, and non-fetch and/or.
-//! Fetch add, xor, swap, and compare-and-swap are also provided.
-//! Signed values preserve their two's-complement bit pattern when
+//! support add, xor, and, or, swap, and compare-and-swap. Fetch add,
+//! xor, and, or, swap, and compare-and-swap are also provided. On UCX,
+//! fetching and/or return [`Error::FetchBitwiseUnwired`] until slice
+//! 08a (#135) wires ucx-rs `amo_fand*` / `amo_for*`; that arm is not a
+//! xor. Signed values preserve their two's-complement bit pattern when
 //! converted to the unsigned backend operation.
 //!
 //! Neither backend exposes 8/16-bit or floating-point AMOs, nor
-//! fetch-and/or, increment/decrement, or fetch-only operations. Those
-//! operations are deliberately not represented rather than emulated
-//! with non-atomic RMA.
+//! increment/decrement or fetch-only operations. Those operations are
+//! deliberately not represented rather than emulated with non-atomic RMA.
 //!
 //! ### One atomic domain: every AMO goes through the transport (#72)
 //!
@@ -1833,6 +1834,16 @@ atomic_fetch!(
     Swap,
     "Atomically replace the 32/64-bit target at `pe`:`target` with `operand`, returning the pre-operation value."
 );
+atomic_fetch!(
+    atomic_fand,
+    And,
+    "Atomically and `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value. On UCX this returns [`Error::FetchBitwiseUnwired`] until slice 08a (#135); that is not a xor."
+);
+atomic_fetch!(
+    atomic_for,
+    Or,
+    "Atomically or `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value. On UCX this returns [`Error::FetchBitwiseUnwired`] until slice 08a (#135); that is not a xor."
+);
 
 /// Atomically replace the 32/64-bit target at `pe`:`target` with
 /// `replacement` only when it equals `expected`, returning the
@@ -2020,5 +2031,109 @@ mod pod_tests {
         // two AMO widths.
         assert_eq!(width_of::<u32>(), AmoWidth::W32);
         assert_eq!(width_of::<i64>(), AmoWidth::W64);
+    }
+
+    /// libfabric DVM: `fetch_and` / `fetch_or` return the pre-op value and
+    /// leave the post-op value. Patterns distinguish and, or, and xor
+    /// (a Band arm wired to Bxor fails). Non-fetch `or` is visible after
+    /// quiet. Values after quiet prove the SHMEM lower bound, not that
+    /// quiet caused the store (on some paths a post lands in-call).
+    #[cfg(feature = "libfabric")]
+    #[test]
+    #[ignore = "requires a PMIx DVM with at least 2 PEs; libfabric tcp;ofi_rxm"]
+    fn dvm_bitwise_fetch_and_or() {
+        crate::init::init().expect("PMIx init");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let n = crate::init::n_pes().expect("size");
+        assert!(n >= 2, "need np >= 2");
+        let peer = (pe + 1) % n;
+        let ptr = crate::symheap::malloc(16).expect("symmetric slot");
+        let base = crate::symheap::heap_base().unwrap();
+        let off64 = crate::symheap::SymPtr::offset_from(ptr, base).expect("64-bit offset");
+        let off32 = off64 + 8;
+        crate::barrier::barrier_all().expect("slots exist on every PE");
+
+        let pre = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let opnd = 0xFF00_FF00_FF00_FF00u64;
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        let old = crate::rma::atomic_fand::<u64>(peer, off64, opnd).expect("fetch and");
+        assert_eq!(old, pre, "fetch-and pre-op");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read and")[0];
+        assert_eq!(post, pre & opnd, "fetch-and post-op");
+        assert_ne!(post, pre ^ opnd, "fetch-and must not be a xor");
+        assert_ne!(post, pre | opnd, "fetch-and must not be an or");
+
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        let old = crate::rma::atomic_for::<u64>(peer, off64, opnd).expect("fetch or");
+        assert_eq!(old, pre, "fetch-or pre-op");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read or")[0];
+        assert_eq!(post, pre | opnd, "fetch-or post-op");
+        assert_ne!(post, pre ^ opnd, "fetch-or must not be a xor");
+
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        let old = crate::rma::atomic_fxor::<u64>(peer, off64, opnd).expect("fetch xor");
+        assert_eq!(old, pre, "fetch-xor pre-op");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
+        assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
+
+        // 32-bit alternating pattern, bit 31 set. A 64-bit op would
+        // spill into the next word; the get is 4 bytes.
+        let pre32 = 0xA5A5_A5A5u32;
+        let opnd32 = 0x0F0F_0F0Fu32;
+        crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
+        let old = crate::rma::atomic_fand::<u32>(peer, off32, opnd32).expect("fetch and32");
+        assert_eq!(old, pre32, "fetch-and32 pre-op");
+        let post32 = crate::rma::get::<u32>(peer, off32, 1).expect("read and32")[0];
+        assert_eq!(post32, pre32 & opnd32, "fetch-and32 post-op");
+        assert_ne!(post32, pre32 ^ opnd32, "fetch-and32 must not be a xor");
+
+        // Non-fetch or completes at quiet (SHMEM lower bound).
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        crate::rma::atomic_or_post::<u64>(peer, off64, opnd).expect("post or");
+        crate::rma::quiet().expect("quiet");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read posted or")[0];
+        assert_eq!(post, pre | opnd, "non-fetch or visible at quiet");
+
+        crate::barrier::barrier_all().expect("drain before finalize");
+        crate::init::finalize().expect("finalize");
+    }
+
+    /// UCX: fetching and/or is the named error, not Ok and not a xor.
+    /// Ignored until slice 08a (#135) wires `amo_fand*` / `amo_for*` and
+    /// removes this ignore. A run that returns Ok for fetch-and fails.
+    #[cfg(feature = "ucx")]
+    #[test]
+    #[ignore = "slice 08a (#135): UCX fetching and/or returns FetchBitwiseUnwired until amo_fand/amo_for are wired. A run that returns Ok for fetch-and is a failure."]
+    fn dvm_ucx_fetch_and_or_unwired() {
+        crate::init::init().expect("PMIx init");
+        let pe = crate::init::my_pe().expect("rank") as usize;
+        let ptr = crate::symheap::malloc(8).expect("symmetric slot");
+        let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
+            .expect("offset");
+        let local = crate::symheap::malloc_local_ptr(ptr).expect("local") as *mut u64;
+        let planted = 0xF0F0_F0F0_F0F0_F0F0u64;
+        unsafe { std::ptr::write_volatile(local, planted) };
+        let err = crate::rma::atomic_fand::<u64>(pe, offset, 0xFF00_FF00_FF00_FF00)
+            .expect_err("fetch-and must not return Ok");
+        assert!(
+            matches!(err, Error::FetchBitwiseUnwired),
+            "fetch-and must return FetchBitwiseUnwired, not {err:?}; Ok is a failure (not a silent xor)"
+        );
+        assert_eq!(
+            unsafe { std::ptr::read_volatile(local) },
+            planted,
+            "the error arm must not modify the target"
+        );
+        let err =
+            crate::rma::atomic_for::<u64>(pe, offset, 1).expect_err("fetch-or must not return Ok");
+        assert!(
+            matches!(err, Error::FetchBitwiseUnwired),
+            "fetch-or: {err:?}"
+        );
+        // xor stays wired. A wildcard that mapped and onto xor would
+        // have returned Ok above.
+        let old = crate::rma::atomic_fxor::<u64>(pe, offset, 0).expect("xor fetch stays wired");
+        assert_eq!(old, planted);
+        crate::init::finalize().expect("finalize");
     }
 }

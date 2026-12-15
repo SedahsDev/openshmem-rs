@@ -19,6 +19,10 @@
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 #   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
 #     this slice exports, one OK line per PE.
+#   * tests-c/atomic_bitwise.c (#134) at every np: non-fetch and/or/xor
+#     plus fetch_xor on every bitwise type (argv "post"). argv "fetch"
+#     (fetch_and/or/xor) is libfabric-only; UCX fetch-and/or fatals until
+#     slice 08a (#135). Set OPENSHMEM_RS_BITWISE_FETCH=1 to run that mode.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -240,5 +244,33 @@ for np in "${nps[@]}"; do
     fi
     printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
         "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+done
+# atomic_bitwise.c (#134). See the header comment.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/atomic_bitwise" \
+    "$here/tests-c/atomic_bitwise.c"; then
+    echo "BUILD FAIL atomic_bitwise"
+    exit 1
+fi
+modes=(post)
+if [ "${OPENSHMEM_RS_BITWISE_FETCH:-}" = 1 ]; then
+    modes+=(fetch)
+fi
+for np in "${nps[@]}"; do
+    for mode in "${modes[@]}"; do
+        name="atomic_bitwise/$mode"
+        log="$out/atomic_bitwise.$mode.np$np.log"
+        timeout 180 "$here/bin/oshrun" -np "$np" "$out/atomic_bitwise" "$mode" \
+            > "$log" 2>&1 < /dev/null
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+        got=$(grep -c "atomic_bitwise: PE .* OK $mode" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
 done
 exit "$fail"

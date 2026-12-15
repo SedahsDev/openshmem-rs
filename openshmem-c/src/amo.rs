@@ -12,10 +12,14 @@
 //! operations (§atomics_intro). Standard AMO types (Table stdamotypes,
 //! 12 types) get `compare_swap`, `fetch_inc`, `inc`, `fetch_add`, `add`.
 //! Extended AMO types (Table extamotypes, those 12 plus `float` and
-//! `double`) get `fetch`, `set`, `swap`. The 1.3 names above are not
+//! `double`) get `fetch`, `set`, `swap`. Bitwise AMO types (Table
+//! bitamotypes, 7 types) get `and`, `or`, `xor` and the fetching pair
+//! `fetch_and`, `fetch_or`, `fetch_xor`. The 1.3 names above are not
 //! replaced: same symbols, same type set, same core call. Context forms
-//! are not exported here (slice 20). Bitwise `and`/`or`/`xor` are slice
-//! 08. `set` still folds onto a strict swap.
+//! are not exported here (slice 20). On UCX, `fetch_and` and `fetch_or`
+//! terminate the job with `FetchBitwiseUnwired` until slice 08a (#135);
+//! that is a named error, not a silent xor. `set` still folds onto a
+//! strict swap.
 //!
 //! The C11 type-generic forms (`shmem_add`, `shmem_fetch`, ...) are
 //! `_Generic` macros in the generated `shmem.h` that select these
@@ -750,6 +754,178 @@ extended_atomic_ns!(
     shmem_ptrdiff_atomic_set
 );
 
+/// Generate the 1.4 bitwise names (§shmem_atomic_and, §shmem_atomic_or,
+/// §shmem_atomic_xor and the fetching forms) for one C type from Table
+/// bitamotypes. Non-fetching ops are the post family (complete at quiet
+/// or barrier). Fetching ops complete in the call. On UCX, `fetch_and`
+/// and `fetch_or` hit [`Error::FetchBitwiseUnwired`] and [`check`]
+/// terminates the job; that is not a xor.
+macro_rules! bitwise_atomic {
+    ($ctype:ty, $cname:literal, $and:ident, $or:ident, $xor:ident, $fand:ident, $for_:ident, $fxor:ident) => {
+        #[doc = concat!("`void ", stringify!($and), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_and.")]
+        ///
+        /// Non-fetching bitwise AND (core `atomic_and_post`). May return
+        /// before the operation executes on `pe`; complete at the next
+        /// `shmem_quiet`, `shmem_barrier` or `shmem_barrier_all`.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $and(dest: *mut $ctype, value: $ctype, pe: c_int) {
+            const ROUTINE: &str = stringify!($and);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            check(
+                ROUTINE,
+                shmem::rma::atomic_and_post(pe, target, value.into_core()),
+            );
+        }
+
+        #[doc = concat!("`void ", stringify!($or), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_or.")]
+        ///
+        /// Non-fetching bitwise OR (core `atomic_or_post`). Completion as
+        #[doc = concat!("[`", stringify!($and), "`].")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $or(dest: *mut $ctype, value: $ctype, pe: c_int) {
+            const ROUTINE: &str = stringify!($or);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            check(
+                ROUTINE,
+                shmem::rma::atomic_or_post(pe, target, value.into_core()),
+            );
+        }
+
+        #[doc = concat!("`void ", stringify!($xor), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_xor.")]
+        ///
+        /// Non-fetching bitwise XOR (core `atomic_xor_post`). Completion as
+        #[doc = concat!("[`", stringify!($and), "`].")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $xor(dest: *mut $ctype, value: $ctype, pe: c_int) {
+            const ROUTINE: &str = stringify!($xor);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            check(
+                ROUTINE,
+                shmem::rma::atomic_xor_post(pe, target, value.into_core()),
+            );
+        }
+
+        #[doc = concat!("`", $cname, " ", stringify!($fand), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_fetch_and.")]
+        ///
+        /// Fetching bitwise AND (core `atomic_fand`). Returns the value
+        /// at `dest` on `pe` immediately before the operation. On UCX,
+        /// until slice 08a (#135), this terminates the job with
+        /// `FetchBitwiseUnwired` rather than returning a xor.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $fand(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($fand);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_fand(pe, target, value.into_core()),
+            ))
+        }
+
+        #[doc = concat!("`", $cname, " ", stringify!($for_), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_fetch_or.")]
+        ///
+        /// Fetching bitwise OR (core `atomic_for`). Same completion and
+        /// UCX rule as
+        #[doc = concat!("[`", stringify!($fand), "`].")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $for_(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($for_);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_for(pe, target, value.into_core()),
+            ))
+        }
+
+        #[doc = concat!("`", $cname, " ", stringify!($fxor), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_fetch_xor.")]
+        ///
+        /// Fetching bitwise XOR (core `atomic_fxor`). Returns the
+        /// pre-operation value after it is delivered. Wired on both
+        /// transports.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $fxor(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($fxor);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_fxor(pe, target, value.into_core()),
+            ))
+        }
+    };
+}
+
+// v1.4 Table bitamotypes, in table order. 7 types × 6 ops = 42 non-ctx
+// symbols. Context forms stay unexported (slice 20).
+bitwise_atomic!(
+    c_uint,
+    "unsigned int",
+    shmem_uint_atomic_and,
+    shmem_uint_atomic_or,
+    shmem_uint_atomic_xor,
+    shmem_uint_atomic_fetch_and,
+    shmem_uint_atomic_fetch_or,
+    shmem_uint_atomic_fetch_xor
+);
+bitwise_atomic!(
+    c_ulong,
+    "unsigned long",
+    shmem_ulong_atomic_and,
+    shmem_ulong_atomic_or,
+    shmem_ulong_atomic_xor,
+    shmem_ulong_atomic_fetch_and,
+    shmem_ulong_atomic_fetch_or,
+    shmem_ulong_atomic_fetch_xor
+);
+bitwise_atomic!(
+    c_ulonglong,
+    "unsigned long long",
+    shmem_ulonglong_atomic_and,
+    shmem_ulonglong_atomic_or,
+    shmem_ulonglong_atomic_xor,
+    shmem_ulonglong_atomic_fetch_and,
+    shmem_ulonglong_atomic_fetch_or,
+    shmem_ulonglong_atomic_fetch_xor
+);
+bitwise_atomic!(
+    i32,
+    "int32_t",
+    shmem_int32_atomic_and,
+    shmem_int32_atomic_or,
+    shmem_int32_atomic_xor,
+    shmem_int32_atomic_fetch_and,
+    shmem_int32_atomic_fetch_or,
+    shmem_int32_atomic_fetch_xor
+);
+bitwise_atomic!(
+    i64,
+    "int64_t",
+    shmem_int64_atomic_and,
+    shmem_int64_atomic_or,
+    shmem_int64_atomic_xor,
+    shmem_int64_atomic_fetch_and,
+    shmem_int64_atomic_fetch_or,
+    shmem_int64_atomic_fetch_xor
+);
+bitwise_atomic!(
+    u32,
+    "uint32_t",
+    shmem_uint32_atomic_and,
+    shmem_uint32_atomic_or,
+    shmem_uint32_atomic_xor,
+    shmem_uint32_atomic_fetch_and,
+    shmem_uint32_atomic_fetch_or,
+    shmem_uint32_atomic_fetch_xor
+);
+bitwise_atomic!(
+    u64,
+    "uint64_t",
+    shmem_uint64_atomic_and,
+    shmem_uint64_atomic_or,
+    shmem_uint64_atomic_xor,
+    shmem_uint64_atomic_fetch_and,
+    shmem_uint64_atomic_fetch_or,
+    shmem_uint64_atomic_fetch_xor
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,7 +976,7 @@ mod tests {
 
     /// `tests-c/atomic_ns.c` lists every non-ctx 1.4 AMO type this slice
     /// exports, in table order, and calls every new routine. Ctx forms
-    /// and bitwise and/or/xor stay out (slices 20 and 08).
+    /// stay out (slice 20). Bitwise and/or/xor are `tests-c/atomic_bitwise.c`.
     #[test]
     fn atomic_ns_c_covers_every_v14_row() {
         let src = include_str!("../tests-c/atomic_ns.c");
@@ -863,12 +1039,62 @@ mod tests {
             );
         }
         assert!(!src.contains("shmem_ctx_"), "no context routine");
-        assert!(!src.contains("_atomic_and"), "bitwise and is slice 08");
-        assert!(!src.contains("_atomic_or"), "bitwise or is slice 08");
-        assert!(!src.contains("_atomic_xor"), "bitwise xor is slice 08");
+        assert!(
+            !src.contains("_atomic_and"),
+            "bitwise and is atomic_bitwise.c"
+        );
+        assert!(
+            !src.contains("_atomic_or"),
+            "bitwise or is atomic_bitwise.c"
+        );
+        assert!(
+            !src.contains("_atomic_xor"),
+            "bitwise xor is atomic_bitwise.c"
+        );
         assert!(
             src.contains("shmem_int_fadd"),
             "the 1.3 name must still be called"
         );
+    }
+
+    /// `tests-c/atomic_bitwise.c` lists Table bitamotypes in order and
+    /// calls every non-ctx bitwise routine. Ctx forms stay out.
+    #[test]
+    fn atomic_bitwise_c_covers_bitamotypes() {
+        let src = include_str!("../tests-c/atomic_bitwise.c");
+        let start = src.find("#define BIT_TYPES(X)").expect("BIT_TYPES");
+        let rows: Vec<String> = src[start..]
+            .lines()
+            .skip(1)
+            .take_while(|line| line.trim_start().starts_with("X("))
+            .map(|line| line.trim().trim_end_matches('\\').trim().to_owned())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                "X(unsigned int, uint)",
+                "X(unsigned long, ulong)",
+                "X(unsigned long long, ulonglong)",
+                "X(int32_t, int32)",
+                "X(int64_t, int64)",
+                "X(uint32_t, uint32)",
+                "X(uint64_t, uint64)",
+            ]
+        );
+        for suffix in [
+            "_atomic_and(",
+            "_atomic_or(",
+            "_atomic_xor(",
+            "_atomic_fetch_and(",
+            "_atomic_fetch_or(",
+            "_atomic_fetch_xor(",
+        ] {
+            assert!(
+                src.contains(&format!("shmem_##NAME##{suffix}")),
+                "atomic_bitwise.c dropped {suffix}"
+            );
+        }
+        assert!(src.contains("\"fetch\""), "fetch mode");
+        assert!(!src.contains("shmem_ctx_"), "no context routine");
     }
 }

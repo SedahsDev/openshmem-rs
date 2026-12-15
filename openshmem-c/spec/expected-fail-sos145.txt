@@ -9,20 +9,21 @@
 # A `link` entry whose test still fails to link, but for different symbols,
 # is not a NOTE: the LDFAIL line of the run lists every missing symbol.
 #
-# Recorded from a run on this tree at np 2 3 4 (see the PR). Every failure
-# below is a link failure: the test uses a 1.4 name this library does not
-# export yet. The slice numbers are the phase-7 slices that add those names.
+# Recorded from a run on this tree at np 2 3 4 (see the PR). A listed test
+# that passes (stale) or fails at a different stage than its entry records
+# fails the run. atomic_bitwise is a run failure on UCX until slice 08a;
+# the c11 rows are still link failures.
 
-atomic_bitwise link slice 08: shmem_{int32,int64,uint,uint32,uint64,ulong,ulonglong}_atomic_{and,or,xor} and _atomic_fetch_{and,or,xor}
+atomic_bitwise run slice 08a (#135): non-ctx symbols link; UCX fetching and/or abort with FetchBitwiseUnwired until amo_fand/amo_for are wired. A libfabric unit145 run would pass this test and this row would be stale there; unit145 is recorded on the UCX default build only
 c11_test_shmem_atomic_add link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{int,long,longlong,uint,ulong,ulonglong}_atomic_{add,fetch_add} (non-ctx names landed in slice 07)
-c11_test_shmem_atomic_and link slices 08 and 20: non-ctx and shmem_ctx_* atomic_and/fetch_and, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_and link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_*_atomic_{and,fetch_and} (non-ctx names landed in slice 08)
 c11_test_shmem_atomic_cswap link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{int,long,longlong,uint,ulong,ulonglong}_atomic_compare_swap (non-ctx names landed in slice 07)
 c11_test_shmem_atomic_fetch link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{double,float,int,long,longlong,uint,ulong,ulonglong}_atomic_fetch (non-ctx names landed in slice 07)
 c11_test_shmem_atomic_inc link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{int,long,longlong,uint,ulong,ulonglong}_atomic_{inc,fetch_inc} (non-ctx names landed in slice 07)
-c11_test_shmem_atomic_or link slices 08 and 20: non-ctx and shmem_ctx_* atomic_or/fetch_or, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_or link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_*_atomic_{or,fetch_or} (non-ctx names landed in slice 08)
 c11_test_shmem_atomic_set link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{double,float,int,long,longlong,uint,ulong,ulonglong}_atomic_set (non-ctx names landed in slice 07)
 c11_test_shmem_atomic_swap link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{double,float,int,long,longlong,uint,ulong,ulonglong}_atomic_swap (non-ctx names landed in slice 07)
-c11_test_shmem_atomic_xor link slices 08 and 20: non-ctx and shmem_ctx_* atomic_xor/fetch_xor, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_xor link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_*_atomic_{xor,fetch_xor} (non-ctx names landed in slice 08)
 c11_test_shmem_g link slices 06 and 19: extended-type and shmem_ctx_* g, plus SHMEM_CTX_DEFAULT (slice 18)
 c11_test_shmem_get link slices 06 and 19: extended-type and shmem_ctx_* get/get_nbi/iget, plus SHMEM_CTX_DEFAULT (slice 18)
 c11_test_shmem_p link slices 06 and 19: extended-type and shmem_ctx_* p, plus SHMEM_CTX_DEFAULT (slice 18)

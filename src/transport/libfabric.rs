@@ -2178,6 +2178,17 @@ impl Transport for FiTransport {
             FetchAmoOp::Add => FetchAtomicOp::Add,
             FetchAmoOp::Xor => FetchAtomicOp::Bxor,
             FetchAmoOp::Swap => FetchAtomicOp::Write,
+            // libfabric 1.22.0 `fi_fetch_atomic` + FI_BAND / FI_BOR.
+            // tcp;ofi_rxm (ofi util integer handlers) accepts these on
+            // FI_INT32/UINT32/INT64/UINT64 (fi_fetch_atomicvalid rc 0,
+            // max_count 4072 / 2036). FI_FLOAT and FI_DOUBLE are NULL
+            // handler slots: both fi_atomicvalid and fi_fetch_atomicvalid
+            // return -FI_EOPNOTSUPP (-95). This path only posts u32/u64,
+            // which are the supported combos. rxm does not check validity
+            // before sending, so an unsupported combo would be delivered
+            // to a NULL target handler; we do not post one.
+            FetchAmoOp::And => FetchAtomicOp::Band,
+            FetchAmoOp::Or => FetchAtomicOp::Bor,
         };
         let observed = match width {
             AmoWidth::W32 => {
@@ -2485,6 +2496,24 @@ impl Drop for FiGetOp {
 }
 
 #[cfg(test)]
+impl FiTransport {
+    /// `fi_fetch_atomicvalid` for a bitwise fetch op at one width.
+    /// Integer BAND/BOR are supported on 1.22.0 `tcp;ofi_rxm`; a
+    /// provider that drops the combo fails the loopback test instead
+    /// of posting into a NULL target handler.
+    fn fetch_bitwise_valid(
+        &self,
+        op: FetchAtomicOp,
+        width: AmoWidth,
+    ) -> std::result::Result<usize, FiError> {
+        match width {
+            AmoWidth::W32 => self.ep.fetch_atomic_valid::<u32>(op),
+            AmoWidth::W64 => self.ep.fetch_atomic_valid::<u64>(op),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::GetOpHandle;
@@ -2660,6 +2689,73 @@ mod tests {
             )
             .expect("fetch xor32");
         assert_eq!(old, 0xABCD);
+
+        // Fetching bitwise and/or. The operand pair makes and, or, and
+        // xor differ, so a Band arm wired to Bxor fails. Integer
+        // BAND/BOR must be valid first: FI_FLOAT/FI_DOUBLE + FI_BAND
+        // is -FI_EOPNOTSUPP on this provider and is not posted.
+        for (op, width) in [
+            (FetchAtomicOp::Band, AmoWidth::W32),
+            (FetchAtomicOp::Bor, AmoWidth::W32),
+            (FetchAtomicOp::Band, AmoWidth::W64),
+            (FetchAtomicOp::Bor, AmoWidth::W64),
+        ] {
+            let count = lb
+                .transport
+                .fetch_bitwise_valid(op, width)
+                .unwrap_or_else(|e| panic!("{op:?} {width:?} fetch not valid: {e}"));
+            assert!(count >= 1, "{op:?} {width:?} count {count}");
+        }
+        let pre = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let opnd = 0xFF00_FF00_FF00_FF00u64;
+        unsafe { ((window + 32) as *mut u64).write(pre) };
+        let old = lb
+            .transport
+            .amo_fetch(
+                &lb.peer,
+                FetchAmoOp::And,
+                AmoWidth::W64,
+                opnd,
+                SymAddr::heap(32),
+            )
+            .expect("fetch and64");
+        assert_eq!(old, pre);
+        let post = unsafe { std::ptr::read_volatile((window + 32) as *const u64) };
+        assert_eq!(post, pre & opnd);
+        assert_ne!(post, pre ^ opnd, "fetch-and must not be a xor");
+        assert_ne!(post, pre | opnd, "fetch-and must not be an or");
+        unsafe { ((window + 32) as *mut u64).write(pre) };
+        let old = lb
+            .transport
+            .amo_fetch(
+                &lb.peer,
+                FetchAmoOp::Or,
+                AmoWidth::W64,
+                opnd,
+                SymAddr::heap(32),
+            )
+            .expect("fetch or64");
+        assert_eq!(old, pre);
+        let post = unsafe { std::ptr::read_volatile((window + 32) as *const u64) };
+        assert_eq!(post, pre | opnd);
+        assert_ne!(post, pre ^ opnd, "fetch-or must not be a xor");
+        let pre32 = 0xA5A5_A5A5u32;
+        let opnd32 = 0x0F0F_0F0Fu32;
+        unsafe { ((window + 40) as *mut u32).write(pre32) };
+        let old = lb
+            .transport
+            .amo_fetch(
+                &lb.peer,
+                FetchAmoOp::And,
+                AmoWidth::W32,
+                u64::from(opnd32),
+                SymAddr::heap(40),
+            )
+            .expect("fetch and32");
+        assert_eq!(old, u64::from(pre32));
+        let post32 = unsafe { std::ptr::read_volatile((window + 40) as *const u32) };
+        assert_eq!(post32, pre32 & opnd32);
+
         // Compare-and-swap: matched then mismatched.
         let old = lb
             .transport
