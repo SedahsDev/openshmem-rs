@@ -16,6 +16,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_<TYPENAME>_atomic_*` names and extended AMO types (#133, slice
+  07 of #126).** Non-ctx `shmem_TYPENAME_atomic_{fetch,set,swap}` for the
+  14 extended AMO types (v1.4 Table extamotypes: stdamotypes plus float
+  and double) and `shmem_TYPENAME_atomic_{compare_swap,fetch_inc,inc,fetch_add,add}`
+  for the 12 standard AMO types (Table stdamotypes). 102 symbols, each a
+  call into the existing transport AMO (`openshmem-c/src/amo.rs`). On
+  LP64 `unsigned int` / `int32_t` / `uint32_t` are 32-bit and `unsigned
+  long` / `size_t` / `ptrdiff_t` are 64-bit; unsigned words are not
+  sign-extended. `set` still folds onto a strict swap. The 1.3 names
+  (`shmem_int_fadd` and the rest) keep their symbols, type set, and core
+  call. No `shmem_ctx_*` (slice 20) and no bitwise and/or/xor (slice 08).
+  The six v1.4 `shmem_atomic_*_example` programs now run; their output
+  checkers are in `tools/spec_examples_check.py` (the 1.3 checkers where
+  the printed text is unchanged).
+
 - **`shmem_init_thread` / `shmem_query_thread` and the default context
   (#140, slice 13 of #126).** `shmem_init` provides `SHMEM_THREAD_FUNNELED`
   (decision D1) and still creates today's worker. `shmem_init_thread`

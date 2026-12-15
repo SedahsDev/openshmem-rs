@@ -8,6 +8,15 @@
 //!   standard types plus `float`, `double`): `shmem_<TYPENAME>_swap`,
 //!   `_fetch`, `_set`.
 //!
+//! OpenSHMEM 1.4 adds `shmem_<TYPENAME>_atomic_<OP>` for the same
+//! operations (§atomics_intro). Standard AMO types (Table stdamotypes,
+//! 12 types) get `compare_swap`, `fetch_inc`, `inc`, `fetch_add`, `add`.
+//! Extended AMO types (Table extamotypes, those 12 plus `float` and
+//! `double`) get `fetch`, `set`, `swap`. The 1.3 names above are not
+//! replaced: same symbols, same type set, same core call. Context forms
+//! are not exported here (slice 20). Bitwise `and`/`or`/`xor` are slice
+//! 08. `set` still folds onto a strict swap.
+//!
 //! The C11 type-generic forms (`shmem_add`, `shmem_fetch`, ...) are
 //! `_Generic` macros in the generated `shmem.h` that select these
 //! symbols; they need no library code.
@@ -69,7 +78,7 @@
 //! a global/static variable of the executable) terminates the job (the
 //! 1.3 error model, see the crate docs).
 
-use std::ffi::{c_double, c_float, c_int, c_long, c_longlong};
+use std::ffi::{c_double, c_float, c_int, c_long, c_longlong, c_uint, c_ulong, c_ulonglong};
 
 use shmem::addr::SymAddr;
 use shmem::error::Error;
@@ -87,6 +96,14 @@ const _: () = {
     assert!(size_of::<c_longlong>() == 8);
     assert!(size_of::<c_float>() == 4);
     assert!(size_of::<c_double>() == 8);
+    // 1.4 Table stdamotypes on LP64: `unsigned int` / `int32_t` /
+    // `uint32_t` are the 32-bit AMO; `unsigned long`, `unsigned long
+    // long`, `size_t` and `ptrdiff_t` are the 64-bit one.
+    assert!(size_of::<c_uint>() == 4);
+    assert!(size_of::<c_ulong>() == 8);
+    assert!(size_of::<c_ulonglong>() == 8);
+    assert!(size_of::<usize>() == 8);
+    assert!(size_of::<isize>() == 8);
 };
 
 /// A C AMO type and the core integer word it travels as.
@@ -115,6 +132,35 @@ macro_rules! integer_word {
 // impl covers both 64-bit C types; the const block above pins the sizes).
 integer_word!(c_int, i32);
 integer_word!(c_long, i64);
+// `c_uint` is `u32`; `c_ulong` / `c_ulonglong` / `size_t` are `u64` on
+// LP64 (one impl covers each width). `int32_t` is `i32`, `int64_t` /
+// `ptrdiff_t` are `i64`, already covered above. A high bit stays a high
+// bit: `u32::bits` zero-extends, it does not sign-extend.
+integer_word!(c_uint, u32);
+integer_word!(c_ulong, u64);
+
+// `size_t` / `ptrdiff_t` are `usize` / `isize`, distinct from `u64` /
+// `i64` even on LP64. The const asserts above pin both to 8 bytes, so
+// the casts are the identity on the bit pattern.
+impl Word for usize {
+    type Core = u64;
+    fn into_core(self) -> u64 {
+        self as u64
+    }
+    fn from_core(core: u64) -> Self {
+        core as usize
+    }
+}
+
+impl Word for isize {
+    type Core = i64;
+    fn into_core(self) -> i64 {
+        self as i64
+    }
+    fn from_core(core: i64) -> Self {
+        core as isize
+    }
+}
 
 impl Word for c_float {
     type Core = u32;
@@ -293,6 +339,145 @@ macro_rules! extended_amo {
     };
 }
 
+/// Generate the 1.4 standard-type names (§shmem_atomic_compare_swap,
+/// §shmem_atomic_fetch_add, §shmem_atomic_fetch_inc, §shmem_atomic_add,
+/// §shmem_atomic_inc) for one C type. Same core calls as
+/// [`standard_amo`]; the routine name in a usage error is the 1.4 name.
+macro_rules! standard_atomic_ns {
+    ($ctype:ty, $cname:literal, $cswap:ident, $fadd:ident, $finc:ident, $add:ident, $inc:ident) => {
+        #[doc = concat!("`", $cname, " ", stringify!($cswap), "(", $cname, " *dest, ", $cname, " cond, ", $cname, " value, int pe)` — §shmem_atomic_compare_swap.")]
+        ///
+        /// Atomically replaces `dest` on `pe` with `value` when it equals
+        /// `cond`, and returns the prior contents either way (the core
+        /// fetching compare-and-swap; returns after the value is
+        /// delivered).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $cswap(
+            dest: *mut $ctype,
+            cond: $ctype,
+            value: $ctype,
+            pe: c_int,
+        ) -> $ctype {
+            const ROUTINE: &str = stringify!($cswap);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_fcswap(pe, target, cond.into_core(), value.into_core()),
+            ))
+        }
+
+        #[doc = concat!("`", $cname, " ", stringify!($fadd), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_fetch_add.")]
+        ///
+        /// Atomically adds `value` to `dest` on `pe` and returns the prior
+        /// contents (core fetch-add; returns after the value is
+        /// delivered).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $fadd(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($fadd);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_fadd(pe, target, value.into_core()),
+            ))
+        }
+
+        #[doc = concat!("`", $cname, " ", stringify!($finc), "(", $cname, " *dest, int pe)` — §shmem_atomic_fetch_inc.")]
+        ///
+        /// Atomically increments `dest` on `pe` and returns the prior
+        /// contents (core fetch-add of 1).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $finc(dest: *mut $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($finc);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_fadd(pe, target, (1 as $ctype).into_core()),
+            ))
+        }
+
+        #[doc = concat!("`void ", stringify!($add), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_add.")]
+        ///
+        /// Non-fetching (core `atomic_add_post`): may return before the
+        /// add executes on `pe`; complete at the next `shmem_quiet`,
+        /// `shmem_barrier` or `shmem_barrier_all` (§AMO intro).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $add(dest: *mut $ctype, value: $ctype, pe: c_int) {
+            const ROUTINE: &str = stringify!($add);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            check(
+                ROUTINE,
+                shmem::rma::atomic_add_post(pe, target, value.into_core()),
+            );
+        }
+
+        #[doc = concat!("`void ", stringify!($inc), "(", $cname, " *dest, int pe)` — §shmem_atomic_inc.")]
+        ///
+        /// Non-fetching (core `atomic_add_post` of 1); completion as
+        #[doc = concat!("[`", stringify!($add), "`].")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $inc(dest: *mut $ctype, pe: c_int) {
+            const ROUTINE: &str = stringify!($inc);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            check(
+                ROUTINE,
+                shmem::rma::atomic_add_post(pe, target, (1 as $ctype).into_core()),
+            );
+        }
+    };
+}
+
+/// Generate the 1.4 extended-type names (§shmem_atomic_swap,
+/// §shmem_atomic_fetch, §shmem_atomic_set) for one C type. Same core
+/// calls as [`extended_amo`], including `set` folding onto the strict
+/// swap.
+macro_rules! extended_atomic_ns {
+    ($ctype:ty, $cname:literal, $swap:ident, $fetch:ident, $set:ident) => {
+        #[doc = concat!("`", $cname, " ", stringify!($swap), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_swap.")]
+        ///
+        /// Atomically writes `value` into `dest` on `pe` and returns the
+        /// prior contents (core fetch-swap; returns after the value is
+        /// delivered).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $swap(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($swap);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            <$ctype>::from_core(check(
+                ROUTINE,
+                shmem::rma::atomic_fswap(pe, target, value.into_core()),
+            ))
+        }
+
+        #[doc = concat!("`", $cname, " ", stringify!($fetch), "(const ", $cname, " *dest, int pe)` — §shmem_atomic_fetch.")]
+        ///
+        /// Atomically fetches `dest` on `pe`: a core fetch-add of 0 (see
+        /// the module docs for why), which leaves the word's bit pattern
+        /// unchanged; returns after the value is delivered.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $fetch(dest: *const $ctype, pe: c_int) -> $ctype {
+            const ROUTINE: &str = stringify!($fetch);
+            let (pe, target) = amo_target(ROUTINE, dest, pe);
+            let zero = <<$ctype as Word>::Core as AtomicValue>::from_bits(0);
+            <$ctype>::from_core(check(ROUTINE, shmem::rma::atomic_fadd(pe, target, zero)))
+        }
+
+        #[doc = concat!("`void ", stringify!($set), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_set.")]
+        ///
+        /// Atomically writes `value` into `dest` on `pe`: the strict swap
+        /// with the old value discarded (`atomic_swap_post`; the post
+        /// surfaces have no set opcode — see the module docs). Returns
+        /// after the backend's strict completion point for the swap.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $set(dest: *mut $ctype, value: $ctype, pe: c_int) {
+            const ROUTINE: &str = stringify!($set);
+            let (pe, target) = amo_target(ROUTINE, dest.cast_const(), pe);
+            check(
+                ROUTINE,
+                shmem::rma::atomic_swap_post(pe, target, value.into_core()),
+            );
+        }
+    };
+}
+
 // The type table: every 1.3 AMO symbol is one row's expansion (30
 // routines; `tools/symbol_audit.py` checks them against the inventory).
 standard_amo!(
@@ -352,6 +537,219 @@ extended_amo!(
     shmem_double_set
 );
 
+// v1.4 Table stdamotypes, in table order. 12 types × 5 ops = 60 symbols.
+// Parameter order matches `standard_amo`: compare_swap, fetch_add,
+// fetch_inc, add, inc.
+standard_atomic_ns!(
+    c_int,
+    "int",
+    shmem_int_atomic_compare_swap,
+    shmem_int_atomic_fetch_add,
+    shmem_int_atomic_fetch_inc,
+    shmem_int_atomic_add,
+    shmem_int_atomic_inc
+);
+standard_atomic_ns!(
+    c_long,
+    "long",
+    shmem_long_atomic_compare_swap,
+    shmem_long_atomic_fetch_add,
+    shmem_long_atomic_fetch_inc,
+    shmem_long_atomic_add,
+    shmem_long_atomic_inc
+);
+standard_atomic_ns!(
+    c_longlong,
+    "long long",
+    shmem_longlong_atomic_compare_swap,
+    shmem_longlong_atomic_fetch_add,
+    shmem_longlong_atomic_fetch_inc,
+    shmem_longlong_atomic_add,
+    shmem_longlong_atomic_inc
+);
+standard_atomic_ns!(
+    c_uint,
+    "unsigned int",
+    shmem_uint_atomic_compare_swap,
+    shmem_uint_atomic_fetch_add,
+    shmem_uint_atomic_fetch_inc,
+    shmem_uint_atomic_add,
+    shmem_uint_atomic_inc
+);
+standard_atomic_ns!(
+    c_ulong,
+    "unsigned long",
+    shmem_ulong_atomic_compare_swap,
+    shmem_ulong_atomic_fetch_add,
+    shmem_ulong_atomic_fetch_inc,
+    shmem_ulong_atomic_add,
+    shmem_ulong_atomic_inc
+);
+standard_atomic_ns!(
+    c_ulonglong,
+    "unsigned long long",
+    shmem_ulonglong_atomic_compare_swap,
+    shmem_ulonglong_atomic_fetch_add,
+    shmem_ulonglong_atomic_fetch_inc,
+    shmem_ulonglong_atomic_add,
+    shmem_ulonglong_atomic_inc
+);
+standard_atomic_ns!(
+    i32,
+    "int32_t",
+    shmem_int32_atomic_compare_swap,
+    shmem_int32_atomic_fetch_add,
+    shmem_int32_atomic_fetch_inc,
+    shmem_int32_atomic_add,
+    shmem_int32_atomic_inc
+);
+standard_atomic_ns!(
+    i64,
+    "int64_t",
+    shmem_int64_atomic_compare_swap,
+    shmem_int64_atomic_fetch_add,
+    shmem_int64_atomic_fetch_inc,
+    shmem_int64_atomic_add,
+    shmem_int64_atomic_inc
+);
+standard_atomic_ns!(
+    u32,
+    "uint32_t",
+    shmem_uint32_atomic_compare_swap,
+    shmem_uint32_atomic_fetch_add,
+    shmem_uint32_atomic_fetch_inc,
+    shmem_uint32_atomic_add,
+    shmem_uint32_atomic_inc
+);
+standard_atomic_ns!(
+    u64,
+    "uint64_t",
+    shmem_uint64_atomic_compare_swap,
+    shmem_uint64_atomic_fetch_add,
+    shmem_uint64_atomic_fetch_inc,
+    shmem_uint64_atomic_add,
+    shmem_uint64_atomic_inc
+);
+standard_atomic_ns!(
+    usize,
+    "size_t",
+    shmem_size_atomic_compare_swap,
+    shmem_size_atomic_fetch_add,
+    shmem_size_atomic_fetch_inc,
+    shmem_size_atomic_add,
+    shmem_size_atomic_inc
+);
+standard_atomic_ns!(
+    isize,
+    "ptrdiff_t",
+    shmem_ptrdiff_atomic_compare_swap,
+    shmem_ptrdiff_atomic_fetch_add,
+    shmem_ptrdiff_atomic_fetch_inc,
+    shmem_ptrdiff_atomic_add,
+    shmem_ptrdiff_atomic_inc
+);
+
+// v1.4 Table extamotypes, in table order. 14 types × 3 ops = 42 symbols.
+// Parameter order matches `extended_amo`: swap, fetch, set.
+extended_atomic_ns!(
+    c_float,
+    "float",
+    shmem_float_atomic_swap,
+    shmem_float_atomic_fetch,
+    shmem_float_atomic_set
+);
+extended_atomic_ns!(
+    c_double,
+    "double",
+    shmem_double_atomic_swap,
+    shmem_double_atomic_fetch,
+    shmem_double_atomic_set
+);
+extended_atomic_ns!(
+    c_int,
+    "int",
+    shmem_int_atomic_swap,
+    shmem_int_atomic_fetch,
+    shmem_int_atomic_set
+);
+extended_atomic_ns!(
+    c_long,
+    "long",
+    shmem_long_atomic_swap,
+    shmem_long_atomic_fetch,
+    shmem_long_atomic_set
+);
+extended_atomic_ns!(
+    c_longlong,
+    "long long",
+    shmem_longlong_atomic_swap,
+    shmem_longlong_atomic_fetch,
+    shmem_longlong_atomic_set
+);
+extended_atomic_ns!(
+    c_uint,
+    "unsigned int",
+    shmem_uint_atomic_swap,
+    shmem_uint_atomic_fetch,
+    shmem_uint_atomic_set
+);
+extended_atomic_ns!(
+    c_ulong,
+    "unsigned long",
+    shmem_ulong_atomic_swap,
+    shmem_ulong_atomic_fetch,
+    shmem_ulong_atomic_set
+);
+extended_atomic_ns!(
+    c_ulonglong,
+    "unsigned long long",
+    shmem_ulonglong_atomic_swap,
+    shmem_ulonglong_atomic_fetch,
+    shmem_ulonglong_atomic_set
+);
+extended_atomic_ns!(
+    i32,
+    "int32_t",
+    shmem_int32_atomic_swap,
+    shmem_int32_atomic_fetch,
+    shmem_int32_atomic_set
+);
+extended_atomic_ns!(
+    i64,
+    "int64_t",
+    shmem_int64_atomic_swap,
+    shmem_int64_atomic_fetch,
+    shmem_int64_atomic_set
+);
+extended_atomic_ns!(
+    u32,
+    "uint32_t",
+    shmem_uint32_atomic_swap,
+    shmem_uint32_atomic_fetch,
+    shmem_uint32_atomic_set
+);
+extended_atomic_ns!(
+    u64,
+    "uint64_t",
+    shmem_uint64_atomic_swap,
+    shmem_uint64_atomic_fetch,
+    shmem_uint64_atomic_set
+);
+extended_atomic_ns!(
+    usize,
+    "size_t",
+    shmem_size_atomic_swap,
+    shmem_size_atomic_fetch,
+    shmem_size_atomic_set
+);
+extended_atomic_ns!(
+    isize,
+    "ptrdiff_t",
+    shmem_ptrdiff_atomic_swap,
+    shmem_ptrdiff_atomic_fetch,
+    shmem_ptrdiff_atomic_set
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +781,94 @@ mod tests {
         assert_eq!(<c_int as Word>::into_core(-1).bits(), u64::from(u32::MAX));
         assert_eq!(<c_long as Word>::into_core(-1).bits(), u64::MAX);
         assert_eq!(<c_int as Word>::from_core(i32::MIN), i32::MIN);
+    }
+
+    #[test]
+    fn unsigned_words_do_not_sign_extend() {
+        // A sign-extending cast of `0x8000_0000u32` would be
+        // `0xFFFF_FFFF_8000_0000`. The transport word is the low 32 bits.
+        assert_eq!(<u32 as Word>::into_core(0x8000_0000).bits(), 0x8000_0000);
+        assert_eq!(<u32 as Word>::from_core(0x8000_0000), 0x8000_0000);
+        assert_eq!(
+            <u64 as Word>::into_core(0x8000_0000_0000_0001).bits(),
+            0x8000_0000_0000_0001
+        );
+        // `size_t` / `ptrdiff_t` are these words on LP64.
+        assert_eq!(<usize as Word>::into_core(usize::MAX).bits(), u64::MAX);
+        assert_eq!(<isize as Word>::into_core(-1).bits(), u64::MAX);
+    }
+
+    /// `tests-c/atomic_ns.c` lists every non-ctx 1.4 AMO type this slice
+    /// exports, in table order, and calls every new routine. Ctx forms
+    /// and bitwise and/or/xor stay out (slices 20 and 08).
+    #[test]
+    fn atomic_ns_c_covers_every_v14_row() {
+        let src = include_str!("../tests-c/atomic_ns.c");
+        let rows = |marker: &str| -> Vec<String> {
+            let start = src
+                .find(marker)
+                .unwrap_or_else(|| panic!("{marker} missing"));
+            src[start..]
+                .lines()
+                .skip(1)
+                .take_while(|line| line.trim_start().starts_with("X("))
+                .map(|line| line.trim().trim_end_matches('\\').trim().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            rows("#define STD_TYPES(X)"),
+            vec![
+                "X(int, int, 1)",
+                "X(long, long, 1)",
+                "X(long long, longlong, 1)",
+                "X(unsigned int, uint, 0)",
+                "X(unsigned long, ulong, 0)",
+                "X(unsigned long long, ulonglong, 0)",
+                "X(int32_t, int32, 1)",
+                "X(int64_t, int64, 1)",
+                "X(uint32_t, uint32, 0)",
+                "X(uint64_t, uint64, 0)",
+                "X(size_t, size, 0)",
+                "X(ptrdiff_t, ptrdiff, 1)",
+            ]
+        );
+        assert_eq!(
+            rows("#define EXT_ONLY(X)"),
+            vec!["X(float, float)", "X(double, double)"]
+        );
+        let body = src
+            .split("#define INTEGER_TEST")
+            .nth(1)
+            .expect("INTEGER_TEST");
+        for suffix in [
+            "_atomic_compare_swap(",
+            "_atomic_fetch_add(",
+            "_atomic_fetch_inc(",
+            "_atomic_add(",
+            "_atomic_inc(",
+            "_atomic_fetch(",
+            "_atomic_set(",
+            "_atomic_swap(",
+        ] {
+            assert!(
+                body.contains(&format!("shmem_##NAME##{suffix}")),
+                "atomic_ns.c dropped {suffix}"
+            );
+        }
+        let float_body = src.split("#define FLOAT_TEST").nth(1).expect("FLOAT_TEST");
+        for suffix in ["_atomic_fetch(", "_atomic_set(", "_atomic_swap("] {
+            assert!(
+                float_body.contains(&format!("shmem_##NAME##{suffix}")),
+                "atomic_ns.c float path dropped {suffix}"
+            );
+        }
+        assert!(!src.contains("shmem_ctx_"), "no context routine");
+        assert!(!src.contains("_atomic_and"), "bitwise and is slice 08");
+        assert!(!src.contains("_atomic_or"), "bitwise or is slice 08");
+        assert!(!src.contains("_atomic_xor"), "bitwise xor is slice 08");
+        assert!(
+            src.contains("shmem_int_fadd"),
+            "the 1.3 name must still be called"
+        );
     }
 }

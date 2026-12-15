@@ -334,6 +334,26 @@ def shmem_quiet_example_14(np, out, src):
     return ["x: { 1, 2, 3 }", "y: 90"]
 
 
+def shmem_atomic_add_example(np, out, src):
+    # §shmem_atomic_add: PE 1 adds 44 to PE 0's dst (22). Non-fetching,
+    # so the print is the post-barrier local value only.
+    return ["%d: dst = %d" % (i, 66 if i == 0 else 22) for i in range(np)]
+
+
+def shmem_atomic_compare_swap_example(np, out, src):
+    # The first PE whose compare-swap sees -1 on PE 0 prints. Exactly one
+    # "PE K was first" line (capital PE; the 1.3 example used "pe"). Which
+    # PE wins is arrival order and is not checked. Does NOT prove every PE
+    # executed the swap: losers print nothing.
+    def verdict():
+        winners = [l for l in out if re.fullmatch(r"PE (\d+) was first", l)]
+        other = [l for l in out if l not in winners]
+        if len(winners) != 1 or other or int(winners[0].split()[1]) >= np:
+            return "expected exactly one 'PE K was first' line with 0 <= K < %d" % np
+        return None
+    return verdict
+
+
 CHECKERS = {
     "hello-openshmem": hello_openshmem,
     "shmem_alltoall_example": shmem_alltoall_example,
@@ -365,12 +385,20 @@ CHECKERS = {
 # (`old = shmem_add(...)`), which no conforming shmem.h compiles, so it
 # is never built or run (see spec/ignored-examples.txt).
 
-# v1.4 examples the FUNNELED run actually executes. Compile-fail examples
-# (the shmem_atomic_* programs, shmem_sync_example, shmem_test_example1,
+# v1.4 examples the FUNNELED run actually executes. Examples that still
+# fail to link (shmem_sync_example, shmem_test_example1,
 # shmem_ctx_pipelined_reduce) and the deferred shmem_ctx have no checker:
-# the harness does not call one unless the program ran.
+# the harness does not call one unless the program ran. The six
+# shmem_atomic_* examples run once the non-ctx names exist (#133); their
+# checkers are the 1.3 routines where the printed text is unchanged.
 CHECKERS_14 = {
     "hello-openshmem": hello_openshmem,
+    "shmem_atomic_add_example": shmem_atomic_add_example,
+    "shmem_atomic_compare_swap_example": shmem_atomic_compare_swap_example,
+    "shmem_atomic_fetch_add_example": shmem_fadd_example,
+    "shmem_atomic_fetch_inc_example": shmem_finc_example,
+    "shmem_atomic_inc_example": shmem_inc_example,
+    "shmem_atomic_swap_example": shmem_swap_example,
     "shmem_alltoall_example": shmem_alltoall_example,
     "shmem_alltoalls_example": shmem_alltoalls_example,
     "shmem_barrier_example": shmem_barrier_example_14,
@@ -450,6 +478,9 @@ VERDICT_WRONG = {
 }
 
 VERDICT_SAMPLES_14 = {
+    "shmem_atomic_compare_swap_example": lambda np: [
+        ["PE 0 was first"],
+        ["PE %d was first" % (np - 1)]],
     "shmem_barrier_example": lambda np: [
         ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]],
     "shmem_lock_example": lambda np: [
@@ -461,6 +492,11 @@ VERDICT_SAMPLES_14 = {
          "PE 1 dest: 0, 0, 0, 0"]],
 }
 VERDICT_WRONG_14 = {
+    "shmem_atomic_compare_swap_example": lambda np: [
+        [],
+        ["PE 0 was first", "PE 1 was first"],
+        ["PE %d was first" % np],
+        ["pe 0 was first"]],
     "shmem_barrier_example": lambda np: [
         ["%d: x = 10101" % i for i in range(np)],
         ["%d: x = 4" % i for i in range(np)]],

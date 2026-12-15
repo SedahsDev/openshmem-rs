@@ -39,12 +39,14 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "356/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "458/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
 
-    def test_today_exports_are_v13_plus_rma_table_plus_thread_routines(self):
+    def test_today_exports_are_v13_plus_rma_thread_and_atomic_ns(self):
         # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
         # routines (16 types x 8 ops); #140: plus shmem_init_thread and
-        # shmem_query_thread. Ctx forms stay missing.
+        # shmem_query_thread; #133: plus 102 non-ctx shmem_*_atomic_*
+        # names (12 standard types x 5 ops, 14 extended types x 3 ops).
+        # Ctx forms and bitwise and/or/xor stay missing.
         v13 = {f["name"] for f in self.baseline["functions"]}
         self.assertTrue(v13 <= self.text)
         typenames = (
@@ -56,6 +58,17 @@ class Audit(unittest.TestCase):
         extra = {f"shmem_{tn}_{op}" for tn in typenames for op in ops}
         self.assertEqual(len(extra), 128)
         extra |= {"shmem_init_thread", "shmem_query_thread"}
+        std = (
+            "int", "long", "longlong", "uint", "ulong", "ulonglong",
+            "int32", "int64", "uint32", "uint64", "size", "ptrdiff",
+        )
+        std_ops = ("compare_swap", "fetch_add", "fetch_inc", "add", "inc")
+        ext = ("float", "double") + std
+        ext_ops = ("fetch", "set", "swap")
+        atomic = {f"shmem_{tn}_atomic_{op}" for tn in std for op in std_ops}
+        atomic |= {f"shmem_{tn}_atomic_{op}" for tn in ext for op in ext_ops}
+        self.assertEqual(len(atomic), 102)
+        extra |= atomic
         self.assertEqual(self.text - v13, extra)
 
     def test_new_export_without_deleting_its_line_fails(self):
@@ -67,7 +80,7 @@ class Audit(unittest.TestCase):
         summary, problems = self.run_audit(missing=self.missing - {"shmem_sync_all"},
                                            text=self.text | {"shmem_sync_all"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("357/901 implemented"), summary)
+        self.assertTrue(summary.startswith("459/901 implemented"), summary)
 
     def test_handle_export(self):
         _, problems = self.run_audit(data={"SHMEM_CTX_DEFAULT"})

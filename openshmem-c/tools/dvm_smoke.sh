@@ -16,6 +16,8 @@
 #     openshmem-dvm-gates criterion.
 #   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
 #     multiple, bad), at every np. CI only links tests-c; this is the DVM run.
+#   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
+#     this slice exports, one OK line per PE.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -94,5 +96,29 @@ for np in "${nps[@]}"; do
         printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
+done
+
+# atomic_ns.c (#133): every non-ctx 1.4 AMO name, at every np. CI only
+# links tests-c; this is the DVM run. One "atomic_ns: PE N OK" line per PE.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/atomic_ns" \
+    "$here/tests-c/atomic_ns.c"; then
+    echo "BUILD FAIL atomic_ns"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    name="atomic_ns"
+    log="$out/atomic_ns.np$np.log"
+    timeout 180 "$here/bin/oshrun" -np "$np" "$out/atomic_ns" \
+        > "$log" 2>&1 < /dev/null
+    rc=$?
+    noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+    got=$(grep -c "atomic_ns: PE .* OK" "$log")
+    verdict=PASS
+    if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+        verdict=FAIL
+        fail=1
+    fi
+    printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+        "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
 done
 exit "$fail"
