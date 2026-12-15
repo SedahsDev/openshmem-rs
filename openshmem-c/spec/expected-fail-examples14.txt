@@ -25,4 +25,4 @@ shmem_atomic_swap_example link shmem_long_atomic_swap the object references 1 v1
 shmem_ctx link shmem_ctx_create,shmem_ctx_destroy,shmem_ctx_long_atomic_fetch_inc the object references 3 v1.4 symbols that libopenshmem does not export, each listed in expected-missing.txt
 shmem_ctx_pipelined_reduce link shmem_ctx_create,shmem_ctx_int_put_nbi,shmem_ctx_quiet,shmem_sync_all the object references 4 v1.4 symbols that libopenshmem does not export, each listed in expected-missing.txt
 shmem_sync_example link shmem_sync,shmem_sync_all the object references 2 v1.4 symbols that libopenshmem does not export, each listed in expected-missing.txt
-shmem_test_example1 link shmem_calloc,shmem_long_test the object references 2 v1.4 symbols that libopenshmem does not export, each listed in expected-missing.txt
+shmem_test_example1 link shmem_calloc the object references 1 v1.4 symbol that libopenshmem does not export, each listed in expected-missing.txt

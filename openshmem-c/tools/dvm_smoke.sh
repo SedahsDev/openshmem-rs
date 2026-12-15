@@ -16,6 +16,7 @@
 #     openshmem-dvm-gates criterion.
 #   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
 #     multiple, bad), at every np. CI only links tests-c; this is the DVM run.
+#   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -94,5 +95,30 @@ for np in "${nps[@]}"; do
         printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
+done
+
+# test_wait.c (#136): 14 shmem_TYPENAME_test + widened wait_until. Each PE
+# prints "test_wait: PE N OK". A signed compare of the uint64/ushort
+# thresholds returns early and the binary exits non-zero; a test loop
+# that does not drive progress hangs on UCX tcp (timeout 124).
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/test_wait" \
+    "$here/tests-c/test_wait.c"; then
+    echo "BUILD FAIL test_wait"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    name="test_wait"
+    log="$out/test_wait.np$np.log"
+    timeout 120 "$here/bin/oshrun" -np "$np" "$out/test_wait" > "$log" 2>&1 < /dev/null
+    rc=$?
+    noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+    got=$(grep -c "test_wait: PE .* OK" "$log")
+    verdict=PASS
+    if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+        verdict=FAIL
+        fail=1
+    fi
+    printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+        "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
 done
 exit "$fail"

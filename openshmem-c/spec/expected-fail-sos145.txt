@@ -28,8 +28,6 @@ c11_test_shmem_g link slices 06 and 19: extended-type and shmem_ctx_* g, plus SH
 c11_test_shmem_get link slices 06 and 19: extended-type and shmem_ctx_* get/get_nbi/iget, plus SHMEM_CTX_DEFAULT (slice 18)
 c11_test_shmem_p link slices 06 and 19: extended-type and shmem_ctx_* p, plus SHMEM_CTX_DEFAULT (slice 18)
 c11_test_shmem_put link slices 06 and 19: extended-type and shmem_ctx_* put/put_nbi/iput, plus SHMEM_CTX_DEFAULT (slice 18)
-c11_test_shmem_test link slices 06 and 09: shmem_{short,int,long,longlong,uint,ulong,ulonglong,ushort}_test and the extended p that feeds them
-c11_test_shmem_wait_until link slices 06 and 09: shmem_{uint,ulong,ulonglong,ushort}_wait_until and the extended p that feeds them
 cswap link slice 07: shmem_{int,long,longlong}_atomic_{compare_swap,fetch_add,fetch_inc}
 many-ctx link slices 11, 18 and 20: shmem_ctx_create, SHMEM_CTX_DEFAULT, shmem_ctx_long_atomic_inc, shmem_ctx_quiet, shmem_sync_all
 micro_unit_shmem link slice 07: shmem_int_atomic_{add,compare_swap,fetch_add,fetch_inc,inc,swap}
@@ -39,7 +37,7 @@ repeated_syncs link slice 11: shmem_sync and shmem_sync_all
 set_fetch link slice 07: shmem_{int,long,longlong,float,double}_atomic_{set,fetch}
 set_lock link slice 07: shmem_int_atomic_add
 shmem_calloc link slice 10: shmem_calloc
-shmem_test link slices 09 and 10: shmem_long_test and shmem_calloc
+shmem_test link slice 10: shmem_calloc
 swap1 link slice 07: shmem_long_atomic_swap
 swapm link slice 07: shmem_{int,long,longlong,float,double}_atomic_swap
 test_lock link slice 07: shmem_int_atomic_add

@@ -39,7 +39,7 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "356/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "380/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
 
     def test_today_exports_are_v13_plus_rma_table_plus_thread_routines(self):
         # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
@@ -56,6 +56,20 @@ class Audit(unittest.TestCase):
         extra = {f"shmem_{tn}_{op}" for tn in typenames for op in ops}
         self.assertEqual(len(extra), 128)
         extra |= {"shmem_init_thread", "shmem_query_thread"}
+        # #136: 14 shmem_TYPENAME_test plus the 10 wait_until names that are
+        # not in the 1.3 baseline. Derived from the inventory's
+        # p2psynctypes table (shmem14-api.json). Non-ctx. The 1.5
+        # _all/_any/_some forms are not in that table.
+        p2p = [row["typename"] for row in self.api["type_tables"]["p2psynctypes"]["types"]]
+        self.assertEqual(p2p, [
+            "short", "int", "long", "longlong", "ushort", "uint", "ulong",
+            "ulonglong", "int32", "int64", "uint32", "uint64", "size", "ptrdiff",
+        ])
+        tests = {f"shmem_{tn}_test" for tn in p2p}
+        self.assertEqual(len(tests), 14)
+        wait_new = {f"shmem_{tn}_wait_until" for tn in p2p} - v13
+        self.assertEqual(len(wait_new), 10)
+        extra |= tests | wait_new
         self.assertEqual(self.text - v13, extra)
 
     def test_new_export_without_deleting_its_line_fails(self):
@@ -67,7 +81,7 @@ class Audit(unittest.TestCase):
         summary, problems = self.run_audit(missing=self.missing - {"shmem_sync_all"},
                                            text=self.text | {"shmem_sync_all"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("357/901 implemented"), summary)
+        self.assertTrue(summary.startswith("381/901 implemented"), summary)
 
     def test_handle_export(self):
         _, problems = self.run_audit(data={"SHMEM_CTX_DEFAULT"})

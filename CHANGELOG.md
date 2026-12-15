@@ -16,6 +16,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`shmem_TYPENAME_test` and widened `wait_until` (#136, slice 09 of #126).**
+  `shmem_<TYPENAME>_test` for the 14 point-to-point types (Table
+  p2psynctypes), returning 1 or 0, and `shmem_<TYPENAME>_wait_until` for
+  the 10 types 1.3 did not wait on (ushort, uint, ulong, ulonglong,
+  int32, int64, uint32, uint64, size, ptrdiff). The C11 `shmem_test` /
+  `shmem_wait_until` macros were already in `shmem.h` (#128); this slice
+  exports the typed symbols they call. `shmem_test` is one progress round,
+  one `Acquire` load and one compare; it does not spin. Unsigned cells
+  compare as unsigned (`AtomicU16` / `U32` / `U64` / `Usize`): a `>` on
+  `uint64_t` does not go through `i64`. The compare is `sync::cmp_cell`
+  (`pub(crate)`, not a C export) so a later 1.5 pointwise form can call
+  it per element. Deprecated `shmem_wait*` stay. No thread sentence was
+  added to the wait path: v1.4 `shmem_wait_until.tex` has none. SOS
+  `c11_test_shmem_test` and `c11_test_shmem_wait_until` link and run;
+  `unit/shmem_test.c` still needs `shmem_calloc` (slice 10).
+
 - **`shmem_init_thread` / `shmem_query_thread` and the default context
   (#140, slice 13 of #126).** `shmem_init` provides `SHMEM_THREAD_FUNNELED`
   (decision D1) and still creates today's worker. `shmem_init_thread`
