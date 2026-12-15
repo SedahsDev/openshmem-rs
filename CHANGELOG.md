@@ -109,7 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `spec/sos145-scope.txt` from the cached v1.4.5 tarball (82 of 118 unit
   files). Other classes are sha-verified and not built. The v1.3.5 `unit`
   suite is unchanged, and its expected-fail list is not used. Tests that
-  do not link yet are in `spec/expected-fail-sos145.txt` (32 link entries);
+  do not link yet are in `spec/expected-fail-sos145.txt` (31 link entries; 32 before #140);
   a stale line fails the run. The compile line passes
   `-DSHMEM_NO_DEPRECATION_WARNINGS`, and `query_thread.c` is built with
   `-DENABLE_THREADS` (SOS's `query_thread_funneled` target; the plain
