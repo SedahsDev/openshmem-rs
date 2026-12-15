@@ -28,6 +28,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   0, if `count * size` overflows, or if the allocation fails, and the exit
   barrier still runs on those paths so every PE participates. Version
   macros stay 1/3.
+- **`shmem_TYPENAME_test` and widened `wait_until` (#136, slice 09 of #126).**
+  `shmem_<TYPENAME>_test` for the 14 point-to-point types (Table
+  p2psynctypes), returning 1 or 0, and `shmem_<TYPENAME>_wait_until` for
+  the 10 types 1.3 did not wait on (ushort, uint, ulong, ulonglong,
+  int32, int64, uint32, uint64, size, ptrdiff). The C11 `shmem_test` /
+  `shmem_wait_until` macros were already in `shmem.h` (#128); this slice
+  exports the typed symbols they call. `shmem_test` is one progress round,
+  one `Acquire` load and one compare; it does not spin. Unsigned cells
+  compare as unsigned (`AtomicU16` / `U32` / `U64` / `Usize`): a `>` on
+  `uint64_t` does not go through `i64`. The compare is `sync::cmp_cell`
+  (`pub(crate)`, not a C export) so a later 1.5 pointwise form can call
+  it per element. Deprecated `shmem_wait*` stay. No thread sentence was
+  added to the wait path: v1.4 `shmem_wait_until.tex` has none. SOS
+  `c11_test_shmem_test` and `c11_test_shmem_wait_until` link and run;
+  `unit/shmem_test.c` still needs `shmem_calloc` (slice 10).
+
+- **`shmem_sync` / `shmem_sync_all` (#138, slice 11 of #126).**
+  The barrier arrival without a quiet. `shmem_barrier` and
+  `shmem_barrier_all` still quiet the default context first.
+  `shmem_sync_all` and `shmem_sync` do not call `quiet`: previously
+  issued memory stores are ordered by the arrival fence, and remote
+  updates are not completed. `pSync` is accepted and not read (internal
+  counters, same rule as the other collectives); the same pointer may
+  be reused when the set is unchanged. A non-member call, a negative
+  argument, and a set that does not fit are usage errors, matching
+  `shmem_barrier`. Version macros stay 1/3.
 
 - **`shmem_init_thread` / `shmem_query_thread` and the default context
   (#140, slice 13 of #126).** `shmem_init` provides `SHMEM_THREAD_FUNNELED`

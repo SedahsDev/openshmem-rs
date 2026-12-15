@@ -1906,12 +1906,42 @@ pub fn fence() -> Result<()> {
 /// `progress-thread` feature the backend's flush holds the `MtWorker`
 /// mutex for the whole wait. That feature does not change the level
 /// `shmem_init` advertises (still FUNNELED).
+///
+/// Test builds count entries on a thread-local cell (`quiet_calls`).
+/// That cell is not in the release binary: no atomic, no branch, no
+/// trace call on this path.
 pub fn quiet() -> Result<()> {
+    // Count the entry, including a call that then fails, so a sync that
+    // quieted and then returned Usage would still move the counter.
+    #[cfg(test)]
+    QUIET_CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
     crate::init::with_hot(|hot| {
         let endpoints: Vec<&<Backend as Transport>::Ep> =
             hot.peers.iter().flatten().map(|peer| &peer.ep).collect();
         hot.transport.quiet(&endpoints)
     })
+}
+
+// Test-only entry count for `quiet`. Documented on `quiet_calls`:
+// rustdoc does not attach to a `thread_local!` invocation, and this
+// item is not in the release binary.
+#[cfg(test)]
+thread_local! {
+    static QUIET_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has entered [`quiet`] since process start.
+///
+/// Test builds only. The count is thread-local because the FUNNELED
+/// contract is one library thread per PE; a progress thread does not
+/// call [`quiet`]. `sync` / `sync_all` must not move it; `barrier` /
+/// `barrier_all` must. A visibility check cannot stand in for this —
+/// on several transports a put is applied by target progress alone, so
+/// "the put showed up" does not mean quiet ran, and "it did not" does
+/// not mean quiet was skipped.
+#[cfg(test)]
+pub(crate) fn quiet_calls() -> u64 {
+    QUIET_CALLS.with(std::cell::Cell::get)
 }
 
 /// Complete outstanding RMA operations for one PE.

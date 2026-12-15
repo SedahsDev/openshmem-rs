@@ -270,6 +270,22 @@ def shmem_barrier_example_14(np, out, src):
     return verdict
 
 
+def shmem_sync_example_14(np, out, src):
+    # Same shape as the v1.4 barrier example: even PEs put 4 to the next
+    # even PE, quiet, then shmem_sync on that set. At an even np the last
+    # even PE's (me+2)%npes stays inside the set, so even PEs print 4 and
+    # odd PEs (never targeted) stay 10101. At an odd np PE 1's x is
+    # unordered; the table rule is `even` and this checker rejects there.
+    def verdict():
+        if np % 2:
+            return "shmem_sync_example is only checked at an even np (got %d)" % np
+        want = ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]
+        if Counter(out) != Counter(want):
+            return "expected %s" % want
+        return None
+    return verdict
+
+
 def shmem_collect_example_14(np, out, src):
     # §shmem_collect: PE me contributes me+1 elements, the values
     # me*(me+1)/2 .. through the next me elements, which concatenate to
@@ -365,10 +381,11 @@ CHECKERS = {
 # (`old = shmem_add(...)`), which no conforming shmem.h compiles, so it
 # is never built or run (see spec/ignored-examples.txt).
 
-# v1.4 examples the FUNNELED run actually executes. Compile-fail examples
-# (the shmem_atomic_* programs, shmem_sync_example, shmem_test_example1,
+# v1.4 examples the FUNNELED run actually executes. Examples that still
+# fail to link (the shmem_atomic_* programs, shmem_test_example1,
 # shmem_ctx_pipelined_reduce) and the deferred shmem_ctx have no checker:
-# the harness does not call one unless the program ran.
+# the harness does not call one unless the program ran. shmem_sync_example
+# links as of #138 and is checked like the v1.4 barrier example.
 CHECKERS_14 = {
     "hello-openshmem": hello_openshmem,
     "shmem_alltoall_example": shmem_alltoall_example,
@@ -389,13 +406,14 @@ CHECKERS_14 = {
     "shmem_ptr_example": shmem_ptr_example_14,
     "shmem_put_example": shmem_put_example,
     "shmem_quiet_example": shmem_quiet_example_14,
+    "shmem_sync_example": shmem_sync_example_14,
     "writing_shmem_example": writing_shmem_example,
 }
 
 WS_COLLAPSED = {"writing_shmem_example"}
 # Checkers whose expected output is defined only at an even np (the table's
 # `even` rule); at an odd np they reject every output.
-EVEN_NP_ONLY = {"shmem_barrier_example"}
+EVEN_NP_ONLY = {"shmem_barrier_example", "shmem_sync_example"}
 
 
 def tables_for(spec):
@@ -452,6 +470,8 @@ VERDICT_WRONG = {
 VERDICT_SAMPLES_14 = {
     "shmem_barrier_example": lambda np: [
         ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]],
+    "shmem_sync_example": lambda np: [
+        ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]],
     "shmem_lock_example": lambda np: [
         ["%d: count is %d" % (i, i) for i in range(np)],
         ["%d: count is %d" % (i, (np - 1) - i) for i in range(np)]],
@@ -462,6 +482,9 @@ VERDICT_SAMPLES_14 = {
 }
 VERDICT_WRONG_14 = {
     "shmem_barrier_example": lambda np: [
+        ["%d: x = 10101" % i for i in range(np)],
+        ["%d: x = 4" % i for i in range(np)]],
+    "shmem_sync_example": lambda np: [
         ["%d: x = 10101" % i for i in range(np)],
         ["%d: x = 4" % i for i in range(np)]],
     "shmem_lock_example": lambda np: [

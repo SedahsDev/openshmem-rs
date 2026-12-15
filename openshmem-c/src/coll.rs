@@ -37,3 +37,41 @@ pub extern "C" fn shmem_barrier(
     };
     check(ROUTINE, shmem::barrier::barrier(start, log_stride, size));
 }
+
+/// `void shmem_sync(int PE_start, int logPE_stride, int PE_size, long *pSync)`.
+///
+/// OpenSHMEM 1.4 §shmem_sync: the active-set arrival of
+/// [`shmem_barrier`] without the quiet. Previously issued memory stores
+/// are complete and visible; remote updates are not. `pSync` is accepted
+/// and not dereferenced — the engine keeps its own counters, so the array
+/// is not required to be initialized, and the same pointer may be passed
+/// on a later call with the same active set (the spec's reuse rule). A
+/// null `pSync` is accepted. A negative argument, a set that does not fit
+/// in the job, or a call from a PE outside the set terminates the job,
+/// matching [`shmem_barrier`].
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_sync(
+    pe_start: c_int,
+    log_pe_stride: c_int,
+    pe_size: c_int,
+    _p_sync: *mut c_long,
+) {
+    const ROUTINE: &str = "shmem_sync";
+    let start = pe_index(ROUTINE, pe_start);
+    let Ok(log_stride) = u32::try_from(log_pe_stride) else {
+        fatal(ROUTINE, Error::Usage("logPE_stride is negative"));
+    };
+    let Ok(size) = usize::try_from(pe_size) else {
+        fatal(ROUTINE, Error::Usage("PE_size is negative"));
+    };
+    check(ROUTINE, shmem::barrier::sync(start, log_stride, size));
+}
+
+/// `void shmem_sync_all(void)`.
+///
+/// OpenSHMEM 1.4 §shmem_sync_all: `shmem_barrier_all` without the quiet.
+/// Only the calling thread blocks. Does not complete remote updates.
+#[unsafe(no_mangle)]
+pub extern "C" fn shmem_sync_all() {
+    check("shmem_sync_all", shmem::barrier::sync_all());
+}

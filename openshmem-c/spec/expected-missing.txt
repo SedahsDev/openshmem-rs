@@ -325,6 +325,7 @@ shmem_uint_atomic_xor
 shmem_ulong_atomic_xor
 shmem_ulonglong_atomic_xor
 
+
 # --- shmem_ctx_create.tex (1)
 shmem_ctx_create
 
@@ -581,36 +582,4 @@ shmem_ctx_ushort_put_nbi
 # --- shmem_quiet.tex (1)
 shmem_ctx_quiet
 
-# --- shmem_sync.tex (1)
-shmem_sync
 
-# --- shmem_sync_all.tex (1)
-shmem_sync_all
-
-# --- shmem_test.tex (14)
-shmem_int32_test
-shmem_int64_test
-shmem_int_test
-shmem_long_test
-shmem_longlong_test
-shmem_ptrdiff_test
-shmem_short_test
-shmem_size_test
-shmem_uint32_test
-shmem_uint64_test
-shmem_uint_test
-shmem_ulong_test
-shmem_ulonglong_test
-shmem_ushort_test
-
-# --- shmem_wait_until.tex (10)
-shmem_int32_wait_until
-shmem_int64_wait_until
-shmem_ptrdiff_wait_until
-shmem_size_wait_until
-shmem_uint32_wait_until
-shmem_uint64_wait_until
-shmem_uint_wait_until
-shmem_ulong_wait_until
-shmem_ulonglong_wait_until
-shmem_ushort_wait_until
