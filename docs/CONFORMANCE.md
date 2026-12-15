@@ -240,8 +240,11 @@ document. Each is specified in full in
 ## Not part of a 1.3 claim
 
 These are OpenSHMEM 1.4 and later features. The 1.4 ones are declared in
-`shmem.h` (#128). Apart from `shmem_init_thread` and `shmem_query_thread`
-(#140), they are not exported by `libopenshmem` yet
+`shmem.h` (#128). Apart from `shmem_init_thread` / `shmem_query_thread`
+(#140), `shmem_sync` / `shmem_sync_all` (#138), `shmem_TYPENAME_test` and the
+widened `wait_until` types (#136), `shmem_calloc` (#137), and the non-ctx
+`shmem_TYPENAME_atomic_*` names other than the bitwise ones (#133), they are
+not exported by `libopenshmem` yet
 (`openshmem-c/spec/expected-missing.txt`), so a program that calls one does
 not link. The claim above neither requires nor includes any of them. The later
 ones are not declared. (Similar
@@ -250,9 +253,18 @@ one of the 226, and it is declared in `shmem.h`.)
 
 - `shmem_init_thread` / `shmem_query_thread` are exported (#140);
   `shmem_init` provides FUNNELED. They are 1.4 and not part of this 1.3 claim.
+- `shmem_sync` / `shmem_sync_all` are exported (#138). They are 1.4 and
+  not part of this 1.3 claim. `shmem_sync_all` does not quiet;
+  `shmem_barrier_all` still does.
+- `shmem_TYPENAME_test` and the ten new `wait_until` types are exported
+  (#136). They are 1.4 and not part of this 1.3 claim.
+- `shmem_calloc` is exported (#137). It is 1.4 and not part of this 1.3 claim.
 - communication contexts, `shmem_ctx_*` (1.4)
-- `shmem_sync` / `shmem_sync_all`, `shmem_test`, `shmem_calloc`, the
-  `shmem_atomic_*` names and bitwise AMOs (1.4)
+- the non-ctx `shmem_TYPENAME_atomic_*` names for fetch, set, compare_swap,
+  swap, fetch_inc, inc, fetch_add and add are exported (#133). They are 1.4
+  and not part of this 1.3 claim.
+- the bitwise AMOs, `shmem_TYPENAME_atomic_{and,or,xor}` and their fetching
+  forms (1.4)
 - teams, `shmem_team_*` (1.5); put-with-signal, `shmem_put_signal*` (1.5);
   and the pointwise `shmem_test_{all,any,some}[_vector]` and
   `shmem_wait_until_{all,any,some}[_vector]` routines (1.5)

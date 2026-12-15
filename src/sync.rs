@@ -1,9 +1,11 @@
-//! Point-to-point synchronization: waits on a LOCAL variable that peers
-//! update, driving transport progress while they wait (§shmem_wait).
+//! Point-to-point synchronization: waits and tests on a LOCAL variable
+//! that peers update, driving transport progress (§shmem_wait, §shmem_test).
 //!
 //! [`wait_until`] and [`wait`] poll an integer cell in this PE's own
 //! memory — normally a symmetric object a peer updates with a put or an
-//! AMO — until a comparison against `cmp_value` holds. They are built on
+//! AMO — until a comparison against `cmp_value` holds. [`test()`] is one
+//! iteration of that poll: one progress round, one `Acquire` load, one
+//! compare, and a boolean return. It does not spin. The waits are built on
 //! [`progress_until`], the crate's shared progress-driving wait loop, which
 //! later blocking waits (the FCFS locks of #79, the native barrier and
 //! collectives of #75) reuse instead of growing their own spin loops.
@@ -36,9 +38,9 @@
 //!
 //! ## Loads
 //!
-//! The poll is an `Acquire` load of a naturally aligned `AtomicI16` /
-//! `AtomicI32` / `AtomicI64` (/ `AtomicU32` / `AtomicU64` for in-crate
-//! counters): the load itself is single-copy atomic, so the waiter never
+//! The poll is an `Acquire` load of a naturally aligned integer atomic
+//! (`AtomicI16` / `I32` / `I64` / `Isize`, `AtomicU16` / `U32` / `U64` /
+//! `Usize`). The load itself is single-copy atomic, so the waiter never
 //! assembles a value from two different reads, and this PE's reads after
 //! the wait returns are ordered after the load that saw the condition. So
 //! data the transport delivered before the flag (a peer's put data,
@@ -46,7 +48,14 @@
 //! is visible once the wait returns. An atomic LOAD of local
 //! memory is not an AMO: locked decision #72 (every AMO goes through the
 //! transport) concerns read-modify-write and remote operations, not this
-//! poll.
+//! poll. The comparison uses the cell's own integer type: a `>` on
+//! `AtomicU64` is a `u64` compare, never a cast to `i64`, and a `>` on
+//! `AtomicU16` is a `u16` compare (`0xFFFF > 1` is true; as `i16` it is
+//! not). [`cmp_cell`] is that load-and-compare. It is `pub(crate)` so a
+//! later pointwise `shmem_{test,wait_until}_{all,any,some}` can call it
+//! per element; it is not a public routine and it is not a C export.
+//! [`wait_until`] inlines the same `Cmp::holds` on `load_acquire` and
+//! must not grow a second compare.
 //!
 //! ## Partial updates (§shmem_wait, implementation notes)
 //!
@@ -103,7 +112,10 @@
 //! owning thread (the crate's SHMEM_THREAD_FUNNELED contract: only the
 //! init thread may call the library).
 
-use std::sync::atomic::{AtomicI16, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering,
+};
 
 use crate::error::Result;
 use crate::transport::Transport as _;
@@ -156,9 +168,11 @@ mod private {
 /// An integer atomic cell a wait can poll: an `Acquire` load of a
 /// naturally aligned, single-copy-atomic integer.
 ///
-/// Sealed: implemented for `AtomicI16`, `AtomicI32`, `AtomicI64` (the C
-/// `short`/`int`/`long`/`long long` waits on LP64) and `AtomicU32`,
-/// `AtomicU64` (in-crate counters and flags).
+/// Sealed: implemented for the integer atomics a C point-to-point routine
+/// polls on LP64 (`AtomicI16` / `I32` / `I64` / `Isize`, `AtomicU16` /
+/// `U32` / `U64` / `Usize`) and for the in-crate counters that already
+/// used `U32` / `U64`. `Value` is the compare type. An unsigned cell is
+/// never compared as a signed integer.
 pub trait WaitCell: private::Sealed {
     /// The integer type the cell holds.
     type Value: Copy + PartialOrd;
@@ -183,8 +197,11 @@ wait_cell!(
     AtomicI16 => i16,
     AtomicI32 => i32,
     AtomicI64 => i64,
+    AtomicIsize => isize,
+    AtomicU16 => u16,
     AtomicU32 => u32,
     AtomicU64 => u64,
+    AtomicUsize => usize,
 );
 
 /// The shared progress-driving wait loop: run one transport progress round
@@ -259,6 +276,45 @@ pub fn wait<C: WaitCell>(ivar: &C, cmp_value: C::Value) -> Result<()> {
     wait_until(ivar, Cmp::Ne, cmp_value)
 }
 
+/// One `Acquire` load of `ivar` and a compare in the cell's own integer
+/// type.
+///
+/// `pub(crate)`, not public: a later 1.5 pointwise
+/// `shmem_{test,wait_until}_{all,any,some}[_vector]` calls this per
+/// element. It is not a C export. Do not cast `C::Value` to a signed
+/// type — an unsigned cell compares unsigned (`u64::MAX > 1`,
+/// `0xFFFFu16 > 1`). [`wait_until`] inlines the same
+/// `Cmp::holds(load_acquire())` and must not grow a second compare.
+#[inline]
+pub(crate) fn cmp_cell<C: WaitCell>(ivar: &C, cmp: Cmp, cmp_value: C::Value) -> bool {
+    cmp.holds(ivar.load_acquire(), cmp_value)
+}
+
+/// One progress round, one `Acquire` load, one compare (§shmem_test).
+///
+/// Returns whether `ivar <cmp> cmp_value` holds. Does not spin: a caller
+/// that wants to wait loops, and each call drives exactly one transport
+/// progress round inside the same `with_worker` closure as one iteration
+/// of [`progress_until`] (lock-free in the default build; one worker-mutex
+/// acquisition per call under `progress-thread`, released before return).
+/// The round runs even when the comparison already holds, so a test loop
+/// still serves peers. The load is inside that closure, so a
+/// software-delivered write applied during the round is not observed
+/// half-done (the same rule as [`wait_until`]).
+///
+/// # Errors
+///
+/// As [`progress_until`]: [`crate::error::Error::NotInitialized`] before
+/// init or after finalize. A false comparison is `Ok(false)`, not an error.
+pub fn test<C: WaitCell>(ivar: &C, cmp: Cmp, cmp_value: C::Value) -> Result<bool> {
+    crate::init::with_hot(|hot| {
+        Ok(hot.transport.with_worker(|worker| {
+            crate::transport::WorkerProgress::progress(worker);
+            cmp_cell(ivar, cmp, cmp_value)
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,8 +358,47 @@ mod tests {
         assert!(Cmp::Lt.holds(AtomicI16::new(-1).load_acquire(), 0));
         assert!(Cmp::Gt.holds(AtomicI32::new(1).load_acquire(), -2));
         assert!(Cmp::Le.holds(AtomicI64::new(i64::MIN).load_acquire(), -1));
-        // Unsigned cells compare unsigned.
+        // Unsigned cells compare unsigned. A cast to i64 would make
+        // u64::MAX > 0 false (-1 > 0).
         assert!(Cmp::Gt.holds(AtomicU64::new(u64::MAX).load_acquire(), 0));
+        assert!(Cmp::Gt.holds(AtomicU16::new(0xFFFF).load_acquire(), 1));
+        assert!(!Cmp::Gt.holds(AtomicU16::new(1).load_acquire(), 0xFFFF));
+    }
+
+    #[test]
+    fn unsigned_compare_is_not_a_signed_cast() {
+        // The values the C test uses. A signed cast inverts every one.
+        let max64 = AtomicU64::new(u64::MAX);
+        assert!(cmp_cell(&max64, Cmp::Gt, 1));
+        assert!(cmp_cell(&max64, Cmp::Ge, 1));
+        assert!(!cmp_cell(&max64, Cmp::Le, 1));
+        // A signed cast inverts the compare: u64::MAX as i64 is -1, and
+        // -1 > 1 is false. Written as `<=` so clippy does not rewrite it.
+        assert!(u64::MAX as i64 <= 1);
+        assert!(!Cmp::Gt.holds(u64::MAX as i64, 1));
+
+        let one64 = AtomicU64::new(1);
+        const THRESH64: u64 = 0xFFFF_FFFF_FFFF_FFF0;
+        assert!(!cmp_cell(&one64, Cmp::Gt, THRESH64));
+        assert!(Cmp::Gt.holds(1i64, THRESH64 as i64));
+
+        let max16 = AtomicU16::new(0xFFFF);
+        assert!(cmp_cell(&max16, Cmp::Gt, 1));
+        assert!(0xFFFFu16 as i16 <= 1);
+        let one16 = AtomicU16::new(1);
+        assert!(!cmp_cell(&one16, Cmp::Gt, 0xFFF0));
+        assert!(Cmp::Gt.holds(1i16, 0xFFF0u16 as i16));
+
+        // Same helper the waits inline, so the two call sites cannot drift
+        // on these values.
+        assert_eq!(
+            cmp_cell(&max64, Cmp::Gt, 1),
+            Cmp::Gt.holds(max64.load_acquire(), 1)
+        );
+        assert_eq!(
+            cmp_cell(&max16, Cmp::Gt, 1),
+            Cmp::Gt.holds(max16.load_acquire(), 1)
+        );
     }
 
     #[test]
@@ -317,6 +412,13 @@ mod tests {
             Err(Error::NotInitialized)
         ));
         assert!(matches!(wait(&cell, 0), Err(Error::NotInitialized)));
+        // test drives one progress round before comparing, so a condition
+        // that already holds is still NotInitialized before init. It does
+        // not spin: this returns.
+        assert!(matches!(
+            super::test(&cell, Cmp::Eq, 1),
+            Err(Error::NotInitialized)
+        ));
         assert!(matches!(
             progress_until(|| true),
             Err(Error::NotInitialized)

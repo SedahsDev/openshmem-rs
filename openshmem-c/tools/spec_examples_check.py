@@ -270,6 +270,41 @@ def shmem_barrier_example_14(np, out, src):
     return verdict
 
 
+def shmem_sync_example_14(np, out, src):
+    # Same shape as the v1.4 barrier example: even PEs put 4 to the next
+    # even PE, quiet, then shmem_sync on that set. At an even np the last
+    # even PE's (me+2)%npes stays inside the set, so even PEs print 4 and
+    # odd PEs (never targeted) stay 10101. At an odd np PE 1's x is
+    # unordered; the table rule is `even` and this checker rejects there.
+    def verdict():
+        if np % 2:
+            return "shmem_sync_example is only checked at an even np (got %d)" % np
+        want = ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]
+        if Counter(out) != Counter(want):
+            return "expected %s" % want
+        return None
+    return verdict
+
+
+def shmem_test_example1(np, out, src):
+    # §shmem_test (v1.4 example 1): wait_vars is shmem_calloc'd (zeroed);
+    # every PE k >= 1 puts k into wait_vars[k] on PE 0, and PE 0 polls the
+    # slots round-robin with shmem_test(.., SHMEM_CMP_NE, 0) and prints the
+    # index of the first slot it sees change. Which PE wins is a race, so
+    # the checker accepts exactly one PE 0 line naming any PE 1..np-1 and
+    # nothing else. It does not prove polling order or fairness; it proves
+    # calloc zeroed slot 0 (else PE 0 would report itself) and that
+    # shmem_long_test observed a remote shmem_p.
+    def verdict():
+        if np < 2:
+            return "shmem_test_example1 needs at least 2 PEs (got %d)" % np
+        ok = ["PE 0 observed first update from PE %d" % k for k in range(1, np)]
+        if len(out) != 1 or out[0] not in ok:
+            return "expected exactly one of %s, got %s" % (ok, out[:5])
+        return None
+    return verdict
+
+
 def shmem_collect_example_14(np, out, src):
     # §shmem_collect: PE me contributes me+1 elements, the values
     # me*(me+1)/2 .. through the next me elements, which concatenate to
@@ -386,11 +421,13 @@ CHECKERS = {
 # is never built or run (see spec/ignored-examples.txt).
 
 # v1.4 examples the FUNNELED run actually executes. Examples that still
-# fail to link (shmem_sync_example, shmem_test_example1,
-# shmem_ctx_pipelined_reduce) and the deferred shmem_ctx have no checker:
-# the harness does not call one unless the program ran. The six
+# fail to link (shmem_ctx_pipelined_reduce) and the deferred shmem_ctx have
+# no checker: the harness does not call one unless the program ran. The six
 # shmem_atomic_* examples run once the non-ctx names exist (#133); their
 # checkers are the 1.3 routines where the printed text is unchanged.
+# shmem_sync_example links as of #138 and is checked like the v1.4 barrier
+# example; shmem_test_example1 links once shmem_long_test (#136) and
+# shmem_calloc (#137) are both exported.
 CHECKERS_14 = {
     "hello-openshmem": hello_openshmem,
     "shmem_atomic_add_example": shmem_atomic_add_example,
@@ -417,13 +454,15 @@ CHECKERS_14 = {
     "shmem_ptr_example": shmem_ptr_example_14,
     "shmem_put_example": shmem_put_example,
     "shmem_quiet_example": shmem_quiet_example_14,
+    "shmem_sync_example": shmem_sync_example_14,
+    "shmem_test_example1": shmem_test_example1,
     "writing_shmem_example": writing_shmem_example,
 }
 
 WS_COLLAPSED = {"writing_shmem_example"}
 # Checkers whose expected output is defined only at an even np (the table's
 # `even` rule); at an odd np they reject every output.
-EVEN_NP_ONLY = {"shmem_barrier_example"}
+EVEN_NP_ONLY = {"shmem_barrier_example", "shmem_sync_example"}
 
 
 def tables_for(spec):
@@ -483,6 +522,8 @@ VERDICT_SAMPLES_14 = {
         ["PE %d was first" % (np - 1)]],
     "shmem_barrier_example": lambda np: [
         ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]],
+    "shmem_sync_example": lambda np: [
+        ["%d: x = %d" % (i, 4 if i % 2 == 0 else 10101) for i in range(np)]],
     "shmem_lock_example": lambda np: [
         ["%d: count is %d" % (i, i) for i in range(np)],
         ["%d: count is %d" % (i, (np - 1) - i) for i in range(np)]],
@@ -490,6 +531,8 @@ VERDICT_SAMPLES_14 = {
         ["PE 1 dest: 1, 2, 3, 4"],
         ["can't use pointer to directly access PE 1's dest array",
          "PE 1 dest: 0, 0, 0, 0"]],
+    "shmem_test_example1": lambda np: [
+        ["PE 0 observed first update from PE %d" % k] for k in range(1, np)],
 }
 VERDICT_WRONG_14 = {
     "shmem_atomic_compare_swap_example": lambda np: [
@@ -500,6 +543,9 @@ VERDICT_WRONG_14 = {
     "shmem_barrier_example": lambda np: [
         ["%d: x = 10101" % i for i in range(np)],
         ["%d: x = 4" % i for i in range(np)]],
+    "shmem_sync_example": lambda np: [
+        ["%d: x = 10101" % i for i in range(np)],
+        ["%d: x = 4" % i for i in range(np)]],
     "shmem_lock_example": lambda np: [
         ["%d: count is 0" % i for i in range(np)],
         ["%d: count is %d" % (i, i) for i in range(np)] + ["extra"]],
@@ -507,6 +553,11 @@ VERDICT_WRONG_14 = {
         ["PE 1 dest: 0, 0, 0, 0"],
         ["PE 1 dest: 1, 2, 3, 4",
          "can't use pointer to directly access PE 1's dest array"]],
+    "shmem_test_example1": lambda np: [
+        ["PE 0 observed first update from PE 0"],
+        ["PE 0 observed first update from PE %d" % np],
+        [],
+        ["PE 0 observed first update from PE 1"] * 2],
 }
 
 
