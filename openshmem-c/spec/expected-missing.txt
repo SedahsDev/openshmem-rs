@@ -9,7 +9,7 @@
 # --- library_handles.tex (1)
 SHMEM_CTX_DEFAULT
 
-# --- shmem_atomic_add.tex (24)
+# --- shmem_atomic_add.tex (12)
 shmem_ctx_int32_atomic_add
 shmem_ctx_int64_atomic_add
 shmem_ctx_int_atomic_add
@@ -22,18 +22,6 @@ shmem_ctx_uint64_atomic_add
 shmem_ctx_uint_atomic_add
 shmem_ctx_ulong_atomic_add
 shmem_ctx_ulonglong_atomic_add
-shmem_int32_atomic_add
-shmem_int64_atomic_add
-shmem_int_atomic_add
-shmem_long_atomic_add
-shmem_longlong_atomic_add
-shmem_ptrdiff_atomic_add
-shmem_size_atomic_add
-shmem_uint32_atomic_add
-shmem_uint64_atomic_add
-shmem_uint_atomic_add
-shmem_ulong_atomic_add
-shmem_ulonglong_atomic_add
 
 # --- shmem_atomic_and.tex (14)
 shmem_ctx_int32_atomic_and
@@ -51,7 +39,7 @@ shmem_uint_atomic_and
 shmem_ulong_atomic_and
 shmem_ulonglong_atomic_and
 
-# --- shmem_atomic_compare_swap.tex (24)
+# --- shmem_atomic_compare_swap.tex (12)
 shmem_ctx_int32_atomic_compare_swap
 shmem_ctx_int64_atomic_compare_swap
 shmem_ctx_int_atomic_compare_swap
@@ -64,20 +52,8 @@ shmem_ctx_uint64_atomic_compare_swap
 shmem_ctx_uint_atomic_compare_swap
 shmem_ctx_ulong_atomic_compare_swap
 shmem_ctx_ulonglong_atomic_compare_swap
-shmem_int32_atomic_compare_swap
-shmem_int64_atomic_compare_swap
-shmem_int_atomic_compare_swap
-shmem_long_atomic_compare_swap
-shmem_longlong_atomic_compare_swap
-shmem_ptrdiff_atomic_compare_swap
-shmem_size_atomic_compare_swap
-shmem_uint32_atomic_compare_swap
-shmem_uint64_atomic_compare_swap
-shmem_uint_atomic_compare_swap
-shmem_ulong_atomic_compare_swap
-shmem_ulonglong_atomic_compare_swap
 
-# --- shmem_atomic_fetch.tex (28)
+# --- shmem_atomic_fetch.tex (14)
 shmem_ctx_double_atomic_fetch
 shmem_ctx_float_atomic_fetch
 shmem_ctx_int32_atomic_fetch
@@ -92,22 +68,8 @@ shmem_ctx_uint64_atomic_fetch
 shmem_ctx_uint_atomic_fetch
 shmem_ctx_ulong_atomic_fetch
 shmem_ctx_ulonglong_atomic_fetch
-shmem_double_atomic_fetch
-shmem_float_atomic_fetch
-shmem_int32_atomic_fetch
-shmem_int64_atomic_fetch
-shmem_int_atomic_fetch
-shmem_long_atomic_fetch
-shmem_longlong_atomic_fetch
-shmem_ptrdiff_atomic_fetch
-shmem_size_atomic_fetch
-shmem_uint32_atomic_fetch
-shmem_uint64_atomic_fetch
-shmem_uint_atomic_fetch
-shmem_ulong_atomic_fetch
-shmem_ulonglong_atomic_fetch
 
-# --- shmem_atomic_fetch_add.tex (24)
+# --- shmem_atomic_fetch_add.tex (12)
 shmem_ctx_int32_atomic_fetch_add
 shmem_ctx_int64_atomic_fetch_add
 shmem_ctx_int_atomic_fetch_add
@@ -120,18 +82,6 @@ shmem_ctx_uint64_atomic_fetch_add
 shmem_ctx_uint_atomic_fetch_add
 shmem_ctx_ulong_atomic_fetch_add
 shmem_ctx_ulonglong_atomic_fetch_add
-shmem_int32_atomic_fetch_add
-shmem_int64_atomic_fetch_add
-shmem_int_atomic_fetch_add
-shmem_long_atomic_fetch_add
-shmem_longlong_atomic_fetch_add
-shmem_ptrdiff_atomic_fetch_add
-shmem_size_atomic_fetch_add
-shmem_uint32_atomic_fetch_add
-shmem_uint64_atomic_fetch_add
-shmem_uint_atomic_fetch_add
-shmem_ulong_atomic_fetch_add
-shmem_ulonglong_atomic_fetch_add
 
 # --- shmem_atomic_fetch_and.tex (14)
 shmem_ctx_int32_atomic_fetch_and
@@ -149,7 +99,7 @@ shmem_uint_atomic_fetch_and
 shmem_ulong_atomic_fetch_and
 shmem_ulonglong_atomic_fetch_and
 
-# --- shmem_atomic_fetch_inc.tex (24)
+# --- shmem_atomic_fetch_inc.tex (12)
 shmem_ctx_int32_atomic_fetch_inc
 shmem_ctx_int64_atomic_fetch_inc
 shmem_ctx_int_atomic_fetch_inc
@@ -162,18 +112,6 @@ shmem_ctx_uint64_atomic_fetch_inc
 shmem_ctx_uint_atomic_fetch_inc
 shmem_ctx_ulong_atomic_fetch_inc
 shmem_ctx_ulonglong_atomic_fetch_inc
-shmem_int32_atomic_fetch_inc
-shmem_int64_atomic_fetch_inc
-shmem_int_atomic_fetch_inc
-shmem_long_atomic_fetch_inc
-shmem_longlong_atomic_fetch_inc
-shmem_ptrdiff_atomic_fetch_inc
-shmem_size_atomic_fetch_inc
-shmem_uint32_atomic_fetch_inc
-shmem_uint64_atomic_fetch_inc
-shmem_uint_atomic_fetch_inc
-shmem_ulong_atomic_fetch_inc
-shmem_ulonglong_atomic_fetch_inc
 
 # --- shmem_atomic_fetch_or.tex (14)
 shmem_ctx_int32_atomic_fetch_or
@@ -207,7 +145,7 @@ shmem_uint_atomic_fetch_xor
 shmem_ulong_atomic_fetch_xor
 shmem_ulonglong_atomic_fetch_xor
 
-# --- shmem_atomic_inc.tex (24)
+# --- shmem_atomic_inc.tex (12)
 shmem_ctx_int32_atomic_inc
 shmem_ctx_int64_atomic_inc
 shmem_ctx_int_atomic_inc
@@ -220,18 +158,6 @@ shmem_ctx_uint64_atomic_inc
 shmem_ctx_uint_atomic_inc
 shmem_ctx_ulong_atomic_inc
 shmem_ctx_ulonglong_atomic_inc
-shmem_int32_atomic_inc
-shmem_int64_atomic_inc
-shmem_int_atomic_inc
-shmem_long_atomic_inc
-shmem_longlong_atomic_inc
-shmem_ptrdiff_atomic_inc
-shmem_size_atomic_inc
-shmem_uint32_atomic_inc
-shmem_uint64_atomic_inc
-shmem_uint_atomic_inc
-shmem_ulong_atomic_inc
-shmem_ulonglong_atomic_inc
 
 # --- shmem_atomic_or.tex (14)
 shmem_ctx_int32_atomic_or
@@ -249,7 +175,7 @@ shmem_uint_atomic_or
 shmem_ulong_atomic_or
 shmem_ulonglong_atomic_or
 
-# --- shmem_atomic_set.tex (28)
+# --- shmem_atomic_set.tex (14)
 shmem_ctx_double_atomic_set
 shmem_ctx_float_atomic_set
 shmem_ctx_int32_atomic_set
@@ -264,22 +190,8 @@ shmem_ctx_uint64_atomic_set
 shmem_ctx_uint_atomic_set
 shmem_ctx_ulong_atomic_set
 shmem_ctx_ulonglong_atomic_set
-shmem_double_atomic_set
-shmem_float_atomic_set
-shmem_int32_atomic_set
-shmem_int64_atomic_set
-shmem_int_atomic_set
-shmem_long_atomic_set
-shmem_longlong_atomic_set
-shmem_ptrdiff_atomic_set
-shmem_size_atomic_set
-shmem_uint32_atomic_set
-shmem_uint64_atomic_set
-shmem_uint_atomic_set
-shmem_ulong_atomic_set
-shmem_ulonglong_atomic_set
 
-# --- shmem_atomic_swap.tex (28)
+# --- shmem_atomic_swap.tex (14)
 shmem_ctx_double_atomic_swap
 shmem_ctx_float_atomic_swap
 shmem_ctx_int32_atomic_swap
@@ -294,20 +206,6 @@ shmem_ctx_uint64_atomic_swap
 shmem_ctx_uint_atomic_swap
 shmem_ctx_ulong_atomic_swap
 shmem_ctx_ulonglong_atomic_swap
-shmem_double_atomic_swap
-shmem_float_atomic_swap
-shmem_int32_atomic_swap
-shmem_int64_atomic_swap
-shmem_int_atomic_swap
-shmem_long_atomic_swap
-shmem_longlong_atomic_swap
-shmem_ptrdiff_atomic_swap
-shmem_size_atomic_swap
-shmem_uint32_atomic_swap
-shmem_uint64_atomic_swap
-shmem_uint_atomic_swap
-shmem_ulong_atomic_swap
-shmem_ulonglong_atomic_swap
 
 # --- shmem_atomic_xor.tex (14)
 shmem_ctx_int32_atomic_xor
