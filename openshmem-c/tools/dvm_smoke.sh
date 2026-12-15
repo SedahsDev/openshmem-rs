@@ -95,4 +95,51 @@ for np in "${nps[@]}"; do
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
 done
+
+# sync.c (#138): happy path at every np, plus the usage fatals. Absence
+# of quiet is the Rust counter test, not a put-visibility row: on
+# UCX_TLS=tcp,self the put was already visible after sync_all.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/sync" \
+    "$here/tests-c/sync.c"; then
+    echo "BUILD FAIL sync"
+    exit 1
+fi
+sync_usage=(
+    "outside|openshmem: shmem_sync: usage error: the calling PE is not in the active set"
+    "neg|openshmem: shmem_sync: usage error: PE number is negative"
+    "stride|openshmem: shmem_sync: usage error: logPE_stride is negative"
+    "size|openshmem: shmem_sync: usage error: active set size must be at least 1"
+    "negsize|openshmem: shmem_sync: usage error: PE_size is negative"
+    "fit|openshmem: shmem_sync: usage error: active set does not fit in the job"
+)
+for np in "${nps[@]}"; do
+    log="$out/sync.ok.np$np.log"
+    timeout 120 "$here/bin/oshrun" -np "$np" "$out/sync" ok > "$log" 2>&1 < /dev/null
+    rc=$?
+    noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+    got=$(grep -c "sync ok" "$log")
+    verdict=PASS
+    if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+        verdict=FAIL
+        fail=1
+    fi
+    printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+        "$verdict" "$np" "sync/ok" "$rc" "$noise" "$got" "$log"
+    for row in "${sync_usage[@]}"; do
+        mode=${row%%|*}
+        want=${row#*|}
+        log="$out/sync.$mode.np$np.log"
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/sync" "$mode" > "$log" 2>&1 < /dev/null
+        rc=$?
+        returned=$(grep -c "returned from $mode" "$log")
+        hit=$(grep -c -F -- "$want" "$log")
+        verdict=PASS
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$returned" -ne 0 ] || [ "$hit" -ne 1 ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s line=%s returned=%s  (%s)\n' \
+            "$verdict" "$np" "sync/$mode" "$rc" "$hit" "$returned" "$log"
+    done
+done
 exit "$fail"

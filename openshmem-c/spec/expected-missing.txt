@@ -584,12 +584,6 @@ shmem_ctx_ushort_put_nbi
 # --- shmem_quiet.tex (1)
 shmem_ctx_quiet
 
-# --- shmem_sync.tex (1)
-shmem_sync
-
-# --- shmem_sync_all.tex (1)
-shmem_sync_all
-
 # --- shmem_test.tex (14)
 shmem_int32_test
 shmem_int64_test
