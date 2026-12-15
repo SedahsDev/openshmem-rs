@@ -1,0 +1,46 @@
+# In-scope Sandia OpenSHMEM v1.4.5 test/unit C tests that do not pass yet,
+# for `SOS_SUITE=unit145 tools/sos_tests.sh`. Same format and discipline as
+# spec/expected-fail-sos.txt: <test> <stage> <reason>, stage = compile | link
+# | run | flaky. A listed test that passes (stale), an unlisted failure, or a
+# listed name that is not an in-scope test FAILS the run.
+#
+# This file is not the 1.3 list. A 1.4-only failure must not xfail
+# `SOS_SUITE=unit`. Delete a line in the change that makes that test pass.
+# A `link` entry whose test still fails to link, but for different symbols,
+# is not a NOTE: the LDFAIL line of the run lists every missing symbol.
+#
+# Recorded from a run on this tree at np 2 3 4 (see the PR). Every failure
+# below is a link failure: the test uses a 1.4 name this library does not
+# export yet. The slice numbers are the phase-7 slices that add those names.
+
+atomic_bitwise link slice 08: shmem_{int32,int64,uint,uint32,uint64,ulong,ulonglong}_atomic_{and,or,xor} and _atomic_fetch_{and,or,xor}
+atomic_inc link slice 07: shmem_int_atomic_inc
+c11_test_shmem_atomic_add link slices 07 and 20: non-ctx and shmem_ctx_* atomic_add/fetch_add, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_and link slices 08 and 20: non-ctx and shmem_ctx_* atomic_and/fetch_and, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_cswap link slices 07 and 20: non-ctx and shmem_ctx_* atomic_compare_swap, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_fetch link slices 07 and 20: non-ctx and shmem_ctx_* atomic_fetch, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_inc link slices 07 and 20: non-ctx and shmem_ctx_* atomic_inc/fetch_inc, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_or link slices 08 and 20: non-ctx and shmem_ctx_* atomic_or/fetch_or, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_set link slices 07 and 20: non-ctx and shmem_ctx_* atomic_set, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_swap link slices 07 and 20: non-ctx and shmem_ctx_* atomic_swap, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_atomic_xor link slices 08 and 20: non-ctx and shmem_ctx_* atomic_xor/fetch_xor, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_g link slices 06 and 19: extended-type and shmem_ctx_* g, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_get link slices 06 and 19: extended-type and shmem_ctx_* get/get_nbi/iget, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_p link slices 06 and 19: extended-type and shmem_ctx_* p, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_put link slices 06 and 19: extended-type and shmem_ctx_* put/put_nbi/iput, plus SHMEM_CTX_DEFAULT (slice 18)
+c11_test_shmem_test link slices 06 and 09: shmem_{short,int,long,longlong,uint,ulong,ulonglong,ushort}_test and the extended p that feeds them
+c11_test_shmem_wait_until link slices 06 and 09: shmem_{uint,ulong,ulonglong,ushort}_wait_until and the extended p that feeds them
+cswap link slice 07: shmem_{int,long,longlong}_atomic_{compare_swap,fetch_add,fetch_inc}
+many-ctx link slices 11, 18 and 20: shmem_ctx_create, SHMEM_CTX_DEFAULT, shmem_ctx_long_atomic_inc, shmem_ctx_quiet, shmem_sync_all
+micro_unit_shmem link slice 07: shmem_int_atomic_{add,compare_swap,fetch_add,fetch_inc,inc,swap}
+ns link slice 07: shmem_long_atomic_swap
+put_nbi link slice 07: shmem_int_atomic_inc
+repeated_syncs link slice 11: shmem_sync and shmem_sync_all
+set_fetch link slice 07: shmem_{int,long,longlong,float,double}_atomic_{set,fetch}
+set_lock link slice 07: shmem_int_atomic_add
+shmem_calloc link slice 10: shmem_calloc
+shmem_test link slices 09 and 10: shmem_long_test and shmem_calloc
+swap1 link slice 07: shmem_long_atomic_swap
+swapm link slice 07: shmem_{int,long,longlong,float,double}_atomic_swap
+test_lock link slice 07: shmem_int_atomic_add
+test_lock_cswap link slice 07: shmem_long_atomic_compare_swap

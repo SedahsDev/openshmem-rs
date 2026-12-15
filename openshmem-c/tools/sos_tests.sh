@@ -4,7 +4,7 @@
 # conformance gate, #83; second evidence leg of #58 next to
 # tools/spec_examples.sh).
 #
-# Usage: [SOS_SUITE=unit|spec-example] openshmem-c/tools/sos_tests.sh [np ...]
+# Usage: [SOS_SUITE=unit|spec-example|unit145] openshmem-c/tools/sos_tests.sh [np ...]
 #        (default suite: unit; default nps: 2 3 4)
 #
 # Suites (SOS_SUITE), each with its own pinned archive, table and list:
@@ -22,6 +22,22 @@
 #                 tools/sos_spec_example.tsv, list
 #                 spec/expected-fail-sos-spec-example.txt. (The 1.3
 #                 specification's own examples run in tools/spec_examples.sh.)
+#   unit145       test/unit/ of that same v1.4.5 tarball (the pin in the
+#                 spec-example arm is the only copy; repeating it keeps the
+#                 set at one pair). The file list is spec/sos145-scope.txt,
+#                 not a TSV and not TABLE: every unit/ line is sha256-verified,
+#                 and only the in-scope class is built. needs-multiple,
+#                 needs-shmemx, cxx, fortran, not-a-test and non-conforming
+#                 are out of this suite (verified, never built). The one
+#                 in-scope spec-example file stays on SOS_SUITE=spec-example;
+#                 this suite is the unit directory, so the v1.3.5 unit suite
+#                 is untouched. List spec/expected-fail-sos145.txt (EXPECTED_FAIL
+#                 still overrides it). Compiles with -DSHMEM_NO_DEPRECATION_WARNINGS.
+#                 query_thread.c is built with -DENABLE_THREADS, SOS's
+#                 query_thread_funneled target (HAVE_PTHREADS,
+#                 query_thread_funneled_CFLAGS); the plain query_thread target
+#                 is not built. A stale expected-fail line fails the run, as
+#                 for the other suites.
 # The suite's GitHub tag archive is downloaded once into $SOS_CACHE (default
 # ~/.cache/openshmem-rs/sos-<tag>) and its sha256 is verified on EVERY run, as
 # is the commit id git-archive embedded in it; a mismatch stops the run before
@@ -95,10 +111,24 @@ case $suite in
         table_default=$here/tools/sos_spec_example.tsv
         xfail_default=$here/spec/expected-fail-sos-spec-example.txt
         out_default=${TMPDIR:-/tmp}/oshmem-c-sos-tests-spec-example ;;
+    unit145)
+        # Same pin as spec-example. sos145_scope_check.py requires exactly one
+        # distinct (commit, sha256) pair; repeating the same values is that pair.
+        tag=v1.4.5
+        commit=1f89a0f04f1e303c09b3f482d1476adab1c21691
+        tar_sha256=f30b5740e10b3758e5fc5ef081270f213e90f7e09567752be97287676d2b5fd6
+        table_default=$here/spec/sos145-scope.txt
+        xfail_default=$here/spec/expected-fail-sos145.txt
+        out_default=${TMPDIR:-/tmp}/oshmem-c-sos-tests-unit145 ;;
     *)
-        echo "FAIL: SOS_SUITE='$suite' (want unit or spec-example)"; exit 2 ;;
+        echo "FAIL: SOS_SUITE='$suite' (want unit, spec-example or unit145)"; exit 2 ;;
 esac
-dir=test/$suite
+# unit145 reads test/unit of the v1.4.5 tarball, not a test/unit145 directory.
+if [ "$suite" = unit145 ]; then
+    dir=test/unit
+else
+    dir=test/$suite
+fi
 url=https://github.com/Sandia-OpenSHMEM/SOS/archive/refs/tags/$tag.tar.gz
 prefix=SOS-${tag#v}/$dir
 table=${TABLE:-$table_default}
@@ -115,6 +145,58 @@ flaky_runs=${FLAKY_RUNS:-5}
 
 rm -rf "$out/src" "$out/obj" "$out/bin" "$out/log" "$out/run"
 mkdir -p "$out/src" "$out/obj" "$out/bin" "$out/log" "$out/run"
+
+# unit145's file list is the scope file. Emit the TSV the parser below already
+# understands, so verify/build/verdict stay the path the unit suite uses.
+# Non-default nps/timeout/fail_re are the v1.3.5 rules for tests whose PE guard
+# or failure text is unchanged in v1.4.5. TABLE is ignored: the scope file is
+# the list.
+if [ "$suite" = unit145 ]; then
+    scope_file=$here/spec/sos145-scope.txt
+    [ -f "$scope_file" ] || { echo "FAIL: $scope_file does not exist"; exit 2; }
+    unit145_rule() {
+        case $1 in
+            micro_unit_shmem.c|strided_put.c) printf '%s\n' "2 60 0 -" ;;
+            sping.c) printf '%s\n' "2+ 120 0 -" ;;
+            atomic_inc.c|set_lock.c) printf '%s\n' "2+ 60 0 bad.lock_cnt" ;;
+            cswap.c) printf '%s\n' "2+ 60 0 total.*!=.expected" ;;
+            pingpong.c|pingpong-short.c) printf '%s\n' "2+ 60 0 not.accessible" ;;
+            shmalloc.c|shrealloc.c) printf '%s\n' "2+ 60 0 not.consistent" ;;
+            to_all.c) printf '%s\n' "2+ 60 0 Failed" ;;
+            *) printf '%s\n' "2+ 60 0 -" ;;
+        esac
+    }
+    gen=$out/unit145.tsv
+    : > "$gen"
+    declare -A seen145
+    ngen=0
+    while read -r path sum cls reason; do
+        case $path in ''|'#'*) continue ;; esac
+        case $path in
+            unit/*) file=${path#unit/} ;;
+            *) continue ;;
+        esac
+        if [ -n "${seen145[$file]:-}" ]; then
+            echo "FAIL: sos145-scope.txt lists unit/$file twice"; exit 2
+        fi
+        seen145[$file]=1
+        ngen=$((ngen + 1))
+        case $cls in
+            in-scope|needs-multiple|needs-shmemx|cxx|fortran|not-a-test|non-conforming) ;;
+            *) echo "FAIL: sos145-scope.txt unit/$file has unknown class '$cls'"; exit 2 ;;
+        esac
+        [ -n "$reason" ] || { echo "FAIL: sos145-scope.txt unit/$file gives no reason"; exit 2; }
+        if [ "$cls" = in-scope ]; then
+            printf '%s %s %s\n' "$file" "$sum" "$(unit145_rule "$file")" >> "$gen"
+        else
+            printf '%s %s out %s: %s\n' "$file" "$sum" "$cls" "$reason" >> "$gen"
+        fi
+    done < "$scope_file"
+    [ "$ngen" -gt 0 ] || { echo "FAIL: $scope_file has no unit/ lines"; exit 2; }
+    table=$gen
+    tname=sos145-scope.txt
+    echo "unit145: file list is $scope_file ($ngen unit files; only in-scope will be built)"
+fi
 
 # ------------------------------------------------------------ the tarball
 tarball=${SOS_TARBALL:-$cache/SOS-$tag.tar.gz}
@@ -272,7 +354,14 @@ for i in "${!names[@]}"; do
         continue
     fi
     clog=$out/log/$name.compile.log llog=$out/log/$name.link.log
-    if ! "$here/bin/oshcc" -O2 -c -o "$out/obj/$name.o" "$src" > "$clog" 2>&1; then
+    # unit and spec-example stay `oshcc -O2 -c`. unit145 adds the D3 opt-out,
+    # and builds query_thread as SOS's query_thread_funneled target.
+    cflags=(-O2)
+    if [ "$suite" = unit145 ]; then
+        cflags+=(-DSHMEM_NO_DEPRECATION_WARNINGS)
+        [ "$name" = query_thread ] && cflags+=(-DENABLE_THREADS)
+    fi
+    if ! "$here/bin/oshcc" "${cflags[@]}" -c -o "$out/obj/$name.o" "$src" > "$clog" 2>&1; then
         outcome[$name]=fail stage[$name]=compile
         detail[$name]=$(grep -m1 -E "error:" "$clog" | sed 's/^[^:]*:[0-9]*:[0-9]*: //')
         printf '%-6s %-22s %s (%s)\n' CCFAIL "$name" "compile: ${detail[$name]}" "$clog"

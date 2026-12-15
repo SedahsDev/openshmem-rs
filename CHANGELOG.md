@@ -31,6 +31,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `shmem_ctx_create` and `SHMEM_CTX_DEFAULT` are not exported. Version
   macros stay 1/3. `WORKER_THREAD_MODE` is unchanged.
 
+- **Extended non-ctx RMA type table (#132, slice 06 of #126).**
+  `shmem_<TYPENAME>_{put,get,p,g,iput,iget,put_nbi,get_nbi}` for the sixteen
+  standard RMA types v1.4 Table stdrmatypes adds to the 1.3 eight: schar,
+  uchar, ushort, uint, ulong, ulonglong, int8/16/32/64, uint8/16/32/64,
+  size, ptrdiff. 128 symbols, generated from the same type-table macros as
+  the 1.3 rows (`openshmem-c/src/rma.rs`, `rma/nbi.rs`, `strided.rs`), each
+  a byte shim onto `putmem` / `getmem` / nbi / strided. `size_t` and
+  `ptrdiff_t` are 8 bytes on LP64 (compile-time asserts). No `shmem_ctx_*`
+  export (slice 19). The C11 generic arms were already in `shmem.h` (#128);
+  exact-width, `size_t` and `ptrdiff_t` stay omitted from `_Generic` where
+  they alias a listed standard type. `tests-c/rma_types.c` puts, gets, and
+  runs the other six operations on every new type.
+
 - **v1.4 spec-example harness (#129, slice 03 of #126).**
   `SPEC_VERSION=1.4 tools/spec_examples.sh` builds the 30 C programs in
   specification tag `v1.4` (`bc79f9a`), sha256-pinned in
@@ -91,6 +104,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Our examples and tests that call deprecated names on purpose define the
   opt-out.
 
+- **SOS v1.4.5 recorded unit rows (#131, slice 05 of #126).**
+  `SOS_SUITE=unit145 tools/sos_tests.sh` runs the in-scope class of
+  `spec/sos145-scope.txt` from the cached v1.4.5 tarball (82 of 118 unit
+  files). Other classes are sha-verified and not built. The v1.3.5 `unit`
+  suite is unchanged, and its expected-fail list is not used. Tests that
+  do not link yet are in `spec/expected-fail-sos145.txt` (32 link entries);
+  a stale line fails the run. The compile line passes
+  `-DSHMEM_NO_DEPRECATION_WARNINGS`, and `query_thread.c` is built with
+  `-DENABLE_THREADS` (SOS's `query_thread_funneled` target; the plain
+  `query_thread` target is not built). `conformance_run.sh` records the
+  result as `SOS145` and does not gate it. Slice 22 adds the gated row.
+  The one in-scope spec-example file stays on `SOS_SUITE=spec-example`.
+
 - **SOS v1.4.5 scope list (#130, slice 04 of #126).**
   `openshmem-c/spec/sos145-scope.txt` classes all 134 files under
   `test/unit/` (118) and `test/spec-example/` (16) of the cached Sandia
@@ -104,10 +130,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs-shmemx, 1 not-a-test. `tools/sos145_scope_check.py` reads the
   tarball in memory, never downloads it, and verifies it against the
   v1.4.5 pin in `tools/sos_tests.sh`. The list must cover exactly the
-  files the tarball has, with matching sha256s, and every class is
-  re-derived from the source: file suffix, live `shmemx` use,
+  files the tarball has, with matching sha256s, and every mechanical
+  class is re-derived from the source: file suffix, live `shmemx` use,
   `shmem_init_thread(SHMEM_THREAD_MULTIPLE)`, `main()` or `_SOURCES`
-  membership, and v1.4 names only for in-scope files. CI runs
+  membership, and v1.4 names only for in-scope files. `non-conforming`
+  is not re-derived: it is a judgement the rules cannot make, accepted
+  only where the rules would say in-scope, and pinned for
+  `unit/asym_alloc.c`. CI runs
   `--self-test` (a synthetic tarball plus mutations) and `--no-tarball`.
   No harness change: slice 05 wires the list into `sos_tests.sh`.
 

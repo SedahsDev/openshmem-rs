@@ -1,21 +1,27 @@
-//! Typed and sized contiguous blocking RMA (#71): `shmem_<TYPENAME>_put`,
-//! `_get`, `_p`, `_g` for the eight 1.3 TYPENAMEs (§shmem_put, §shmem_get,
-//! §shmem_p, §shmem_g; float, double, longdouble, char, short, int, long,
-//! longlong) and the sized `shmem_put{8,16,32,64,128}` /
-//! `shmem_get{8,16,32,64,128}`. The C11 `_Generic` forms (`shmem_put`,
+//! Typed and sized contiguous blocking RMA (#71, extended by #132):
+//! `shmem_<TYPENAME>_put`, `_get`, `_p`, `_g` for every standard RMA type
+//! in v1.4 Table stdrmatypes (§shmem_put, §shmem_get, §shmem_p, §shmem_g)
+//! and the sized `shmem_put{8,16,32,64,128}` / `shmem_get{8,16,32,64,128}`.
+//! The 1.3 eight (float, double, longdouble, char, short, int, long,
+//! longlong) stay. #132 adds the other sixteen: schar, uchar, ushort,
+//! uint, ulong, ulonglong, int8/16/32/64, uint8/16/32/64, size, ptrdiff.
+//! No `shmem_ctx_*` form (slice 19). The C11 `_Generic` forms (`shmem_put`,
 //! `shmem_get`, `shmem_p`, `shmem_g`) are macros in the generated
-//! `shmem.h` that dispatch onto these symbols.
+//! `shmem.h` that dispatch onto these symbols; exact-width, `size_t` and
+//! `ptrdiff_t` arms are omitted there when they alias a type already in
+//! the table (`gen_header.c11_types`).
 //!
 //! ## One table, checked against the inventory
 //!
 //! Every routine comes from ONE invocation of [`typed_rma!`] or
 //! [`sized_rma!`] (a row per TYPENAME / size), never a hand-written copy.
 //! The unit test `table_matches_the_spec_inventory` renders each row's C
-//! prototype and requires the set to equal exactly the
-//! `spec/shmem13-api.json` functions from `shmem_put.tex`, `shmem_get.tex`,
+//! prototype and requires the set to equal exactly the non-ctx
+//! `spec/shmem14-api.json` functions from `shmem_put.tex`, `shmem_get.tex`,
 //! `shmem_p.tex` and `shmem_g.tex` (minus `shmem_putmem`/`shmem_getmem`,
-//! which live in `lib.rs`), so a missing, extra or mistyped row fails
-//! `cargo test`. The symbol audit then checks they are exported.
+//! which live in `lib.rs`; minus every `shmem_ctx_*`, which is slice 19),
+//! so a missing, extra or mistyped row fails `cargo test`. The symbol
+//! audit then checks they are exported.
 //!
 //! ## Shims onto the byte surface
 //!
@@ -84,7 +90,10 @@
 //! `shmem_longdouble_p` / `_g` are naked-function shims in
 //! `rma/longdouble_abi.rs` that hand the value over by address.
 
-use std::ffi::{c_char, c_int, c_long, c_longlong, c_short, c_void};
+use std::ffi::{
+    c_char, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulong, c_ulonglong,
+    c_ushort, c_void,
+};
 use std::mem::{MaybeUninit, size_of};
 
 use shmem::error::Error;
@@ -116,6 +125,18 @@ const _: () = {
     // sizeof(long double) on x86_64 and aarch64 Linux.
     assert!(size_of::<LongDouble>() == 16);
     assert!(align_of::<LongDouble>() == 16);
+    // v1.4 Table stdrmatypes, the sixteen types #132 adds. This library
+    // builds only for LP64: `size_t` / `ptrdiff_t` are 8 bytes, `unsigned
+    // long` is 8, `unsigned int` is 4. A narrower model must not silently
+    // export a 4-byte `shmem_size_*`.
+    assert!(size_of::<c_schar>() == 1);
+    assert!(size_of::<c_uchar>() == 1);
+    assert!(size_of::<c_ushort>() == 2);
+    assert!(size_of::<c_uint>() == 4);
+    assert!(size_of::<c_ulong>() == 8);
+    assert!(size_of::<c_ulonglong>() == 8);
+    assert!(size_of::<usize>() == 8);
+    assert!(size_of::<isize>() == 8);
 };
 
 /// Types whose every bit pattern is a valid value, so a `_g` may return
@@ -133,9 +154,21 @@ unsafe impl AnyBits for u8 {}
 // SAFETY: as above.
 unsafe impl AnyBits for i16 {}
 // SAFETY: as above.
+unsafe impl AnyBits for u16 {}
+// SAFETY: as above.
 unsafe impl AnyBits for i32 {}
 // SAFETY: as above.
+unsafe impl AnyBits for u32 {}
+// SAFETY: as above.
 unsafe impl AnyBits for i64 {}
+// SAFETY: as above.
+unsafe impl AnyBits for u64 {}
+// SAFETY: `usize` / `isize` are distinct types from `u64` / `i64`. On LP64
+// they are 8 bytes with no padding and every bit pattern valid (`size_t`,
+// `ptrdiff_t`).
+unsafe impl AnyBits for usize {}
+// SAFETY: as above.
+unsafe impl AnyBits for isize {}
 // SAFETY: as above.
 unsafe impl AnyBits for f32 {}
 // SAFETY: as above.
@@ -320,15 +353,15 @@ macro_rules! typed_rma {
         }
 
         #[doc = concat!("`", $ctype, " ", stringify!($g), "(const ", $ctype,
-                        " *addr, int pe)` (§shmem_g).")]
+                        " *source, int pe)` (§shmem_g).")]
         ///
         /// # Safety
         ///
-        /// `addr` must be a symmetric data object of the routine's type
+        /// `source` must be a symmetric data object of the routine's type
         /// (checked).
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $g(addr: *const $elem, pe: c_int) -> $elem {
-            get_value(stringify!($g), addr, pe)
+        pub unsafe extern "C" fn $g(source: *const $elem, pe: c_int) -> $elem {
+            get_value(stringify!($g), source, pe)
         }
     };
 
@@ -384,16 +417,34 @@ struct TypedRow {
     g: &'static str,
 }
 
-// The 1.3 RMA TYPENAME table (§shmem_put Table "RMA types and names").
+// v1.4 Table stdrmatypes (§rma_intro), in table order. The sixteen rows
+// after the 1.3 eight are #132. `size_t` / `ptrdiff_t` are 8 bytes on LP64
+// (the const asserts above). No ctx rows.
 typed_rma! {
-    "float"       => f32,        by_value, shmem_float_put,      shmem_float_get,      shmem_float_p,      shmem_float_g;
-    "double"      => f64,        by_value, shmem_double_put,     shmem_double_get,     shmem_double_p,     shmem_double_g;
-    "long double" => LongDouble, abi_shim, shmem_longdouble_put, shmem_longdouble_get, shmem_longdouble_p, shmem_longdouble_g;
-    "char"        => c_char,     by_value, shmem_char_put,       shmem_char_get,       shmem_char_p,       shmem_char_g;
-    "short"       => c_short,    by_value, shmem_short_put,      shmem_short_get,      shmem_short_p,      shmem_short_g;
-    "int"         => c_int,      by_value, shmem_int_put,        shmem_int_get,        shmem_int_p,        shmem_int_g;
-    "long"        => c_long,     by_value, shmem_long_put,       shmem_long_get,       shmem_long_p,       shmem_long_g;
-    "long long"   => c_longlong, by_value, shmem_longlong_put,   shmem_longlong_get,   shmem_longlong_p,   shmem_longlong_g;
+    "float"              => f32,         by_value, shmem_float_put,      shmem_float_get,      shmem_float_p,      shmem_float_g;
+    "double"             => f64,         by_value, shmem_double_put,     shmem_double_get,     shmem_double_p,     shmem_double_g;
+    "long double"        => LongDouble,  abi_shim, shmem_longdouble_put, shmem_longdouble_get, shmem_longdouble_p, shmem_longdouble_g;
+    "char"               => c_char,      by_value, shmem_char_put,       shmem_char_get,       shmem_char_p,       shmem_char_g;
+    "signed char"        => c_schar,     by_value, shmem_schar_put,      shmem_schar_get,      shmem_schar_p,      shmem_schar_g;
+    "short"              => c_short,     by_value, shmem_short_put,      shmem_short_get,      shmem_short_p,      shmem_short_g;
+    "int"                => c_int,       by_value, shmem_int_put,        shmem_int_get,        shmem_int_p,        shmem_int_g;
+    "long"               => c_long,      by_value, shmem_long_put,       shmem_long_get,       shmem_long_p,       shmem_long_g;
+    "long long"          => c_longlong,  by_value, shmem_longlong_put,   shmem_longlong_get,   shmem_longlong_p,   shmem_longlong_g;
+    "unsigned char"      => c_uchar,     by_value, shmem_uchar_put,      shmem_uchar_get,      shmem_uchar_p,      shmem_uchar_g;
+    "unsigned short"     => c_ushort,    by_value, shmem_ushort_put,     shmem_ushort_get,     shmem_ushort_p,     shmem_ushort_g;
+    "unsigned int"       => c_uint,      by_value, shmem_uint_put,       shmem_uint_get,       shmem_uint_p,       shmem_uint_g;
+    "unsigned long"      => c_ulong,     by_value, shmem_ulong_put,      shmem_ulong_get,      shmem_ulong_p,      shmem_ulong_g;
+    "unsigned long long" => c_ulonglong, by_value, shmem_ulonglong_put,  shmem_ulonglong_get,  shmem_ulonglong_p,  shmem_ulonglong_g;
+    "int8_t"             => i8,          by_value, shmem_int8_put,       shmem_int8_get,       shmem_int8_p,       shmem_int8_g;
+    "int16_t"            => i16,         by_value, shmem_int16_put,      shmem_int16_get,      shmem_int16_p,      shmem_int16_g;
+    "int32_t"            => i32,         by_value, shmem_int32_put,      shmem_int32_get,      shmem_int32_p,      shmem_int32_g;
+    "int64_t"            => i64,         by_value, shmem_int64_put,      shmem_int64_get,      shmem_int64_p,      shmem_int64_g;
+    "uint8_t"            => u8,          by_value, shmem_uint8_put,      shmem_uint8_get,      shmem_uint8_p,      shmem_uint8_g;
+    "uint16_t"           => u16,         by_value, shmem_uint16_put,     shmem_uint16_get,     shmem_uint16_p,     shmem_uint16_g;
+    "uint32_t"           => u32,         by_value, shmem_uint32_put,     shmem_uint32_get,     shmem_uint32_p,     shmem_uint32_g;
+    "uint64_t"           => u64,         by_value, shmem_uint64_put,     shmem_uint64_get,     shmem_uint64_p,     shmem_uint64_g;
+    "size_t"             => usize,       by_value, shmem_size_put,       shmem_size_get,       shmem_size_p,       shmem_size_g;
+    "ptrdiff_t"          => isize,       by_value, shmem_ptrdiff_put,    shmem_ptrdiff_get,    shmem_ptrdiff_p,    shmem_ptrdiff_g;
 }
 
 // §shmem_put / §shmem_get: the sized forms.
@@ -437,15 +488,16 @@ mod tests {
     use super::*;
 
     /// The inventory's prototypes for the contiguous blocking RMA family,
-    /// parsed from `spec/shmem13-api.json` (no JSON crate: the file is
-    /// generated with one `"key": "value"` per line).
+    /// parsed from `spec/shmem14-api.json` (the file `tools/inventory.py`
+    /// names `API`; one `"key": "value"` per line, no JSON crate). Only the
+    /// `functions` array: `type_tables` precedes it and also has `"source"`.
+    /// Context routines are slice 19 and are not this module's rows.
     fn inventory() -> Vec<(String, String)> {
-        let json = include_str!("../spec/shmem13-api.json");
-        // Only the `functions` array; the `generics` that follow it have
-        // the same keys with TYPE prototypes.
+        let json = include_str!("../spec/shmem14-api.json");
         let functions = json
-            .split("\"generics\":")
-            .next()
+            .split("\"functions\":")
+            .nth(1)
+            .and_then(|rest| rest.split("\"generics\":").next())
             .expect("inventory has a functions section");
         let value = |line: &str, key: &str| {
             line.trim()
@@ -468,6 +520,7 @@ mod tests {
                     "shmem_g.tex",
                 ];
                 if family.contains(&source.as_str())
+                    && !name.starts_with("shmem_ctx_")
                     && name != "shmem_putmem"
                     && name != "shmem_getmem"
                 {
@@ -503,7 +556,7 @@ mod tests {
                     row.p,
                     format!("void {}({t} *dest, {t} value, int pe);", row.p),
                 ),
-                (row.g, format!("{t} {}(const {t} *addr, int pe);", row.g)),
+                (row.g, format!("{t} {}(const {t} *source, int pe);", row.g)),
             ] {
                 out.push((name.to_owned(), proto));
             }
@@ -523,8 +576,9 @@ mod tests {
     #[test]
     fn table_matches_the_spec_inventory() {
         let inventory = inventory();
-        // 8 TYPENAMEs x {put, get, p, g} + 5 sizes x {put, get}.
-        assert_eq!(inventory.len(), 42, "inventory RMA family size");
+        // 24 TYPENAMEs x {put, get, p, g} + 5 sizes x {put, get}.
+        // Ctx forms and putmem/getmem are not in this set.
+        assert_eq!(inventory.len(), 106, "inventory RMA family size");
         assert_eq!(rendered(), inventory);
     }
 
@@ -537,15 +591,51 @@ mod tests {
         }
     }
 
+    /// v1.4 Table stdrmatypes TYPENAME for a C type. The 1.3 rows are the
+    /// type with spaces removed (`long double` → `longdouble`); the #132
+    /// rows are the spec's short names (`signed char` → `schar`).
+    fn spec_typename(ctype: &str) -> String {
+        match ctype {
+            "signed char" => "schar",
+            "unsigned char" => "uchar",
+            "unsigned short" => "ushort",
+            "unsigned int" => "uint",
+            "unsigned long" => "ulong",
+            "unsigned long long" => "ulonglong",
+            "int8_t" => "int8",
+            "int16_t" => "int16",
+            "int32_t" => "int32",
+            "int64_t" => "int64",
+            "uint8_t" => "uint8",
+            "uint16_t" => "uint16",
+            "uint32_t" => "uint32",
+            "uint64_t" => "uint64",
+            "size_t" => "size",
+            "ptrdiff_t" => "ptrdiff",
+            other => return other.replace(' ', ""),
+        }
+        .to_owned()
+    }
+
     #[test]
     fn typed_rows_name_their_typename() {
         for row in TYPED {
-            let typename = row.ctype.replace(' ', "");
+            let typename = spec_typename(row.ctype);
             assert_eq!(row.put, format!("shmem_{typename}_put"));
             assert_eq!(row.get, format!("shmem_{typename}_get"));
             assert_eq!(row.p, format!("shmem_{typename}_p"));
             assert_eq!(row.g, format!("shmem_{typename}_g"));
             assert!(row.elem_size > 0);
+            let expect = match row.ctype {
+                "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" => 1,
+                "short" | "unsigned short" | "int16_t" | "uint16_t" => 2,
+                "int" | "unsigned int" | "float" | "int32_t" | "uint32_t" => 4,
+                "long" | "unsigned long" | "long long" | "unsigned long long" | "double"
+                | "int64_t" | "uint64_t" | "size_t" | "ptrdiff_t" => 8,
+                "long double" => 16,
+                other => panic!("unlisted RMA type {other}"),
+            };
+            assert_eq!(row.elem_size, expect, "{}", row.ctype);
         }
     }
 
@@ -568,7 +658,7 @@ mod tests {
         };
         let typed: Vec<String> = TYPED
             .iter()
-            .map(|row| format!("X({}, {})", row.ctype, row.ctype.replace(' ', "")))
+            .map(|row| format!("X({}, {})", row.ctype, spec_typename(row.ctype)))
             .collect();
         assert_eq!(rows("RMA_TYPES"), typed);
         let sized: Vec<String> = SIZED
@@ -576,6 +666,59 @@ mod tests {
             .map(|&(bits, bytes, _, _)| format!("X({bits}, {bytes})"))
             .collect();
         assert_eq!(rows("RMA_SIZES"), sized);
+    }
+
+    /// `tests-c/rma_types.c` lists exactly the sixteen types #132 adds, in
+    /// table order, and its per-type body calls every new non-ctx routine.
+    #[test]
+    fn rma_types_c_covers_every_new_row() {
+        let src = include_str!("../tests-c/rma_types.c");
+        let start = src
+            .find("#define NEW_TYPES(X)")
+            .expect("rma_types.c lost NEW_TYPES");
+        let rows: Vec<String> = src[start..]
+            .lines()
+            .skip(1)
+            .take_while(|line| line.trim_start().starts_with("X("))
+            .map(|line| line.trim().trim_end_matches('\\').trim().to_owned())
+            .collect();
+        let v13 = [
+            "float",
+            "double",
+            "long double",
+            "char",
+            "short",
+            "int",
+            "long",
+            "long long",
+        ];
+        let new_rows: Vec<String> = TYPED
+            .iter()
+            .filter(|row| !v13.contains(&row.ctype))
+            .map(|row| format!("X({}, {})", row.ctype, spec_typename(row.ctype)))
+            .collect();
+        assert_eq!(new_rows.len(), 16, "sixteen types beyond the 1.3 eight");
+        assert_eq!(rows, new_rows);
+        let body = src.split("#define TYPE_CASE").nth(1).expect("TYPE_CASE");
+        for suffix in [
+            "_put(",
+            "_get(",
+            "_p(",
+            "_g(",
+            "_iput(",
+            "_iget(",
+            "_put_nbi(",
+            "_get_nbi(",
+        ] {
+            assert!(
+                body.contains(&format!("shmem_##NAME##{suffix}")),
+                "rma_types.c dropped {suffix}"
+            );
+        }
+        assert!(
+            !src.contains("shmem_ctx_"),
+            "rma_types.c must not call a context routine"
+        );
     }
 
     #[test]
