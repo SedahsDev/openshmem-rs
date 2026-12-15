@@ -670,7 +670,8 @@ pub struct SymHeap {
 // OnceLock<Mutex<Option<ShmemState>>> requires ShmemState: Send. There
 // is no unsafe-free alternative that preserves the symmetric-heap
 // semantics. (As before the transport option — the consumer-boundary
-// assertion for the crate's SHMEM_THREAD_SINGLE contract, not a
+// assertion for the crate's SHMEM_THREAD_FUNNELED contract (only the
+// init thread may call the library), not a
 // license for cross-thread heap access.)
 unsafe impl Send for SymHeap {}
 

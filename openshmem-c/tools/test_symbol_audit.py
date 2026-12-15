@@ -39,12 +39,12 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "354/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "356/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
 
-    def test_today_exports_are_v13_plus_the_extended_rma_table(self):
-        # #132: the 1.3 names stay, and the only additions are the 128
-        # non-ctx standard RMA routines (16 types x 8 ops). Ctx forms stay
-        # missing.
+    def test_today_exports_are_v13_plus_rma_table_plus_thread_routines(self):
+        # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
+        # routines (16 types x 8 ops); #140: plus shmem_init_thread and
+        # shmem_query_thread. Ctx forms stay missing.
         v13 = {f["name"] for f in self.baseline["functions"]}
         self.assertTrue(v13 <= self.text)
         typenames = (
@@ -54,8 +54,9 @@ class Audit(unittest.TestCase):
         )
         ops = ("put", "get", "p", "g", "iput", "iget", "put_nbi", "get_nbi")
         extra = {f"shmem_{tn}_{op}" for tn in typenames for op in ops}
-        self.assertEqual(self.text - v13, extra)
         self.assertEqual(len(extra), 128)
+        extra |= {"shmem_init_thread", "shmem_query_thread"}
+        self.assertEqual(self.text - v13, extra)
 
     def test_new_export_without_deleting_its_line_fails(self):
         _, problems = self.run_audit(text=self.text | {"shmem_sync_all"})
@@ -66,7 +67,7 @@ class Audit(unittest.TestCase):
         summary, problems = self.run_audit(missing=self.missing - {"shmem_sync_all"},
                                            text=self.text | {"shmem_sync_all"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("355/901 implemented"), summary)
+        self.assertTrue(summary.startswith("357/901 implemented"), summary)
 
     def test_handle_export(self):
         _, problems = self.run_audit(data={"SHMEM_CTX_DEFAULT"})

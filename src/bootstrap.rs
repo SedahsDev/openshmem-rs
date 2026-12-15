@@ -70,10 +70,11 @@ pub struct PeerConnection<T: Transport> {
 // `HotContext` snapshot, which is why `Sync` is required below); every
 // access to those shared references — all RMA/AMO traffic, and the
 // eventual drop of these handles — runs on the PE's ONE owning thread
-// under the crate's single-thread contract (the externally-serialized
-// SHMEM_THREAD_SINGLE surface; see `crate::init`'s module docs —
-// there is no worker mutex, the contract is the entire serialization
-// story).
+// under the crate's FUNNELED contract (only the init thread may call
+// the library; the worker is still ThreadMode::Single — see
+// `crate::init`'s module docs. There is no worker mutex; the contract
+// is the entire serialization story). This is not SERIALIZED and not
+// MULTIPLE.
 // `ShmemState` declares peers before the heap and transport, so
 // endpoints are destroyed while their backend resources are still
 // alive. No handle is moved or accessed concurrently with another
@@ -85,8 +86,10 @@ unsafe impl<T: Transport> Send for PeerConnection<T> {}
 
 // SAFETY: sharing a `&PeerConnection` across threads is sound under the
 // same invariant that makes the `Send` impl above sound: the crate's
-// API is externally serialized per PE (SHMEM_THREAD_SINGLE semantics —
-// see the module docs in `crate::init`). Nothing dereferences the
+// API is externally serialized on the init thread (SHMEM_THREAD_FUNNELED
+// — other threads may exist, but only that thread may call the library;
+// see the module docs in `crate::init`). The worker is still
+// ThreadMode::Single. Nothing dereferences the
 // shared references concurrently. `Sync` is needed because the
 // `HotContext` snapshot `Arc`-shares the peer table for lock-free
 // hot-path reads.

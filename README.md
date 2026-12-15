@@ -4,11 +4,12 @@ An OpenSHMEM-style PGAS library for Rust, built on the SedahsDev `pmix-rs`,
 `ucx-rs`, `libfabric-rs`, and optional `ucc-rs` bindings, plus an OpenSHMEM
 1.3 C library (`openshmem-c`, see below).
 
-The Rust API is OpenSHMEM-*style*: one job-wide team, no communication
-contexts and no thread-level API. It makes no claim of conformance to any
-OpenSHMEM version. The conformance claim belongs to the C library, and it is
-for OpenSHMEM **1.3**. Teams, contexts, `shmem_init_thread` and the other 1.4+
-features are not provided (see
+The Rust API is OpenSHMEM-*style*: one job-wide team and no communication
+contexts. `init` provides FUNNELED; `init_thread` and `query_thread` report
+that level (`SERIALIZED` and `MULTIPLE` are not provided yet). It makes no
+claim of conformance to any OpenSHMEM version. The conformance claim belongs
+to the C library, and it is for OpenSHMEM **1.3**. Teams, contexts, and the
+other 1.4+ features are not provided (see
 [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md#not-part-of-a-13-claim)).
 
 ## The compile-time transport option: UCX or libfabric

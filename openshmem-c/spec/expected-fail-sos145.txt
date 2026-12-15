@@ -12,8 +12,6 @@
 # Recorded from a run on this tree at np 2 3 4 (see the PR). Every failure
 # below is a link failure: the test uses a 1.4 name this library does not
 # export yet. The slice numbers are the phase-7 slices that add those names.
-# query_thread is the funneled build (-DENABLE_THREADS): the missing
-# shmem_init_thread is the symbol the plain target does not call.
 
 atomic_bitwise link slice 08: shmem_{int32,int64,uint,uint32,uint64,ulong,ulonglong}_atomic_{and,or,xor} and _atomic_fetch_{and,or,xor}
 atomic_inc link slice 07: shmem_int_atomic_inc
@@ -37,7 +35,6 @@ many-ctx link slices 11, 18 and 20: shmem_ctx_create, SHMEM_CTX_DEFAULT, shmem_c
 micro_unit_shmem link slice 07: shmem_int_atomic_{add,compare_swap,fetch_add,fetch_inc,inc,swap}
 ns link slice 07: shmem_long_atomic_swap
 put_nbi link slice 07: shmem_int_atomic_inc
-query_thread link slice 13: shmem_init_thread and shmem_query_thread (built with -DENABLE_THREADS, SOS query_thread_funneled)
 repeated_syncs link slice 11: shmem_sync and shmem_sync_all
 set_fetch link slice 07: shmem_{int,long,longlong,float,double}_atomic_{set,fetch}
 set_lock link slice 07: shmem_int_atomic_add

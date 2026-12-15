@@ -31,9 +31,14 @@
 //!
 //! ## Threading
 //!
-//! OpenSHMEM 1.3 has no thread-support API; the core's
-//! SHMEM_THREAD_SINGLE contract applies unchanged — every call on one
-//! thread per PE.
+//! `shmem_init` provides `SHMEM_THREAD_FUNNELED` (decision D1): other
+//! threads may exist, but only the thread that called `shmem_init` or
+//! `shmem_init_thread` may call the library. The worker is still
+//! single-threaded; a library call from another thread is undefined
+//! behavior. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` and
+//! `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` return 0 and provide
+//! `SHMEM_THREAD_FUNNELED` until later slices raise the level.
+//! `shmem_query_thread` reports exactly the level that was provided.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Once;
@@ -173,6 +178,13 @@ pub extern "C" fn shmem_init() {
         Ok(()) | Err(Error::AlreadyInitialized) => {}
         Err(error) => fatal("shmem_init", error),
     }
+    register_implicit_finalize();
+}
+
+/// Register the implicit `shmem_finalize` at program exit. Both
+/// `shmem_init` and a successful `shmem_init_thread` do this; `Once`
+/// makes a second call a no-op.
+fn register_implicit_finalize() {
     ATEXIT.call_once(|| {
         // SAFETY: `atexit` is the C library routine with exactly this
         // signature; the handler is a plain `extern "C" fn` with no
@@ -181,6 +193,74 @@ pub extern "C" fn shmem_init() {
             eprintln!("openshmem: shmem_init: could not register the implicit shmem_finalize");
         }
     });
+}
+
+/// `int shmem_init_thread(int requested, int *provided)`.
+///
+/// Initializes like [`shmem_init`] and writes the level actually
+/// provided. 0 on success, including when the provided level is lower
+/// than requested (this build provides `SINGLE` or `FUNNELED` only;
+/// `SERIALIZED` and `MULTIPLE` provide `FUNNELED`). Nonzero is a real
+/// init failure or a `requested`/`provided` the spec does not allow;
+/// the library is left uninitialized and `*provided` is not written.
+/// A second init is the current `AlreadyInitialized` no-op: return 0
+/// and write the level the first init provided.
+///
+/// # Safety
+///
+/// `provided` must be NULL or valid for one `int` write. NULL returns
+/// nonzero and does not initialize. A non-NULL pointer is written only
+/// on success.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_init_thread(requested: c_int, provided: *mut c_int) -> c_int {
+    if provided.is_null() {
+        return 1;
+    }
+    let Some(requested) = shmem::thread::ThreadLevel::from_raw(requested) else {
+        return 1;
+    };
+    match shmem::init::init_thread(requested) {
+        Ok(level) => {
+            // SAFETY: `provided` is non-null. The caller owns the `int`.
+            unsafe { *provided = level.as_raw() };
+            register_implicit_finalize();
+            0
+        }
+        Err(Error::AlreadyInitialized) => match shmem::init::query_thread() {
+            Ok(level) => {
+                // SAFETY: as above. The no-op reports the level the first
+                // init provided, not the level this call requested.
+                unsafe { *provided = level.as_raw() };
+                0
+            }
+            Err(_) => 1,
+        },
+        Err(_) => 1,
+    }
+}
+
+/// `void shmem_query_thread(int *provided)`.
+///
+/// Writes the level the last successful init provided. After
+/// `shmem_init` that is `SHMEM_THREAD_FUNNELED`. After `shmem_init_thread`
+/// it is the value that call wrote to `*provided`.
+///
+/// # Safety
+///
+/// `provided` must be NULL or valid for one `int` write. NULL is a
+/// fatal usage error (the routine has no return code). A non-NULL
+/// pointer is written only when the library is initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shmem_query_thread(provided: *mut c_int) {
+    if provided.is_null() {
+        fatal(
+            "shmem_query_thread",
+            Error::Usage("provided pointer is NULL"),
+        );
+    }
+    let level = check("shmem_query_thread", shmem::init::query_thread());
+    // SAFETY: `provided` is non-null. The caller owns the `int`.
+    unsafe { *provided = level.as_raw() };
 }
 
 /// `void start_pes(int npes)` — deprecated since 1.2. `npes` is ignored,

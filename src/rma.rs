@@ -1101,7 +1101,15 @@ fn in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> bool
 /// takes the source by value, so the borrowed slice is copied for the
 /// duration; libfabric posts `fi_write` and waits the per-op
 /// completion).
+///
+/// Lock cost: zero. This no-ctx path does not load the thread level,
+/// does not take a lock, and does not look up the context registry.
+/// One `Acquire` load of the hot snapshot, then the existing transport
+/// call. `shmem_init` (FUNNELED) must not grow a lock, an atomic RMW,
+/// or a thread here.
 pub fn putmem(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<()> {
+    // No-ctx hot path (D1): do not load the thread level, do not take a
+    // lock, do not consult the context registry. One snapshot load.
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
         hot.transport.put_blocking(&peer.ep, bytes, target)
@@ -1892,9 +1900,12 @@ pub fn fence() -> Result<()> {
 /// resolved from the snapshot's dense peer table.
 ///
 /// Lock cost: zero in the default build — one lock-free snapshot read;
-/// the backend's own wait drives its progress mechanism. With the
+/// the no-ctx path does not load the thread level (FUNNELED, stored off
+/// this path) and does not consult the context registry. The backend's
+/// own wait drives its progress mechanism. With the
 /// `progress-thread` feature the backend's flush holds the `MtWorker`
-/// mutex for the whole wait.
+/// mutex for the whole wait. That feature does not change the level
+/// `shmem_init` advertises (still FUNNELED).
 pub fn quiet() -> Result<()> {
     crate::init::with_hot(|hot| {
         let endpoints: Vec<&<Backend as Transport>::Ep> =

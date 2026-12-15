@@ -9,14 +9,19 @@
 //!
 //! ## Provider
 //!
-//! The provider is `tcp;ofi_rxm` by default, selected by setting
-//! `FI_PROVIDER` before `fi_getinfo` **only when the environment does
-//! not already carry a selection** — `FI_PROVIDER=tcp`, `FI_PROVIDER=shm`
-//! and any other value a deployment chooses win over the default (the
-//! standard libfabric environment override). The backend's probed
-//! contract (`mr_mode 0` offset addressing, `requested_key` honored,
-//! the atomic validity matrix) is the 1.22.0 `tcp;ofi_rxm` one; other
-//! providers fail loudly at the asserts instead of misaddressing.
+//! The provider is `tcp;ofi_rxm` by default. When `FI_PROVIDER` is unset,
+//! that name is passed on the `fi_getinfo` hints ([`Hints::provider`]).
+//! The library does not modify the process environment: under
+//! `SHMEM_THREAD_FUNNELED` other threads may already exist during init
+//! and may call `getenv`, so `setenv` is unsound. An explicit
+//! `FI_PROVIDER` (`tcp`, `shm`, any other deployment value) is left
+//! alone and filters `fi_getinfo` itself, so it wins over the default
+//! (libfabric applies that variable on top of a hinted provider name;
+//! setting both can empty the intersection or narrow a user list). The
+//! backend's probed contract (`mr_mode 0` offset addressing,
+//! `requested_key` honored, the atomic validity matrix) is the 1.22.0
+//! `tcp;ofi_rxm` one; other providers fail loudly at the asserts instead
+//! of misaddressing.
 //!
 //! ## Addressing model
 //!
@@ -166,7 +171,8 @@
 //! No UCX worker concept is faked. The transport is `!Send + !Sync`
 //! (pinned by compile_fail doctests): every libfabric-rs handle it embeds
 //! is master-thread-only by the binding's own discipline, and the
-//! `SHMEM_THREAD_SINGLE` contract of this crate is the entire
+//! `SHMEM_THREAD_FUNNELED` contract of this crate (`shmem_init` provides
+//! FUNNELED; only the init thread may call the library) is the entire
 //! serialization story for the crate's own state.
 //!
 //! **No crate lock in the `progress-thread` build.** Unlike UCX (where the
@@ -218,7 +224,7 @@ const FI_EAVAIL: i32 = 259;
 const FI_EAGAIN: i32 = 11;
 
 /// The default provider selected when the environment carries no
-/// `FI_PROVIDER` (see the module docs).
+/// `FI_PROVIDER` (passed on the `fi_getinfo` hints; see the module docs).
 const DEFAULT_PROVIDER: &str = "tcp;ofi_rxm";
 
 /// The memory-region key every PE registers its symmetric heap with.
@@ -481,13 +487,35 @@ struct Negotiated {
     quiet: QuietMode,
 }
 
+/// Provider name for the `fi_getinfo` hints, or `None` when `FI_PROVIDER`
+/// is already set.
+///
+/// An explicit `FI_PROVIDER` filters provider registration and is the
+/// only selection: libfabric applies it on top of `hints.prov_name`, so
+/// setting both can empty the intersection or narrow a user list. When
+/// it is unset, the probed default goes on the hints. This never calls
+/// `setenv`. `SHMEM_THREAD_FUNNELED` allows other threads during init,
+/// and those threads may call `getenv`.
+fn default_provider_hint() -> Option<&'static str> {
+    if std::env::var_os("FI_PROVIDER").is_none() {
+        Some(DEFAULT_PROVIDER)
+    } else {
+        None
+    }
+}
+
 /// The fi_getinfo negotiation (module docs, *Remote completion*): the
-/// base hints (caps; `FI_THREAD_SAFE` in the progress-thread build;
-/// `FI_PROGRESS_AUTO` under `auto`), then the DC query, then the
-/// read-fence query, else an error naming the provider and both grants.
+/// base hints (caps; the default provider when `FI_PROVIDER` is unset;
+/// `FI_THREAD_SAFE` in the progress-thread build; `FI_PROGRESS_AUTO`
+/// under `auto`), then the DC query, then the read-fence query, else an
+/// error naming the provider and both grants.
 fn negotiate(config: &FiConfig) -> Result<Negotiated> {
+    let provider_hint = default_provider_hint();
     let base = |progress: DataProgress| {
         let mut hints = Hints::new().caps(CAPS);
+        if let Some(name) = provider_hint {
+            hints = hints.provider(name);
+        }
         if config.thread_safe {
             hints = hints.threading(Threading::Safe);
         }
@@ -807,9 +835,9 @@ impl HeapSegment for FiHeap {
 ///
 /// This type is `!Send + !Sync` (see the compile_fail doctests): every
 /// libfabric-rs handle it embeds is master-thread-only by the
-/// binding's own pins, and the crate's `SHMEM_THREAD_SINGLE` contract —
-/// all interaction on ONE thread per PE, externally serialized by the
-/// caller — is the entire serialization story. Concurrent access from
+/// binding's own pins, and the crate's `SHMEM_THREAD_FUNNELED` contract —
+/// only the init thread may call the library, the worker-equivalent
+/// handles stay master-thread-only — is the entire serialization story. Concurrent access from
 /// another thread is undefined behavior.
 ///
 /// ```compile_fail
@@ -930,7 +958,8 @@ struct HeapRecord {
 // needed. The `STATE` static's bounds (`OnceLock<Mutex<Option<ShmemState>>>`)
 // do not consult this type's fields (`ShmemState: Send` in `crate::init`
 // is unconditional, like the UCX backend), and every use happens on the
-// PE's single thread under the SHMEM_THREAD_SINGLE contract. An
+// PE's init thread under the SHMEM_THREAD_FUNNELED contract (only that
+// thread may call the library). An
 // `unsafe impl` would let safe code move master-thread-only libfabric
 // handles to another thread — the exact hole this crate pins shut on
 // `UcxTransport`, re-opened for no bound that exists.
@@ -958,9 +987,11 @@ impl WorkerProgress for FiWorker {
 
 impl FiTransport {
     /// Bring up the endpoint stack for `config`: provider selection (the
-    /// env-overridable `tcp;ofi_rxm` default), the caps-hinted
-    /// `fi_getinfo` (hintless `tcp;ofi_rxm` records do not advertise
-    /// `FI_ATOMICS` — the hinted query does, probed on 1.22.0), then
+    /// env-overridable `tcp;ofi_rxm` default, passed on the hints when
+    /// `FI_PROVIDER` is unset — the variable itself is never written),
+    /// the caps-hinted `fi_getinfo` (hintless `tcp;ofi_rxm` records do
+    /// not advertise `FI_ATOMICS` — the hinted query does, probed on
+    /// 1.22.0), then
     /// fabric → domain → AV (`FI_AV_MAP`) → TX/RX CQs → TX/RX counters
     /// → `fi_endpoint` + binds + enable (libfabric-rs's
     /// `endpoint_cntr_with` performs the mandatory bind-before-enable
@@ -969,18 +1000,10 @@ impl FiTransport {
     /// later, at [`Transport::register_heap`] (the self-test needs the
     /// heap).
     pub(crate) fn with_config(estimated_num_eps: usize, config: FiConfig) -> Result<Self> {
-        // The default provider selection: standard libfabric
-        // environment override semantics — an explicit FI_PROVIDER
-        // always wins; only an unset one gets the probed default.
-        if std::env::var_os("FI_PROVIDER").is_none() {
-            // SAFETY: this runs during `init`, before any user
-            // thread exists under the crate's SHMEM_THREAD_SINGLE
-            // contract (all library interaction is on ONE thread per
-            // PE, externally serialized by the caller); no concurrent
-            // getenv can race this set.
-            unsafe { std::env::set_var("FI_PROVIDER", DEFAULT_PROVIDER) };
-        }
-
+        // Provider selection is on the fi_getinfo hints inside
+        // `negotiate` (default_provider_hint). Never setenv: FUNNELED
+        // allows other threads during init, and those may call getenv.
+        // An explicit FI_PROVIDER is not also hinted, so it wins.
         let Negotiated { list, quiet } = negotiate(&config)?;
         let info = list.first();
         let provider = info.provider().to_owned();
@@ -1060,7 +1083,7 @@ impl FiTransport {
         // The extended borrows can therefore never outlive their
         // referents, exactly the justification the domain transmute
         // above carries; all uses are on the PE's single owning thread
-        // under the SHMEM_THREAD_SINGLE contract.
+        // under the SHMEM_THREAD_FUNNELED contract.
         let ep: Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static> =
             unsafe { std::mem::transmute(ep) };
         let name = ep.getname().map_err(Error::from)?;
@@ -3481,10 +3504,13 @@ mod tests {
     /// `FI_PROGRESS_AUTO` but never progresses without calls, so its
     /// loopback write cannot land inside the window. Plain `tcp` must be
     /// probed in a FRESH process: libfabric reads `FI_PROVIDER` once, at
-    /// its first `fi_getinfo`, and every `FiTransport` in this test
-    /// process sets it to `tcp;ofi_rxm` (which filters plain `tcp` out).
-    /// So this test re-runs the test binary on [`plain_tcp_window_child`]
-    /// alone, with `FI_PROVIDER` removed, and checks its verdict.
+    /// its first `fi_getinfo`, and registers only the providers that
+    /// variable names. A parent (or the user's environment) that exported
+    /// `FI_PROVIDER=tcp;ofi_rxm` filters plain `tcp` out for the rest of
+    /// the process. `FiTransport` does not set the variable; the child
+    /// still removes it so the probe does not inherit a user filter.
+    /// This test re-runs the test binary on [`plain_tcp_window_child`]
+    /// alone and checks its verdict.
     #[test]
     fn self_test_window_fails_on_plain_tcps_granted_auto() {
         let exe = std::env::current_exe().expect("test binary path");
@@ -3537,6 +3563,120 @@ mod tests {
         let manual = raw_self_test_window(DEFAULT_PROVIDER, Progress::Manual)
             .expect("rxm grants FI_PROGRESS_MANUAL");
         assert_eq!(manual, None, "rxm MANUAL landed without calls");
+    }
+
+    /// The default provider must be selected without mutating the process
+    /// environment. FUNNELED allows other threads during init; those may
+    /// call `getenv`, so `setenv("FI_PROVIDER")` is unsound. A child with
+    /// the variable removed builds a transport, still negotiates
+    /// `tcp;ofi_rxm`, and leaves the variable unset. Restoring the
+    /// `set_var` fails the unset check.
+    #[test]
+    fn default_provider_does_not_set_fi_provider() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "transport::libfabric::tests::default_provider_env_child",
+            ])
+            .env_remove("FI_PROVIDER")
+            .env(DEFAULT_PROVIDER_ENV, "1")
+            .output()
+            .expect("spawn the default-provider child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && stdout.contains(&format!(
+                    "default-provider-env: unset provider={DEFAULT_PROVIDER}"
+                )),
+            "default-provider child failed or did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    const DEFAULT_PROVIDER_ENV: &str = "OPENSHMEM_RS_TEST_DEFAULT_PROVIDER_ENV";
+
+    #[test]
+    #[ignore = "spawned in a fresh process by default_provider_does_not_set_fi_provider"]
+    fn default_provider_env_child() {
+        if std::env::var_os(DEFAULT_PROVIDER_ENV).is_none() {
+            return;
+        }
+        assert!(
+            std::env::var_os("FI_PROVIDER").is_none(),
+            "the child must start with FI_PROVIDER unset"
+        );
+        let lb = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 4096)
+            .expect("loopback on the default provider");
+        assert_eq!(lb.transport.provider(), DEFAULT_PROVIDER);
+        assert!(
+            std::env::var_os("FI_PROVIDER").is_none(),
+            "init set FI_PROVIDER; the default must be a fi_getinfo hint, not setenv"
+        );
+        println!(
+            "default-provider-env: unset provider={}",
+            lb.transport.provider()
+        );
+    }
+
+    /// An explicit `FI_PROVIDER` must still win, and must not be rewritten.
+    /// `sockets` has no RMA+atomics record here, so init fails — the same
+    /// outcome as leaving the variable to filter `fi_getinfo`. A mutant
+    /// that ignores the variable and hints `tcp;ofi_rxm` anyway succeeds
+    /// on that provider and fails this test. A mutant that `set_var`s the
+    /// default over the user's value fails the env check.
+    #[test]
+    fn explicit_fi_provider_is_not_overwritten() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "transport::libfabric::tests::explicit_fi_provider_child",
+            ])
+            .env("FI_PROVIDER", "sockets")
+            .env(EXPLICIT_PROVIDER_ENV, "1")
+            .output()
+            .expect("spawn the explicit-provider child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("explicit-fi-provider: not overwritten"),
+            "explicit-provider child failed or did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    const EXPLICIT_PROVIDER_ENV: &str = "OPENSHMEM_RS_TEST_EXPLICIT_FI_PROVIDER";
+
+    #[test]
+    #[ignore = "spawned in a fresh process by explicit_fi_provider_is_not_overwritten"]
+    fn explicit_fi_provider_child() {
+        if std::env::var_os(EXPLICIT_PROVIDER_ENV).is_none() {
+            return;
+        }
+        assert_eq!(
+            std::env::var("FI_PROVIDER").ok().as_deref(),
+            Some("sockets"),
+            "the child must start with the user's FI_PROVIDER"
+        );
+        if let Ok(lb) = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 4096) {
+            assert_ne!(
+                lb.transport.provider(),
+                DEFAULT_PROVIDER,
+                "FI_PROVIDER=sockets must not be replaced by the default provider"
+            );
+        }
+        assert_eq!(
+            std::env::var("FI_PROVIDER").ok().as_deref(),
+            Some("sockets"),
+            "init rewrote FI_PROVIDER"
+        );
+        println!("explicit-fi-provider: not overwritten");
     }
 
     /// The `progress-thread` build on libfabric: with the thread running

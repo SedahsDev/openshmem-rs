@@ -14,6 +14,8 @@
 #   * zero teardown noise lines (endpoint close failed / Connection reset /
 #     exited improperly / endpoint close drain timed out) — the
 #     openshmem-dvm-gates criterion.
+#   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
+#     multiple, bad), at every np. CI only links tests-c; this is the DVM run.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -62,6 +64,35 @@ for np in "${nps[@]}"; do
         fi
         [ "$verdict" = PASS ] || fail=1
         printf '%-4s np%-2s %-20s rc=%-3s noise=%-3s waiting=%s  (%s)\n' "$verdict" "$np" "$name" "$rc" "$noise" "${waiting:-0}" "$log"
+    done
+done
+
+# query_thread.c (#140): one process per mode (PMIx cannot re-init). Each
+# PE prints "query_thread <mode> provided=<level>" and exits 0. The bad
+# mode's follow-up is init_thread(SINGLE), so a secret FUNNELED init fails
+# inside the binary (rc != 0), not only in this grep.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
+    "$here/tests-c/query_thread.c"; then
+    echo "BUILD FAIL query_thread"
+    exit 1
+fi
+qt_modes=(init single funneled serialized multiple bad)
+for np in "${nps[@]}"; do
+    for mode in "${qt_modes[@]}"; do
+        name="query_thread/$mode"
+        log="$out/query_thread.$mode.np$np.log"
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" \
+            > "$log" 2>&1 < /dev/null
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+        got=$(grep -c "query_thread $mode provided=" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
 done
 exit "$fail"

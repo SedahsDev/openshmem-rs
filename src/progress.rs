@@ -71,8 +71,9 @@
 //!   (as is the domain it lives on), which is what makes the handle
 //!   `'static` for `std::thread::spawn`.
 //!
-//! The application-facing contract (SHMEM_THREAD_SINGLE: one application
-//! thread per PE) is unchanged.
+//! The application-facing contract (SHMEM_THREAD_FUNNELED: only the init
+//! thread calls the library; this progress thread is internal and does
+//! not raise the advertised level) is unchanged.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

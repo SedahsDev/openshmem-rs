@@ -52,13 +52,15 @@
 //!
 //! ## Threading contract (the consumer's)
 //!
-//! Every backend runs under the crate's `SHMEM_THREAD_SINGLE` semantics:
-//! all interaction — startup, posts, gets, quiet/quiet_pe, held-request
-//! `test`/`wait`/drop, `finalize` — happens on ONE thread per PE,
-//! externally serialized by the caller. The trait itself adds no
+//! Every backend runs under the crate's `SHMEM_THREAD_FUNNELED` contract
+//! (`shmem_init` provides FUNNELED): other threads may exist, but all
+//! interaction — startup, posts, gets, quiet/quiet_pe, held-request
+//! `test`/`wait`/drop, `finalize` — happens on the init thread. The
+//! worker is still `ThreadMode::Single`. The trait itself adds no
 //! synchronization and promises none; the concrete types carry the
 //! `!Send`/`!Sync` pins (see `ucx::UcxTransport` and
-//! `libfabric::FiTransport`) and the soundness audits.
+//! `libfabric::FiTransport`) and the soundness audits. This is not
+//! SERIALIZED and not MULTIPLE.
 //!
 //! ## Worker/progress mapping
 //!
@@ -346,13 +348,14 @@ pub(crate) trait Transport: private::Sealed {
     /// Run `operation` against the backend's progress handle — **no
     /// lock**.
     ///
-    /// Sound only under the crate's single-thread contract (the consumer's
-    /// externally-serialized `SHMEM_THREAD_SINGLE` surface; see the
-    /// module docs): calling it from any thread other than the PE's owning
-    /// thread is undefined behavior. The concrete type documents what its
-    /// handle is (UCX: a lock-free `StWorker` around a `ThreadMode::Single`
-    /// worker; libfabric: the endpoint's CQ progress surface — there is
-    /// no worker object to hand out).
+    /// Sound only under the crate's FUNNELED contract (only the init
+    /// thread may call the library; the worker is still
+    /// `ThreadMode::Single` — see the module docs): calling it from any
+    /// other thread is undefined behavior. The concrete type documents
+    /// what its handle is (UCX: a lock-free `StWorker` around a
+    /// `ThreadMode::Single` worker; libfabric: the endpoint's CQ progress
+    /// surface — there is no worker object to hand out). The no-ctx path
+    /// does not load the thread level.
     // Dead in the non-test libfabric build, as `WorkerProgress`
     // above (the ucx-only collectives progress loop is the consumer).
     #[allow(dead_code)]

@@ -82,7 +82,9 @@ mod locked {
     /// wrapper is deliberately `!Send + !Sync` (the `PhantomData<*const
     /// ()>` marker) so that turning the feature on does NOT change the
     /// auto traits of `UcxTransport` or the nb request handles: the
-    /// application-facing contract stays SHMEM_THREAD_SINGLE. The only
+    /// application-facing contract stays SHMEM_THREAD_FUNNELED (only the
+    /// init thread calls the library; the progress thread is internal and
+    /// does not raise the advertised level). The only
     /// cross-thread handle is the one [`Self::progress_handle`] gives the
     /// crate's own progress thread.
     #[derive(Debug, Clone)]
@@ -128,16 +130,18 @@ mod locked {
 /// The worker is created and wrapped as a ucx-rs `StWorker`: UCX granted
 /// `ThreadMode::Single`, so the worker has NO internal locking and the
 /// binding adds none — [`Transport::with_worker`] is a plain reference
-/// handout, zero locks per call. Soundness rests entirely on SHMEM's
-/// `SHMEM_THREAD_SINGLE` semantics: **every** interaction with this
-/// transport — posts, gets, quiet/quiet_pe, held-request `test`/`wait`/drop,
-/// `finalize`, and collectives progress — happens on ONE thread per PE,
-/// externally serialized by the caller. Concurrent access from another
-/// thread is undefined behavior. The #45-review invariant that held
-/// `PutmemRequest`/`GetmemRequest` may be tested/dropped from another
-/// thread (licensed by the `Serialized`-mode worker mutex) is SUPERSEDED:
-/// under Single mode there is no mutex, and cross-thread request access is
-/// UB.
+/// handout, zero locks per call. Soundness rests entirely on the
+/// FUNNELED contract `shmem_init` provides: **every** interaction with
+/// this transport — posts, gets, quiet/quiet_pe, held-request
+/// `test`/`wait`/drop, `finalize`, and collectives progress — happens
+/// on the init thread. Other threads may exist and must not call the
+/// library. The worker is still `ThreadMode::Single` (slice 14 selects
+/// Serialized when asked). Concurrent access from another thread is
+/// undefined behavior. This is not SERIALIZED and not MULTIPLE. The
+/// #45-review invariant that held `PutmemRequest`/`GetmemRequest` may
+/// be tested/dropped from another thread (licensed by the
+/// `Serialized`-mode worker mutex) is SUPERSEDED: under Single mode
+/// there is no mutex, and cross-thread request access is UB.
 ///
 /// ## Under the opt-in `progress-thread` feature (#61)
 ///
@@ -208,8 +212,9 @@ pub struct UcxTransport {
 // `STATE` static publish through `AtomicPtr`/`OnceLock` whose own
 // bounds do not consult this type's fields (the `ShmemState: Send`
 // assertion in `crate::init` is unconditional), and every use happens
-// on the PE's single thread under the crate's SHMEM_THREAD_SINGLE
-// contract. Held nb requests (`PutmemRequest`/`GetmemRequest`) embed
+// on the PE's init thread under the crate's SHMEM_THREAD_FUNNELED
+// contract (only that thread may call the library; the worker is still
+// ThreadMode::Single). Held nb requests (`PutmemRequest`/`GetmemRequest`) embed
 // the `StWorker` clone directly and correctly stay `!Send`.
 
 // Sealing: the UCX arm of the compile-time transport option. Closing the

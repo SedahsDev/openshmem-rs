@@ -6,7 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **libfabric default provider no longer calls `setenv` (#140 gate).**
+  When `FI_PROVIDER` is unset, `tcp;ofi_rxm` is passed on the `fi_getinfo`
+  hints. The process environment is not modified: `SHMEM_THREAD_FUNNELED`
+  allows other threads during init, and those threads may call `getenv`.
+  An explicit `FI_PROVIDER` is not also hinted, so it still wins.
+
 ### Added
+
+- **`shmem_init_thread` / `shmem_query_thread` and the default context
+  (#140, slice 13 of #126).** `shmem_init` provides `SHMEM_THREAD_FUNNELED`
+  (decision D1) and still creates today's worker. `shmem_init_thread`
+  provides `SINGLE` or `FUNNELED` as requested. `SERIALIZED` and
+  `MULTIPLE` return 0 and provide `FUNNELED` — the honest lower level
+  this build actually provides — until slices 14/15 and 25/26 raise it.
+  `shmem_query_thread` reports exactly that level. The level is an
+  `AtomicI32` off the hot path; the no-ctx put/get path does not load
+  it, does not take a lock, and does not look up the context registry.
+  A Rust context registry holds exactly one context, the default, whose
+  resources are the existing transport (not a second worker, not a new
+  leak). `ctx_create` returns a recoverable error until slices 16/17.
+  `shmem_ctx_create` and `SHMEM_CTX_DEFAULT` are not exported. Version
+  macros stay 1/3. `WORKER_THREAD_MODE` is unchanged.
 
 - **Extended non-ctx RMA type table (#132, slice 06 of #126).**
   `shmem_<TYPENAME>_{put,get,p,g,iput,iget,put_nbi,get_nbi}` for the sixteen
@@ -86,7 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `spec/sos145-scope.txt` from the cached v1.4.5 tarball (82 of 118 unit
   files). Other classes are sha-verified and not built. The v1.3.5 `unit`
   suite is unchanged, and its expected-fail list is not used. Tests that
-  do not link yet are in `spec/expected-fail-sos145.txt` (32 link entries);
+  do not link yet are in `spec/expected-fail-sos145.txt` (31 link entries; 32 before #140);
   a stale line fails the run. The compile line passes
   `-DSHMEM_NO_DEPRECATION_WARNINGS`, and `query_thread.c` is built with
   `-DENABLE_THREADS` (SOS's `query_thread_funneled` target; the plain
