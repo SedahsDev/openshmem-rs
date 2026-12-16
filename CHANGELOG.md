@@ -23,6 +23,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **libfabric communication contexts, Rust side (#144, slice 17 of
+  #126).** The context methods #143 added to the transport trait are
+  implemented for libfabric. Each context is one more endpoint on the
+  process domain, opened from the same negotiated `fi_info` record, with
+  its own CQs, TX/RX counters, posted count and read-fence tables. The
+  domain, the heap and data-segment MRs, and the address vector are
+  shared. A context reaches each peer at the `fi_addr_t` of init's one
+  `fi_av_insert`, and rxm connects it lazily to the peer's default
+  endpoint. The peer needs no record of the new endpoint, so there is no
+  exchange or collective at create. Context quiet and fence wait only on
+  that context's own posted count. Under
+  `OPENSHMEM_RS_FI_QUIET=read-fence` they fence only that context's
+  dirty peers, on its own endpoint. `FI_DELIVERY_COMPLETE`, the
+  read-fence choice and the init-time error rule are unchanged per
+  endpoint. Every context wait also drains the default endpoint's CQs,
+  because incoming traffic lands there. The progress thread stays on the
+  default endpoint (the `SMA_DEBUG` line now says "progress thread
+  started on the default context only"). The option mapping is the same
+  as UCX's, and no lock is added. The address vector is now leaked for
+  the process lifetime like the domain (an AV with bound endpoints
+  cannot close). `Error::CtxUnsupported` is gone. The default no-ctx
+  path posts and waits as before, through the default lane.
 - **UCX communication contexts, Rust side (#143, slice 16 of #126).**
   `crate::ctx` creates and destroys non-default contexts
   (§shmem_ctx_create, §shmem_ctx_destroy); `crate::rma::ctx_*` issue
@@ -42,9 +64,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refused. `finalize` destroys every remaining context.
   `rma::quiet`/`fence` and the barriers still touch only the default
   context, and the no-ctx path is unchanged. The transport trait gains
-  the context methods. libfabric's `ctx_create` returns
-  `Error::CtxUnsupported` until slice 17. There are no C symbols yet
-  (slice 18).
+  the context methods; libfabric implements them in #144. A posted
+  (non-fetching) AMO on a UCX context is locally blocking: it is the
+  request-based AMO, driven to local completion with the default worker
+  progressed each round, not `ucp_atomic_post` (whose inner wait
+  progresses only the context worker). The default context's posted AMO
+  is unchanged. There are no C symbols yet (slice 18).
 - **Libfabric thread level follows the request (#142, slice 15 of #126),
   on the same provided-level path as UCX.** `init_thread(SERIALIZED)`
   hints `FI_THREAD_DOMAIN` and provides `SERIALIZED` when the grant is
@@ -824,6 +849,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the gated paths guarantee it architecturally; 0 tears observed on
   Beast). New examples `wait_pingpong.c` (6 operators x 4 types + untyped)
   and `wait_serves_peers.c`, and the `tests-c/wait_tear_probe.c` probe.
+
+### Removed
+
+- **The slice-13 context placeholders in `openshmem::thread` (#144).**
+  `thread::ctx_create` (which always returned `Usage`), `thread::CtxHandle`
+  and the default-only `thread::CtxRegistry` are gone; `crate::ctx` (#143)
+  is the context API, and its C symbols come in slice 18. Nothing in the
+  crate or the C shim called them.
 
 ### Changed
 

@@ -18,18 +18,14 @@
 //! are chosen in `src/transport/{ucx,libfabric}.rs`, not here. The
 //! no-ctx path does not load the level.
 //!
-//! The context registry holds exactly one context, the default, whose
-//! resources are the process transport already owned by `ShmemState`.
-//! It is not a second worker and it is not leaked: it drops with
-//! `ShmemState` at finalize. The existing `HotContext` leak is unchanged.
-//! [`ctx_create`] returns a recoverable error until slices 16 and 17.
-//! `shmem_ctx_create` and `SHMEM_CTX_DEFAULT` are not exported here.
+//! Communication contexts live in `crate::ctx` (the default context is
+//! the process transport the hot snapshot publishes; non-default
+//! contexts are in that module's registry). This module only decides
+//! and records the level their worker or endpoint mode is read from.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::error::{Error, Result};
-use crate::transport::Backend;
 
 /// `SHMEM_THREAD_*` in spec order.
 ///
@@ -140,71 +136,6 @@ pub(crate) fn load_provided() -> Result<ThreadLevel> {
     }
 }
 
-/// Opaque handle. Index 0, generation 1 is the default context.
-///
-/// A generation lets a later slice reject a destroyed handle. This
-/// slice never hands a handle out: [`ctx_create`] fails, and
-/// `SHMEM_CTX_DEFAULT` is not defined here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CtxHandle {
-    index: u32,
-    generation: u32,
-}
-
-/// The process's contexts. Exactly one, the default, until slices 16/17.
-///
-/// Lives in `ShmemState` and drops with it. It does not join the
-/// `HotContext` leak. The no-ctx path does not look it up.
-pub(crate) struct CtxRegistry {
-    /// How many contexts this slice's registry can hold. Slices 16/17
-    /// replace the single slot; they must not leak the extras.
-    default: DefaultContext,
-}
-
-struct DefaultContext {
-    generation: u32,
-    /// The process transport. Same allocation `ShmemState` and the hot
-    /// snapshot hold — not a second worker.
-    transport: Arc<Backend>,
-}
-
-impl CtxRegistry {
-    /// This slice holds exactly one context.
-    pub(crate) const LEN: usize = 1;
-
-    #[allow(clippy::arc_with_non_send_sync)]
-    pub(crate) fn with_default(transport: Arc<Backend>) -> Self {
-        Self {
-            default: DefaultContext {
-                generation: 1,
-                transport,
-            },
-        }
-    }
-
-    /// The default context's resources are `transport` (pointer identity,
-    /// not a clone of the worker).
-    pub(crate) fn shares_transport(&self, transport: &Arc<Backend>) -> bool {
-        Arc::ptr_eq(&self.default.transport, transport) && self.default.generation == 1
-    }
-}
-
-/// Create a communication context.
-///
-/// Not implemented until slices 16 and 17. The error is recoverable:
-/// the library is left as it was, the call may be retried, and this
-/// function does not abort. Slice 18's C shim must map the error to a
-/// nonzero `shmem_ctx_create` return and must not take the fatal path
-/// (v1.4 `shmem_ctx_create.tex`: a failed create is not an error).
-/// Unknown option bits fail the same way; a later slice must not ignore
-/// a bit it does not recognize.
-pub fn ctx_create(options: i64) -> Result<CtxHandle> {
-    let _ = options;
-    Err(Error::Usage(
-        "shmem_ctx_create is not implemented; slices 16 and 17 add contexts (the library is unchanged)",
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,20 +179,12 @@ mod tests {
             assert_eq!(Serialized.granted(ceiling), Serialized, "{ceiling:?}");
             assert_eq!(Multiple.granted(ceiling), Serialized, "{ceiling:?}");
         }
-        assert_eq!(CtxRegistry::LEN, 1);
     }
 
     #[test]
-    fn ctx_create_is_recoverable_and_does_not_init() {
-        for options in [0, 1, 2, 4, 0x100] {
-            let error = ctx_create(options).unwrap_err();
-            assert!(
-                matches!(error, Error::Usage(_)),
-                "options {options}: {error:?}"
-            );
-            assert!(!error.is_communication_failure());
-        }
+    fn provided_is_unset_before_init() {
         assert!(!crate::init::is_initialized());
         assert_eq!(PROVIDED.load(Ordering::Acquire), UNSET);
+        assert!(matches!(load_provided(), Err(Error::Internal(_))));
     }
 }

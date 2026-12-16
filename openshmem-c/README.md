@@ -793,8 +793,8 @@ of these configurations:
 The libfabric configurations first run an `init_mode` suite:
 `examples/hello.c` with `SMA_DEBUG=1` at the same nps, where every PE's init
 lines must show the configuration's progress and quiet mode (C3: manual
-data progress + "progress thread started"; C4: auto data progress +
-"FI_PROGRESS_AUTO verified"; N2: manual, neither; all:
+data progress + "progress thread started on the default context only"; C4:
+auto data progress + "FI_PROGRESS_AUTO verified"; N2: manual, neither; all:
 `quiet = FI_DELIVERY_COMPLETE`). PE 0's lines go into the run's metadata.
 
 Two rows run outside the matrix and are gated too. H is

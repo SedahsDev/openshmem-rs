@@ -40,7 +40,8 @@
 #   init_mode         examples/hello.c at $NPS with SMA_DEBUG=1: every PE's
 #                     init lines must show the progress and quiet mode the
 #                     configuration names (C3: data progress Manual + "progress
-#                     thread started"; C4: data progress Auto + "FI_PROGRESS_AUTO
+#                     thread started on the default context only"; C4: data
+#                     progress Auto + "FI_PROGRESS_AUTO
 #                     verified", no thread; N2: data progress Manual, no thread,
 #                     no AUTO; all three: quiet = FI_DELIVERY_COMPLETE). PE 0's
 #                     lines at the first np are also recorded in the metadata
@@ -256,7 +257,8 @@ matrix_suites() { # <config> <libdir> <ld path>
 # LD_LIBRARY_PATH and the configuration's environment exported). Builds
 # examples/hello.c, runs it with SMA_DEBUG=1 at every np, and requires every
 # PE's init lines to show the expected mode:
-#   thread  data progress Manual, "progress thread started", no AUTO line
+#   thread  data progress Manual, "progress thread started on the default
+#           context only", no AUTO line
 #   auto    data progress Auto, "FI_PROGRESS_AUTO verified", no thread line
 #   manual  data progress Manual, neither line
 # and, in every mode, quiet = FI_DELIVERY_COMPLETE. Prints each PE's lines as
@@ -280,7 +282,7 @@ init_mode_probe() {
             case $expect in
                 thread)
                     grep -q 'data progress Manual (OPENSHMEM_RS_FI_PROGRESS=manual)' <<< "$lines" &&
-                        grep -q '^init: progress thread started' <<< "$lines" &&
+                        grep -q '^init: progress thread started on the default context only' <<< "$lines" &&
                         ! grep -q 'FI_PROGRESS_AUTO verified' <<< "$lines" || ok=0 ;;
                 auto)
                     grep -q 'data progress Auto (OPENSHMEM_RS_FI_PROGRESS=auto)' <<< "$lines" &&

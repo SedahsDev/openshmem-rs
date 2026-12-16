@@ -15,7 +15,9 @@
 //!
 //! A context is a transport `Ctx` (UCX: its own worker on the process
 //! `ucp_context`, endpoints to each peer's default worker created on
-//! first touch; libfabric: `Error::CtxUnsupported` until slice 17), plus
+//! first touch; libfabric: its own endpoint, CQs and counters on the
+//! process domain, bound to the shared address vector, connecting to
+//! each peer's default endpoint on first touch), plus
 //! the options it was created with and its creator thread. The objects
 //! live in a fixed table of [`MAX_CONTEXTS`] slots. A handle is a slot
 //! index plus a generation, so a handle kept past its `ctx_destroy`
@@ -67,18 +69,10 @@
 //!   on it is the program's error (§shmem_ctx_destroy: "It is the user's
 //!   responsibility to ensure that the context is not used after it has
 //!   been destroyed"). Destroy frees the object; it is not leaked.
-//!
-//! The slice-13 placeholders in `src/thread.rs` (`CtxRegistry`, the
-//! default-only record `ShmemState::contexts` still holds, and the public
-//! `thread::ctx_create` that returns `Usage`) are left as they are: that
-//! file belongs to the thread-level rework (#169). They are removed once
-//! it lands; nothing here calls them.
 
-// The entry points are crate-internal until slice 18 adds the C shim;
-// in a non-test build only `finalize`'s teardown reaches this module, and
-// on libfabric no context can be created until slice 17 (its tests are
-// UCX-only).
-#![cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+// The entry points are crate-internal until slice 18 adds the C shim; in
+// a non-test build only `finalize`'s teardown reaches this module.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -252,13 +246,34 @@ impl CtxRegistry {
     /// Destroy every context still in the table (finalize). Called with
     /// the lifecycle mutex held, after the completion barrier and before
     /// the default endpoints close: each destroy's implicit quiet needs
-    /// the peers' default workers, which still progress until the
-    /// teardown fence.
+    /// the peers' default workers (endpoints), which still progress until
+    /// the teardown fence.
     ///
-    /// A context created by another thread is destroyed on this one. For
-    /// a PRIVATE context that is the case §shmem_finalize leaves
-    /// undefined; it is done anyway so no worker outlives finalize. No
-    /// other thread may be inside the library during finalize.
+    /// A context created by another thread is destroyed on this one.
+    /// That can only be a PRIVATE context the program left alive at
+    /// SERIALIZED (at FUNNELED only the init thread calls the library, so
+    /// it created every context; a shareable or SERIALIZED context may be
+    /// entered from any thread anyway), which §shmem_finalize makes
+    /// undefined behaviour. It is destroyed rather than leaked, so no
+    /// worker or endpoint outlives finalize (design §2):
+    ///
+    /// - No other thread is inside the library during finalize, and the
+    ///   program's own serialization (SERIALIZED's contract) orders the
+    ///   creator's last call before this one, so the access is not
+    ///   concurrent.
+    /// - UCX: the context's worker is `ThreadMode::Single`. ucx-rs's
+    ///   `StWorker` documents its last drop as belonging on the creating
+    ///   thread (ucx-rs `src/worker/worker.rs`, the `StWorker` docs).
+    ///   That is stricter than UCX 1.20.1 itself, which keeps no thread
+    ///   identity for a Single worker: its async context is a thread
+    ///   (mutex or spinlock) mode, not a signal mode bound to a thread
+    ///   (`ucp_worker.c:2606-2609`), and `src/ucp` reads no thread id.
+    ///   Single forbids concurrent access, which the point above rules
+    ///   out. So this path departs from the ucx-rs doc contract on a
+    ///   UB-by-spec path only, and does not race the worker.
+    /// - libfabric: no threading model ties an object to a thread
+    ///   (fi_domain(3) models constrain concurrency), so the endpoint is
+    ///   closed here like any other.
     pub(crate) fn destroy_all(&self, transport: &Backend) -> Vec<TeardownFailure> {
         let mut failures = Vec::new();
         for slot in SLOTS.iter().skip(1) {
@@ -346,10 +361,10 @@ fn live<'a>(handle: CtxHandle) -> Result<&'a CtxObject> {
 /// Every error is recoverable: nothing was created, the default context
 /// is untouched, and the call may be retried. [`Error::Usage`] for
 /// unknown option bits or a full table; [`Error::NotInitialized`]; a
-/// transport error if the context's worker cannot be created;
-/// [`Error::CtxUnsupported`] on a backend without contexts (libfabric
-/// until slice 17). Slice 18's C shim maps every one of them to a
-/// nonzero `shmem_ctx_create` return and must not take the fatal path.
+/// transport error if the context's worker (UCX) or endpoint
+/// (libfabric) cannot be created. Slice 18's C shim maps every one of
+/// them to a nonzero `shmem_ctx_create` return and must not take the
+/// fatal path.
 pub(crate) fn ctx_create(options: i64) -> Result<CtxHandle> {
     let options = CtxOptions::parse(options)?;
     if !crate::init::is_initialized() {
@@ -514,8 +529,8 @@ mod tests {
         assert!(next_generation() >= 3);
     }
 
-    // ── DVM tests (UCX). Run ONE per prterun invocation, by full name. ──
-    #[cfg(feature = "ucx")]
+    // ── DVM tests (UCX and libfabric). Run ONE per prterun invocation, by
+    // full name. ──
     mod dvm {
         use super::*;
 
@@ -533,7 +548,8 @@ mod tests {
         /// flush waits for the target's acknowledgement). On shared memory a
         /// put lands in-call and nothing stays outstanding, so the tests
         /// would prove nothing there. Refuse instead of passing vacuously.
-        fn require_tcp_self() {
+        #[cfg(feature = "ucx")]
+        fn require_discriminating_transport() {
             let tls = std::env::var("UCX_TLS").unwrap_or_default();
             let only_tcp_self = !tls.is_empty()
                 && tls
@@ -542,6 +558,27 @@ mod tests {
             assert!(
                 only_tcp_self && tls.contains("tcp"),
                 "this test needs UCX_TLS=tcp,self (prterun -x UCX_TLS); saw {tls:?}"
+            );
+        }
+
+        /// libfabric: the scoping tests discriminate on `tcp;ofi_rxm` under
+        /// manual data progress, where a delivery-complete write (or, under
+        /// `OPENSHMEM_RS_FI_QUIET=read-fence`, the fence read) to a PE that
+        /// makes no libfabric call does not complete until that PE
+        /// progresses (hpc-binding-checklist provider semantics). A
+        /// provider-driven `OPENSHMEM_RS_FI_PROGRESS=auto` lands it
+        /// without the target, so it is refused like any other provider.
+        #[cfg(feature = "libfabric")]
+        fn require_discriminating_transport() {
+            let provider = std::env::var("FI_PROVIDER").unwrap_or_default();
+            assert!(
+                provider.is_empty() || provider == "tcp;ofi_rxm",
+                "this test needs FI_PROVIDER unset or 'tcp;ofi_rxm'; saw {provider:?}"
+            );
+            let progress = std::env::var("OPENSHMEM_RS_FI_PROGRESS").unwrap_or_default();
+            assert!(
+                !progress.trim().eq_ignore_ascii_case("auto"),
+                "this test needs manual data progress (OPENSHMEM_RS_FI_PROGRESS unset)"
             );
         }
 
@@ -566,35 +603,35 @@ mod tests {
             }
         }
 
-        /// Acceptance (#143): two contexts, a put on A, quiet on A, and B's
-        /// outstanding put is not waited on.
+        /// Acceptance (#143 UCX, #144 libfabric): two contexts, a put on A,
+        /// quiet on A, and B's outstanding put is not waited on.
         ///
-        /// UCX_TLS=tcp,self, np >= 2. PE0 creates A and B and connects both
-        /// first (warm-up puts plus quiets while every peer progresses in a
-        /// barrier). After the barrier the last PE (the stalled target)
-        /// makes no library call for [`STALL`], so its default worker does
-        /// not progress and nothing PE0 sends it can complete. PE0 posts an
-        /// nbi put to the stalled PE on B, a put to itself on A (a context
-        /// endpoint to PE0's own default worker, which completes only
-        /// because a context wait also progresses the default worker), and
-        /// times `quiet(A)`.
+        /// UCX_TLS=tcp,self, or libfabric `tcp;ofi_rxm` with manual data
+        /// progress (either quiet mode), np >= 2. PE0 creates A and B and
+        /// connects both first (warm-up puts plus quiets while every peer
+        /// progresses in a barrier). After the barrier the last PE (the
+        /// stalled target) makes no library call for [`STALL`], so its
+        /// default worker (endpoint) does not progress and nothing PE0
+        /// sends it can complete. PE0 posts an nbi put to the stalled PE
+        /// on B, a put to itself on A (a context endpoint to PE0's own
+        /// default worker or endpoint, which completes only because a
+        /// context wait also progresses the default one), and times
+        /// `quiet(A)`.
         ///
         /// Asserts:
         /// - `quiet(A)` returns in under [`FAST`], and A's value is in PE0's
         ///   heap after it;
         /// - then `quiet(B)` takes at least [`FAST`] (without the
         ///   `progress-thread` feature, whose thread progresses the stalled
-        ///   PE's default worker): B's put really was outstanding while
-        ///   `quiet(A)` ran. This is what makes the first assertion able to
-        ///   fail: a quiet that flushed every context's worker would wait out
-        ///   the stall (mutation-checked in the PR).
+        ///   PE's default worker or endpoint): B's put really was
+        ///   outstanding while `quiet(A)` ran. This is what makes the first
+        ///   assertion able to fail: a quiet that waited on every context
+        ///   would wait out the stall (mutation-checked in the PRs).
         /// - the stalled PE sees B's value after the final barrier.
-        ///
-        /// Does not assert anything about libfabric (slice 17).
         #[test]
-        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self"]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self or FI_PROVIDER=tcp;ofi_rxm"]
         fn dvm_ctx_quiet_does_not_wait_on_another_context() {
-            require_tcp_self();
+            require_discriminating_transport();
             crate::init::init().expect("init");
             let me = crate::init::my_pe().expect("rank") as usize;
             let n = crate::init::n_pes().expect("size");
@@ -642,7 +679,7 @@ mod tests {
                 assert!(
                     quiet_b >= FAST,
                     "quiet(B) took only {quiet_b:?}: B's put was not outstanding, so this \
-                 run did not discriminate (is UCX_TLS tcp-only?)"
+                 run did not discriminate (UCX: is UCX_TLS tcp-only? libfabric: is progress manual?)"
                 );
                 ctx_destroy(a).expect("destroy A");
                 ctx_destroy(b).expect("destroy B");
@@ -664,11 +701,13 @@ mod tests {
             crate::init::finalize().expect("finalize");
         }
 
-        /// Acceptance (#143): quiet on the default context does not flush a
-        /// non-default context's worker, and `shmem_barrier` (the active-set
-        /// barrier, which opens with the default `quiet`) does not either.
+        /// Acceptance (#143, and #144 on libfabric): quiet on the default
+        /// context does not complete a non-default context's operations,
+        /// and `shmem_barrier` (the active-set barrier, which opens with
+        /// the default `quiet`) does not either.
         ///
-        /// UCX_TLS=tcp,self, np >= 2 (np >= 3 gives the active-set barrier a
+        /// UCX_TLS=tcp,self or libfabric `tcp;ofi_rxm` (manual progress),
+        /// np >= 2 (np >= 3 gives the active-set barrier a
         /// second member). Same stall as above: PE0 posts an nbi put on
         /// context B to the stalled last PE, then times `rma::quiet()` and
         /// `barrier(0, 0, n - 1)` (every PE but the stalled one), then
@@ -688,9 +727,9 @@ mod tests {
         /// `barrier_all` is not timed here (the stalled PE is a member); it
         /// calls the same `rma::quiet` that is.
         #[test]
-        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self"]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self or FI_PROVIDER=tcp;ofi_rxm"]
         fn dvm_default_quiet_and_barrier_do_not_flush_a_context() {
-            require_tcp_self();
+            require_discriminating_transport();
             crate::init::init().expect("init");
             let me = crate::init::my_pe().expect("rank") as usize;
             let n = crate::init::n_pes().expect("size");
@@ -746,7 +785,7 @@ mod tests {
                 assert!(
                     quiet_b >= FAST,
                     "quiet(B) took only {quiet_b:?}: B's put was not outstanding, so this \
-                 run did not discriminate (is UCX_TLS tcp-only?)"
+                 run did not discriminate (UCX: is UCX_TLS tcp-only? libfabric: is progress manual?)"
                 );
                 ctx_destroy(b).expect("destroy B");
                 crate::barrier::barrier_all().expect("barrier 2");
@@ -776,18 +815,25 @@ mod tests {
             crate::init::finalize().expect("finalize");
         }
 
+        #[cfg(feature = "ucx")]
         fn uses_st_worker(handle: CtxHandle) -> bool {
             with_ctx(handle, |object| Ok(object.resources().uses_st_worker()))
                 .expect("live context")
         }
 
-        /// Acceptance (#143): create/destroy rules and the data plane at
-        /// `shmem_init`'s level (FUNNELED). UCX (any `UCX_TLS`), np >= 1.
+        fn threading_of(handle: CtxHandle) -> CtxThreading {
+            with_ctx(handle, |object| Ok(object.threading)).expect("live context")
+        }
+
+        /// Acceptance (#143, #144): create/destroy rules and the data plane
+        /// at `shmem_init`'s level (FUNNELED). UCX (any `UCX_TLS`) or
+        /// libfabric (any provider), np >= 1.
         ///
         /// - an unknown option bit returns `Err(Usage)` and `my_pe` still
         ///   works; destroying the default context is `Err(Usage)`;
-        /// - the worker mode follows the options table (shareable, PRIVATE,
-        ///   PRIVATE|SERIALIZED, NOSTORE: `StWorker`; SERIALIZED: locked);
+        /// - the mode follows the options table (shareable, PRIVATE,
+        ///   PRIVATE|SERIALIZED, NOSTORE: `Single`; SERIALIZED:
+        ///   `Serialized`); on UCX the worker matches (`StWorker` / locked);
         /// - a PRIVATE context used or destroyed from another thread is
         ///   refused (and stays usable); destroyed from its creator, it is
         ///   gone, and a second destroy of the stale handle is refused;
@@ -823,11 +869,19 @@ mod tests {
             let both = ctx_create(CTX_PRIVATE | CTX_SERIALIZED).expect("private|serialized");
             let nostore = ctx_create(CTX_NOSTORE).expect("nostore");
             assert!(!shareable.is_default());
-            assert!(uses_st_worker(shareable), "shareable at FUNNELED: StWorker");
-            assert!(!uses_st_worker(serialized), "SERIALIZED: locked worker");
-            assert!(uses_st_worker(private), "PRIVATE: StWorker");
-            assert!(uses_st_worker(both), "PRIVATE wins over SERIALIZED");
-            assert!(uses_st_worker(nostore), "NOSTORE does not change the mode");
+            assert_eq!(threading_of(shareable), CtxThreading::Single);
+            assert_eq!(threading_of(serialized), CtxThreading::Serialized);
+            assert_eq!(threading_of(private), CtxThreading::Single);
+            assert_eq!(threading_of(both), CtxThreading::Single);
+            assert_eq!(threading_of(nostore), CtxThreading::Single);
+            #[cfg(feature = "ucx")]
+            {
+                assert!(uses_st_worker(shareable), "shareable at FUNNELED: StWorker");
+                assert!(!uses_st_worker(serialized), "SERIALIZED: locked worker");
+                assert!(uses_st_worker(private), "PRIVATE: StWorker");
+                assert!(uses_st_worker(both), "PRIVATE wins over SERIALIZED");
+                assert!(uses_st_worker(nostore), "NOSTORE does not change the mode");
+            }
             assert!(
                 with_ctx(nostore, |object| Ok(object.options().nostore())).expect("nostore ctx")
             );
@@ -973,14 +1027,21 @@ mod tests {
         /// np 3 and 4. Asserts the adds all land (counter == n on every
         /// PE). UCX_TLS=tcp,self, np >= 3.
         ///
+        /// libfabric (#144): each first touch is rxm's lazy connection of
+        /// the context endpoint to every peer's DEFAULT endpoint, all PEs
+        /// at once (so each PE's default endpoint accepts while its own
+        /// context connects out), over the one shared AV. A context wait
+        /// that did not also progress the default endpoint hangs it at
+        /// np 2 and 3 (mutant L1 in #144).
+        ///
         /// Does not show that `ucp_atomic_post` on a context deadlocks: a
         /// mutant posting through it passed here and in the flood test
         /// below. The request-based context post is by construction (every
         /// context wait progresses the default worker), not test-proven.
         #[test]
-        #[ignore = "requires a PMIx DVM with >= 3 PEs and UCX_TLS=tcp,self"]
+        #[ignore = "requires a PMIx DVM with >= 3 PEs and UCX_TLS=tcp,self or FI_PROVIDER=tcp;ofi_rxm"]
         fn dvm_ctx_first_touch_post_and_fence_do_not_deadlock() {
-            require_tcp_self();
+            require_discriminating_transport();
             crate::init::init().expect("init");
             let me = crate::init::my_pe().expect("rank") as usize;
             let n = crate::init::n_pes().expect("size");
@@ -1015,10 +1076,10 @@ mod tests {
         /// a mutant using `ucp_atomic_post` (inner wait on the context
         /// worker only) passed at np 2-4.
         #[test]
-        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self"]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self or FI_PROVIDER=tcp;ofi_rxm"]
         fn dvm_ctx_posted_amo_flood_does_not_deadlock() {
             const FLOOD: u64 = 200_000;
-            require_tcp_self();
+            require_discriminating_transport();
             crate::init::init().expect("init");
             let me = crate::init::my_pe().expect("rank") as usize;
             let n = crate::init::n_pes().expect("size");
@@ -1052,25 +1113,32 @@ mod tests {
             crate::init::finalize().expect("finalize");
         }
 
-        /// Acceptance (#143): at library level SERIALIZED a shareable context
-        /// gets a Serialized (locked) worker and another thread may use it
-        /// while the first is outside the library; a PRIVATE context stays
-        /// `StWorker` and the other thread is refused. UCX, np >= 1.
+        /// Acceptance (#143, #144): at library level SERIALIZED a shareable
+        /// context is Serialized (UCX: a locked worker) and another thread
+        /// may use it while the first is outside the library; a PRIVATE
+        /// context stays Single (UCX: `StWorker`) and the other thread is
+        /// refused. UCX, or libfabric on a grant that provides SERIALIZED
+        /// (`tcp;ofi_rxm` grants `FI_THREAD_SAFE`), np >= 1.
         #[test]
         #[ignore = "requires a PMIx DVM"]
         fn dvm_ctx_worker_mode_follows_serialized_level() {
             let provided =
                 crate::init::init_thread(ThreadLevel::Serialized).expect("init_thread(SERIALIZED)");
-            assert_eq!(provided, ThreadLevel::Serialized, "UCX provides SERIALIZED");
+            assert_eq!(provided, ThreadLevel::Serialized, "SERIALIZED provided");
             let me = crate::init::my_pe().expect("rank") as usize;
             let n = crate::init::n_pes().expect("size");
             let shareable = ctx_create(0).expect("shareable");
             let private = ctx_create(CTX_PRIVATE).expect("private");
-            assert!(
-                !uses_st_worker(shareable),
-                "shareable at SERIALIZED: locked"
-            );
-            assert!(uses_st_worker(private), "PRIVATE: StWorker");
+            assert_eq!(threading_of(shareable), CtxThreading::Serialized);
+            assert_eq!(threading_of(private), CtxThreading::Single);
+            #[cfg(feature = "ucx")]
+            {
+                assert!(
+                    !uses_st_worker(shareable),
+                    "shareable at SERIALIZED: locked"
+                );
+                assert!(uses_st_worker(private), "PRIVATE: StWorker");
+            }
             let slots = crate::symheap::malloc(8 * n).expect("slots");
             zero_words(slots, n);
             crate::barrier::barrier_all().expect("barrier 0");
