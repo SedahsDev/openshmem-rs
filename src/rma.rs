@@ -1101,11 +1101,15 @@ fn in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> bool
 /// duration; libfabric posts `fi_write` and waits the per-op
 /// completion).
 ///
-/// Lock cost: zero. This no-ctx path does not load the thread level,
-/// does not take a lock, and does not look up the context registry.
-/// One `Acquire` load of the hot snapshot, then the existing transport
-/// call. `shmem_init` (FUNNELED) must not grow a lock, an atomic RMW,
-/// or a thread here.
+/// Lock cost: zero on the path `shmem_init` publishes. This function
+/// does not load the thread level, does not take a lock, and does not
+/// look up the context registry. One `Acquire` load of the hot snapshot,
+/// then the existing transport call. That call is lock-free when the
+/// published worker is `StWorker`. A Serialized worker, published only
+/// by `init_thread(SERIALIZED)` / `init_thread(MULTIPLE)` or by the
+/// `progress-thread` feature, takes the worker mutex inside the
+/// transport; this function does not. `shmem_init` (FUNNELED) must not
+/// grow a lock, an atomic RMW, or a thread here.
 pub fn putmem(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<()> {
     // No-ctx hot path (D1): do not load the thread level, do not take a
     // lock, do not consult the context registry. One snapshot load.
@@ -1182,18 +1186,18 @@ impl Drop for LedgerSlot {
 ///   released in `Drop` so [`crate::init::finalize`] can prove no
 ///   request outlives the backend resources it was posted on.
 ///
-/// ## Single-thread contract (BREAKING — supersedes the #45 review)
+/// ## Single-thread contract on the FUNNELED worker
 ///
-/// The handle is only ever touched **on the PE's one owning thread**:
-/// the backends run under UCX `ThreadMode::Single` with no mutex
-/// anywhere (or libfabric's master-thread-only handles), so testing or
-/// dropping this request from another thread is **undefined behavior**.
-/// The pre-Single review invariant that a held request could be
-/// tested/dropped from any thread (sound only because the
-/// `Serialized`-mode worker mutex serialized every touch) no longer
-/// holds and is explicitly superseded by this note: post, poll,
-/// complete and drop the request on the thread that created it. Poll
-/// with [`Self::test`] or drive to completion with [`Self::wait`].
+/// On the FUNNELED / SINGLE path the handle is only ever touched **on
+/// the PE's init thread**: that worker is UCX `ThreadMode::Single` with
+/// no mutex, so testing or dropping this request from another thread is
+/// **undefined behavior**. The pre-Single review invariant that a held
+/// request could be tested or dropped from any thread no longer holds
+/// on that path. At SERIALIZED the worker mutex would cover a worker
+/// touch, but this handle stays `!Send` and must still be polled on the
+/// thread that holds it. This slice does not revive cross-thread
+/// request testing. Poll with [`Self::test`] or drive to completion
+/// with [`Self::wait`].
 ///
 /// ## Progress guarantee
 ///
@@ -1277,7 +1281,7 @@ impl Drop for PutmemRequest {
 /// back. Poll-only consumers can use [`Self::test`] and retrieve the
 /// data with [`Self::wait`] (which returns immediately once complete).
 ///
-/// Same single-thread contract, progress-guarantee, and drop-in-flight
+/// Same FUNNELED-worker contract, progress-guarantee, and drop-in-flight
 /// fail-safe as [`PutmemRequest`] (which this type shares): the handle
 /// is only ever touched on the PE's one owning thread — cross-thread
 /// `test`/`wait`/drop is undefined behavior.
@@ -1883,10 +1887,10 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// one non-blocking `ucp_worker_progress` round after `ucp_worker_fence`;
 /// libfabric's drain-count wait drains the CQ before its first check.
 ///
-/// Snapshot read + the backend fence call. In the default build no lock
-/// is taken anywhere (the single-thread contract replaces the old
-/// worker mutex); with the `progress-thread` feature the backend's
-/// worker touch takes the `MtWorker` mutex.
+/// Snapshot read + the backend fence call. On the path `shmem_init`
+/// publishes, no lock is taken. At SERIALIZED, and with the
+/// `progress-thread` feature, the backend's worker touch takes the
+/// worker mutex.
 pub fn fence() -> Result<()> {
     crate::init::with_hot(|hot| hot.transport.fence())
 }
@@ -1908,13 +1912,14 @@ pub fn fence() -> Result<()> {
 /// reusing data that was the source of a put. The endpoint list is
 /// resolved from the snapshot's dense peer table.
 ///
-/// Lock cost: zero in the default build — one lock-free snapshot read;
-/// the no-ctx path does not load the thread level (FUNNELED, stored off
-/// this path) and does not consult the context registry. The backend's
-/// own wait drives its progress mechanism. With the
-/// `progress-thread` feature the backend's flush holds the `MtWorker`
-/// mutex for the whole wait. That feature does not change the level
-/// `shmem_init` advertises (still FUNNELED).
+/// Lock cost: zero on the path `shmem_init` publishes — one lock-free
+/// snapshot read; this function does not load the thread level and does
+/// not consult the context registry. The backend's own wait drives its
+/// progress mechanism. At SERIALIZED, and with the `progress-thread`
+/// feature, the backend's flush holds the worker mutex for the whole
+/// wait. That hold is conformant at SERIALIZED and is not dropped. The
+/// feature does not change the level `shmem_init` advertises (still
+/// FUNNELED).
 ///
 /// Test builds count entries on a thread-local cell (`quiet_calls`).
 /// That cell is not in the release binary: no atomic, no branch, no

@@ -105,53 +105,49 @@
 //!
 //! ## Lock inventory (post-init)
 //!
-//! After [`init::init`], the per-operation path takes **ZERO locks**: the
-//! UCX worker runs `ThreadMode::Single` behind ucx-rs's lock-free
-//! `StWorker` (no UCX internal mutex — the reason the mode was requested —
-//! and no binding mutex), and state resolution is a lock-free read of the
-//! immutable snapshot published at init (see the `init` module docs); peer
-//! lookup is one dense-array index. The lifecycle mutex guards only
-//! `init`/`finalize` and the heap-mutating allocation calls; posted AMOs
-//! are `ucp_atomic_post` calls with no shared state of their own, while
-//! the nb-request teardown ledger is a lock-free atomic counter.
+//! After [`init::init`], the per-operation path `shmem_init` publishes
+//! takes **ZERO locks**: the UCX worker runs `ThreadMode::Single` behind
+//! ucx-rs's lock-free `StWorker` (no UCX internal mutex and no binding
+//! mutex), and state resolution is a lock-free read of the immutable
+//! snapshot published at init (see the `init` module docs); peer lookup
+//! is one dense-array index. `init_thread(SERIALIZED)` in the same binary
+//! publishes a Serialized worker: every RMA/AMO/quiet takes that one
+//! mutex, and quiet holds it for the flush. The lifecycle mutex guards
+//! only `init`/`finalize` and the heap-mutating allocation calls; posted
+//! AMOs are `ucp_atomic_post` calls with no shared state of their own,
+//! while the nb-request teardown ledger is a lock-free atomic counter.
 //!
 //! **Under the opt-in `progress-thread` feature** the UCX worker runs
-//! `ThreadMode::Serialized` behind ucx-rs's `MtWorker` mutex instead: every
-//! RMA/AMO/quiet takes that one lock, and so does the crate's progress
-//! thread every `OPENSHMEM_RS_PROGRESS_INTERVAL_US` µs. The libfabric
-//! backend takes NO crate lock in that build: its progress thread only
-//! reads a counter through libfabric-rs's `ProgressHandle`, which exists
-//! only under a granted `FI_THREAD_SAFE` domain, so the provider
-//! serializes that read against the application thread's calls itself.
-//! The application threading contract below is unchanged in that build;
-//! the progress thread is internal and touches only the worker (UCX) or
-//! the counter (libfabric).
+//! `ThreadMode::Serialized` behind the same mutex on every init, and the
+//! advertised level is not raised. The libfabric backend takes NO crate
+//! lock in that build: its progress thread only reads a counter through
+//! libfabric-rs's `ProgressHandle`, which exists only under a granted
+//! `FI_THREAD_SAFE` domain, so the provider serializes that read against
+//! the application thread's calls itself. The progress thread is internal
+//! and touches only the worker (UCX) or the counter (libfabric).
 //!
-//! ## Threading contract (SHMEM_THREAD_FUNNELED from `shmem_init`)
+//! ## Threading contract
 //!
 //! `shmem_init` provides FUNNELED (decision D1). Other threads may exist
 //! and run non-OpenSHMEM code. Only the thread that called `init` or
-//! `init_thread` may call the library. The worker is still
-//! `ThreadMode::Single` behind the lock-free `StWorker` — slice 14
-//! selects Serialized when the caller asked for it — so a library call
-//! from another thread is undefined behavior. This is not SERIALIZED
-//! and not MULTIPLE. `init_thread(SERIALIZED)` and
-//! `init_thread(MULTIPLE)` succeed and provide FUNNELED until those
-//! slices raise the level. The no-ctx put/get path does not load the
-//! level and does not take a lock.
+//! `init_thread` may call the library on that path. The worker is
+//! `ThreadMode::Single` behind the lock-free `StWorker`, so a library
+//! call from another thread is undefined behavior. `init_thread(SERIALIZED)`
+//! provides SERIALIZED when UCX grants it: another thread may call while
+//! the first is outside the library, not concurrently. `init_thread(MULTIPLE)`
+//! provides SERIALIZED, not MULTIPLE. libfabric still provides FUNNELED
+//! for those requests until slice 15. The no-ctx put/get path does not
+//! load the level and does not take a lock of its own.
 //!
-//! Under that Single-mode worker the contract is LOAD-BEARING: **every
+//! Under the Single-mode worker the contract is LOAD-BEARING: **every
 //! library interaction — posts, gets, quiet, held non-blocking request
 //! `test`/`wait`/drop, finalize, collectives — must happen on the init
-//! thread**. There is no worker mutex anywhere to make cross-thread
-//! access safe: concurrent access (including testing or dropping a held
-//! `PutmemRequest`/`GetmemRequest` from another thread, which earlier
-//! reviews licensed via the `Serialized`-mode mutex) is undefined
-//! behavior. The handles remain `Send` so a PE's whole session can be
-//! handed to another thread, not used from two at once. Hot-path
-//! snapshot reads are safe under this contract
-//! because publication happens-before `init` returns and the snapshot is
-//! never freed (deliberately leaked at finalize — see `init::finalize`).
+//! thread**. There is no worker mutex on that path to make cross-thread
+//! access safe. Held `PutmemRequest`/`GetmemRequest` stay `!Send` on both
+//! paths; this crate does not revive cross-thread request testing. Hot-path
+//! snapshot reads are safe because publication happens-before `init`
+//! returns and the snapshot is never freed (deliberately leaked at
+//! finalize — see `init::finalize`).
 //!
 // The crate-level `forbid(unsafe_code)` policy is intentionally relaxed for
 // the single narrow `SymHeap` Send implementation required by global state;

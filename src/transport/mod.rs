@@ -52,22 +52,26 @@
 //!
 //! ## Threading contract (the consumer's)
 //!
-//! Every backend runs under the crate's `SHMEM_THREAD_FUNNELED` contract
-//! (`shmem_init` provides FUNNELED): other threads may exist, but all
-//! interaction — startup, posts, gets, quiet/quiet_pe, held-request
-//! `test`/`wait`/drop, `finalize` — happens on the init thread. The
-//! worker is still `ThreadMode::Single`. The trait itself adds no
-//! synchronization and promises none; the concrete types carry the
-//! `!Send`/`!Sync` pins (see `ucx::UcxTransport` and
-//! `libfabric::FiTransport`) and the soundness audits. This is not
-//! SERIALIZED and not MULTIPLE.
+//! `shmem_init` provides FUNNELED: other threads may exist, but all
+//! library interaction happens on the init thread, and the UCX worker
+//! on that path is `ThreadMode::Single` behind `StWorker` (no lock).
+//! `init_thread(SERIALIZED)` on UCX publishes a Serialized worker and
+//! the UCX `LockedWorker` mutex; another thread may
+//! call when the first is outside the library, not concurrently.
+//! MULTIPLE is not advertised. The `progress-thread` feature keeps the
+//! UCX worker Serialized internally and does not raise the advertised
+//! level. libfabric's grant is unchanged until slice 15. The trait
+//! itself adds no synchronization. The no-ctx path does not load the
+//! thread level. The concrete types carry the `!Send`/`!Sync` pins.
 //!
 //! ## Worker/progress mapping
 //!
 //! [`Transport::with_worker`] hands a closure the backend's progress
 //! handle ([`Transport::Worker`], which implements [`WorkerProgress`]).
-//! UCX's handle is the real `ThreadMode::Single` worker (progress =
-//! `ucp_worker_progress`). libfabric has **no worker object** — its
+//! UCX's handle is the real worker (progress = `ucp_worker_progress`):
+//! `ThreadMode::Single` on the FUNNELED path, `ThreadMode::Serialized`
+//! when that level was requested or `progress-thread` is on. libfabric
+//! has **no worker object** — its
 //! handle is a thin progress surface over the endpoint's bound
 //! completion queue (progress = one `FI_PROGRESS_MANUAL` CQ drain),
 //! handed out directly under the same master-thread-only contract; no
@@ -292,10 +296,40 @@ pub(crate) trait Transport: private::Sealed {
     /// Startup hook: create the backend's context/resources.
     ///
     /// `estimated_num_eps` is a sizing hint for the number of peer
-    /// connections this PE will create.
+    /// connections this PE will create. This is the FUNNELED constructor:
+    /// it does not ask for a Serialized worker. [`Self::new_with_thread_level`]
+    /// is what `init_thread` calls.
     fn new(estimated_num_eps: usize) -> Result<Self>
     where
         Self: Sized;
+
+    /// Create the backend for `requested`.
+    ///
+    /// The default ignores the level and calls [`Self::new`]. UCX selects
+    /// the worker mode from `requested` and the `progress-thread` feature.
+    /// libfabric keeps today's grant until slice 15 overrides this.
+    fn new_with_thread_level(
+        estimated_num_eps: usize,
+        requested: crate::thread::ThreadLevel,
+    ) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        let _ = requested;
+        Self::new(estimated_num_eps)
+    }
+
+    /// The level this backend actually provides for `requested`.
+    ///
+    /// Default is [`crate::thread::ThreadLevel::provide`]: SINGLE and
+    /// FUNNELED as requested, SERIALIZED and MULTIPLE as FUNNELED. UCX
+    /// overrides it from the worker grant. Not a hot-path call.
+    fn provided_thread_level(
+        &self,
+        requested: crate::thread::ThreadLevel,
+    ) -> crate::thread::ThreadLevel {
+        requested.provide()
+    }
 
     /// The backend-owned address blob for the bootstrap exchange,
     /// **including the heap's remote-access record** (libfabric packs
@@ -353,17 +387,16 @@ pub(crate) trait Transport: private::Sealed {
     /// the resources it was posted on.
     fn outstanding_requests(&self) -> Arc<OutstandingRequests>;
 
-    /// Run `operation` against the backend's progress handle — **no
-    /// lock**.
+    /// Run `operation` against the backend's progress handle.
     ///
-    /// Sound only under the crate's FUNNELED contract (only the init
-    /// thread may call the library; the worker is still
-    /// `ThreadMode::Single` — see the module docs): calling it from any
-    /// other thread is undefined behavior. The concrete type documents
-    /// what its handle is (UCX: a lock-free `StWorker` around a
-    /// `ThreadMode::Single` worker; libfabric: the endpoint's CQ progress
-    /// surface — there is no worker object to hand out). The no-ctx path
-    /// does not load the thread level.
+    /// On the UCX FUNNELED path this is a lock-free `StWorker` handout.
+    /// On the UCX SERIALIZED path, and under `progress-thread`, it holds
+    /// the worker mutex for the whole closure (including a flush). The
+    /// no-ctx path does not load the thread level to choose: the handle
+    /// published at init already did. libfabric has no worker object;
+    /// its handle is the endpoint's CQ progress surface. Calling the
+    /// FUNNELED handle from a thread other than the init thread is
+    /// undefined behavior.
     // Dead in the non-test libfabric build, as `WorkerProgress`
     // above (the ucx-only collectives progress loop is the consumer).
     #[allow(dead_code)]

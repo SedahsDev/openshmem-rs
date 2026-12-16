@@ -23,6 +23,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **UCX worker mode follows the requested thread level (#141, slice 14 of
+  #126).** `init_thread(SERIALIZED)` creates the UCX worker
+  `ThreadMode::Serialized`, wraps it in `LockedWorker`, and provides
+  SERIALIZED. `shmem_init` and `init_thread(SINGLE|FUNNELED)` keep
+  `ThreadMode::Single` and `StWorker` when `progress-thread` is off, so
+  that hot path takes no lock. `init_thread(MULTIPLE)` provides
+  SERIALIZED, not MULTIPLE. A grant of only Single is reported as
+  FUNNELED; init does not fail. The `progress-thread` feature still
+  creates a Serialized worker internally and does not raise the
+  advertised level. Quiet holds the worker mutex for the flush at
+  SERIALIZED. The default build does not switch to an `--enable-mt`
+  UCX: Serialized is granted without it; Multi is not.
 - **UCX fetching bitwise AND/OR (#135, slice 08a of #126).** `FetchAmoOp::And`
   and `Or` on UCX call ucx-rs `Ep::amo_fand32/64` and `amo_for32/64`
   (explicit arms, not a xor, not `ucp_atomic_op_t` from this crate).

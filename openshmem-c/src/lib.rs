@@ -33,12 +33,15 @@
 //!
 //! `shmem_init` provides `SHMEM_THREAD_FUNNELED` (decision D1): other
 //! threads may exist, but only the thread that called `shmem_init` or
-//! `shmem_init_thread` may call the library. The worker is still
-//! single-threaded; a library call from another thread is undefined
-//! behavior. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` and
-//! `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` return 0 and provide
-//! `SHMEM_THREAD_FUNNELED` until later slices raise the level.
+//! `shmem_init_thread` may call the library, and that path's worker is
+//! single-threaded. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` provides
+//! `SHMEM_THREAD_SERIALIZED` on UCX when the worker grant is Serialized:
+//! another thread may call while the first is outside the library, not
+//! concurrently. `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` returns 0 and
+//! provides `SHMEM_THREAD_SERIALIZED` on that grant, not MULTIPLE.
+//! libfabric still provides `SHMEM_THREAD_FUNNELED` for those requests.
 //! `shmem_query_thread` reports exactly the level that was provided.
+//! The `progress-thread` feature does not raise the advertised level.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Once;

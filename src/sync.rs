@@ -108,9 +108,9 @@
 //! The cell must live in THIS PE's memory and stay valid for the call;
 //! symmetry (so that peers can address it) is the caller's precondition —
 //! the wait itself never consults the symmetric-heap geometry, so it works
-//! the same for heap and static objects. Every call happens on the PE's
-//! owning thread (the crate's SHMEM_THREAD_FUNNELED contract: only the
-//! init thread may call the library).
+//! the same for heap and static objects. On the FUNNELED path every call
+//! happens on the init thread. At SERIALIZED another thread may call when
+//! the first is outside the library, not concurrently.
 
 use std::sync::atomic::{
     AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
