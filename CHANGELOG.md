@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   barrier signal wait, `progress_until`, `ctx_destroy`'s quiet) runs
   with the lifecycle mutex held. Context first touch on libfabric now
   reads a frozen address table instead of the transport's `RefCell`.
+  A `Shareable` count's retirement saturates at zero, so two concurrent
+  quiets on one shareable context cannot wrap UCX's released-nbi count.
   SAFETY and threading text that named a "single-thread contract" now
   cites the finalize ordering rule (`shmem_finalize.tex`).
 
