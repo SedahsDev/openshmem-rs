@@ -137,12 +137,12 @@ pub(crate) enum FetchAmoOp {
     Xor,
     Swap,
     /// `target &= operand`, return the pre-operation value (SHMEM
-    /// `fetch_and`). On UCX this variant is accepted by the enum and
-    /// rejected by an explicit arm ([`crate::error::Error::FetchBitwiseUnwired`])
-    /// until slice 08a (#135); it is not implemented as a xor.
+    /// `fetch_and`). UCX calls `amo_fand32` / `amo_fand64` (explicit
+    /// arms, not `amo_fxor*`). libfabric calls `FI_BAND`.
     And,
     /// `target |= operand`, return the pre-operation value (SHMEM
-    /// `fetch_or`). Same UCX rule as [`FetchAmoOp::And`].
+    /// `fetch_or`). UCX calls `amo_for32` / `amo_for64`. libfabric
+    /// calls `FI_BOR`.
     Or,
 }
 

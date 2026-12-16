@@ -9,12 +9,11 @@
 # A `link` entry whose test still fails to link, but for different symbols,
 # is not a NOTE: the LDFAIL line of the run lists every missing symbol.
 #
-# Recorded from a run on this tree at np 2 3 4 (see the PR). A listed test
+# Recorded from a run on this tree at np 2 3 (see the PR). A listed test
 # that passes (stale) or fails at a different stage than its entry records
-# fails the run. atomic_bitwise is a run failure on UCX until slice 08a;
-# the c11 rows are still link failures.
+# fails the run. atomic_bitwise passes on UCX after #135 wired fetch-and/or.
+# The c11 rows are still link failures.
 
-atomic_bitwise run slice 08a (#135): non-ctx symbols link; UCX fetching and/or abort with FetchBitwiseUnwired until amo_fand/amo_for are wired. A libfabric unit145 run would pass this test and this row would be stale there; unit145 is recorded on the UCX default build only
 c11_test_shmem_atomic_add link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{int,long,longlong,uint,ulong,ulonglong}_atomic_{add,fetch_add} (non-ctx names landed in slice 07)
 c11_test_shmem_atomic_and link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_*_atomic_{and,fetch_and} (non-ctx names landed in slice 08)
 c11_test_shmem_atomic_cswap link slices 18 and 20: SHMEM_CTX_DEFAULT and shmem_ctx_{int,long,longlong,uint,ulong,ulonglong}_atomic_compare_swap (non-ctx names landed in slice 07)

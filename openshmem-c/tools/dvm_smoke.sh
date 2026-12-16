@@ -19,10 +19,9 @@
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 #   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
 #     this slice exports, one OK line per PE.
-#   * tests-c/atomic_bitwise.c (#134) at every np: non-fetch and/or/xor
-#     plus fetch_xor on every bitwise type (argv "post"). argv "fetch"
-#     (fetch_and/or/xor) is libfabric-only; UCX fetch-and/or fatals until
-#     slice 08a (#135). Set OPENSHMEM_RS_BITWISE_FETCH=1 to run that mode.
+#   * tests-c/atomic_bitwise.c (#134, UCX fetch wired in #135) at every
+#     np: non-fetch and/or/xor plus fetch_xor (argv "post"), and
+#     fetch_and/or/xor (argv "fetch"). Both modes run on UCX by default.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -251,10 +250,7 @@ if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/atomic_bitwis
     echo "BUILD FAIL atomic_bitwise"
     exit 1
 fi
-modes=(post)
-if [ "${OPENSHMEM_RS_BITWISE_FETCH:-}" = 1 ]; then
-    modes+=(fetch)
-fi
+modes=(post fetch)
 for np in "${nps[@]}"; do
     for mode in "${modes[@]}"; do
         name="atomic_bitwise/$mode"

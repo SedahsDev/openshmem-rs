@@ -6,7 +6,11 @@
 //!
 //! UCX transport expectations:
 //! - `self`/`cma`/intra-node transports support single-PE loopback.
-//! - `tcp` supports zcopy RMA, but does not provide atomics for this phase.
+//! - `tcp` has no UCT atomic operations. UCP still completes AMOs,
+//!   including fetching and/or, by software emulation over active
+//!   messages when tcp is the selected lane (`amo_am`). `UCX_ATOMIC_MODE`
+//!   (`cpu`, `device`, or `guess`) does not add atomics to a transport
+//!   that has none.
 //! - `ib`/`rc` and `rc_verbs` are the production inter-node transports.
 //!
 //! Transport selection and cross-node endpoint exchange are intentionally
@@ -1051,14 +1055,41 @@ impl Transport for UcxTransport {
                     .map_err(Error::from)?;
                 complete_fetch(worker, completion)
             }
-            // Slice 08a (#135) replaces each of these four arms with
-            // ucx-rs `amo_fand32/64` / `amo_for32/64`. They are explicit
-            // so a wildcard cannot hide a missing 08a, and they do not
-            // call `amo_fxor*`. Ok from this path is a bug.
-            (FetchAmoOp::And, AmoWidth::W32)
-            | (FetchAmoOp::And, AmoWidth::W64)
-            | (FetchAmoOp::Or, AmoWidth::W32)
-            | (FetchAmoOp::Or, AmoWidth::W64) => Err(Error::FetchBitwiseUnwired),
+            // Explicit arms, not a wildcard and not `amo_fxor*`.
+            // `amo_fand*` / `amo_for*` are the same owned-fetch path as
+            // `amo_fxor*` with `AtomicOp::And` / `Or` (ucx-rs #240).
+            // `UCX_ATOMIC_MODE` does not change the opcode. On a host
+            // with no device-atomic iface, `device` still uses CPU
+            // software emulation (measured: `sysv/memory`). `tcp` has no
+            // UCT atomics; UCP emulates the fetch over AM.
+            (FetchAmoOp::And, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fand32(worker, operand as u32, addr, rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::And, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fand64(worker, operand, addr, rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
+            (FetchAmoOp::Or, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_for32(worker, operand as u32, addr, rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::Or, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_for64(worker, operand, addr, rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
         })
     }
 
