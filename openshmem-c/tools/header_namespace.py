@@ -17,9 +17,11 @@ is allowed to pull in (the mode's -D flags apply to both):
 
   * macros: `-dM -E` of both TUs. Every macro the header adds must be a
     spec constant, a deprecated `_SHMEM_*` spelling of one (deprecated
-    since 1.3, library_constants.tex), a C11 type-generic name (C11 and
-    C17 only; absent in C99 and C++), or one of the reviewed
-    implementation macros below. A baseline (libc) macro the header
+    since 1.3, library_constants.tex), a spec handle (each handle is also
+    a macro for its value, so it works in a static initializer; #145), a
+    C11 type-generic name (C11 and C17 only; absent in C99 and C++), or
+    one of the reviewed implementation macros below. Every spec constant
+    and handle must be defined. A baseline (libc) macro the header
     undefines or redefines also fails.
   * declarations: the header's own lines of the `-E` output, split into
     top-level declarations. Each must be one of
@@ -261,6 +263,7 @@ def check(inc, cc, cxx, quiet=False):
     allowed_names, required = spec_names()
     functions, generics = allowed_names["functions"], allowed_names["generics"]
     constants, deprecated = allowed_names["constants"], allowed_names["deprecated"]
+    handles = allowed_names["handles"]
     shmem_h = os.path.join(inc, "shmem.h")
     shmemx_h = os.path.join(inc, "shmemx.h")
     mpp = [(os.path.join(inc, "mpp", "shmem.h"), "mpp/shmem.h", "shmem.h"),
@@ -288,13 +291,14 @@ def check(inc, cc, cxx, quiet=False):
 
             # shmem.h vs the libc baseline.
             added = set(hm) - set(bm)
-            allowed = constants | deprecated | ALLOWLIST
+            allowed = constants | deprecated | handles | ALLOWLIST
             if want_generics:
                 allowed |= generics | C11_ALLOWLIST
             leaked = sorted(added - allowed)
             if leaked:
                 p.append("shmem.h defines non-spec macros: %s" % ", ".join(leaked))
-            missing = sorted((required["constants"] | (required["generics"] if want_generics else set()))
+            missing = sorted((required["constants"] | required["handles"]
+                              | (required["generics"] if want_generics else set()))
                              - added)
             if missing:
                 p.append("shmem.h does not define spec names: %s" % ", ".join(missing))
@@ -443,6 +447,11 @@ MUTATIONS = [
     ("non-spec handle", "shmem.h", "extern const shmem_ctx_t SHMEM_CTX_DEFAULT;\n",
      "extern const shmem_ctx_t SHMEM_CTX_DEFAULT;\nextern const shmem_ctx_t SHMEM_CTX_BOGUS;\n",
      "non-spec handles: SHMEM_CTX_BOGUS", ALL_MODES),
+    ("handle macro dropped", "shmem.h", "#define SHMEM_CTX_DEFAULT ((shmem_ctx_t) (uintptr_t) 1)\n", "",
+     "does not define spec names: SHMEM_CTX_DEFAULT", ALL_MODES),
+    ("non-spec handle macro", "shmem.h", "#define SHMEM_CTX_DEFAULT ((shmem_ctx_t) (uintptr_t) 1)\n",
+     "#define SHMEM_CTX_DEFAULT ((shmem_ctx_t) (uintptr_t) 1)\n#define SHMEM_CTX_BOGUS ((shmem_ctx_t) (uintptr_t) 3)\n",
+     "non-spec macros: SHMEM_CTX_BOGUS", ALL_MODES),
     ("deprecation attribute dropped", "shmem.h", "SHMEM_DEPRECATED int shmem_int_fadd(", "int shmem_int_fadd(",
      "without SHMEM_DEPRECATED: shmem_int_fadd", NON_OPTOUT),
     ("1.4 routine marked deprecated", "shmem.h", "\nint shmem_int_atomic_fetch_add(",

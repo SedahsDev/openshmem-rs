@@ -6,9 +6,6 @@
 # declares each symbol. An empty file means every 1.4 C routine and handle is
 # exported; that is necessary for a 1.4 claim, not the claim itself.
 
-# --- library_handles.tex (1)
-SHMEM_CTX_DEFAULT
-
 # --- shmem_atomic_add.tex (12)
 shmem_ctx_int32_atomic_add
 shmem_ctx_int64_atomic_add
@@ -181,15 +178,6 @@ shmem_ctx_uint_atomic_xor
 shmem_ctx_ulong_atomic_xor
 shmem_ctx_ulonglong_atomic_xor
 
-
-# --- shmem_ctx_create.tex (1)
-shmem_ctx_create
-
-# --- shmem_ctx_destroy.tex (1)
-shmem_ctx_destroy
-
-# --- shmem_fence.tex (1)
-shmem_ctx_fence
 
 # --- shmem_g.tex (24)
 shmem_ctx_char_g
@@ -433,9 +421,3 @@ shmem_ctx_uint_put_nbi
 shmem_ctx_ulong_put_nbi
 shmem_ctx_ulonglong_put_nbi
 shmem_ctx_ushort_put_nbi
-
-
-# --- shmem_quiet.tex (1)
-shmem_ctx_quiet
-
-

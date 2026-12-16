@@ -205,7 +205,7 @@ pub mod bootstrap;
 #[cfg(feature = "collectives")]
 pub mod coll;
 pub mod collective;
-pub(crate) mod ctx;
+pub mod ctx;
 pub mod dataseg;
 #[cfg(feature = "device")]
 pub mod device;

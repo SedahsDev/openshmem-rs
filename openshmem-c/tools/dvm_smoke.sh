@@ -30,6 +30,9 @@
 #   * tests-c/atomic_bitwise.c (#134, UCX fetch wired in #135) at every
 #     np: non-fetch and/or/xor plus fetch_xor (argv "post"), and
 #     fetch_and/or/xor (argv "fetch"). Both modes run on UCX by default.
+#   * tests-c/ctx_create.c (#145) at every np: modes ok and exhaust, one
+#     line per PE and no "openshmem:" report, then the context usage fatals
+#     (tools/ctx_usage_check.sh, output in $OUT/ctx_usage).
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -354,4 +357,32 @@ for np in "${nps[@]}"; do
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
 done
+# ctx_create.c (#145): shmem_ctx_create/destroy/quiet/fence and
+# SHMEM_CTX_DEFAULT. "ok" and "exhaust" (create until the context table is
+# full: a nonzero return, never a fatal) at every np, one line per PE and no
+# "openshmem:" report; then the usage fatals through ctx_usage_check.sh.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/ctx_create" \
+    "$here/tests-c/ctx_create.c"; then
+    echo "BUILD FAIL ctx_create"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    for mode in ok exhaust; do
+        name="ctx_create/$mode"
+        log="$out/ctx_create.$mode.np$np.log"
+        timeout 180 "$here/bin/oshrun" -np "$np" "$out/ctx_create" "$mode" \
+            > "$log" 2>&1 < /dev/null
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out|openshmem: " "$log")
+        got=$(grep -c "ctx_create $mode: PE " "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
+done
+OUT="$out/ctx_usage" "$here/tools/ctx_usage_check.sh" "${nps[@]}" || fail=1
 exit "$fail"

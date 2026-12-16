@@ -35,7 +35,7 @@
 //! that took the NULL path barriered or skipped differently.
 //!
 //! The barrier is `shmem::barrier::barrier_all`. It quiets only the
-//! default context (there is one context until slice 18). The user must
+//! default context, never one `shmem_ctx_create` made. The user must
 //! have no pending operation on another context against a block passed to
 //! `shmem_free` or `shmem_realloc` (1.4 §shmem_malloc).
 //!

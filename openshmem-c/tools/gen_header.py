@@ -115,6 +115,16 @@ DEPRECATED_ALIASES = [
 
 # Library handles (library_handles.tex) and their C types.
 HANDLES = [("SHMEM_CTX_DEFAULT", "shmem_ctx_t")]
+# Each handle is also a macro for its value, an integer token cast to the
+# handle type: an address constant, so the handle works in a file-scope
+# static initializer (library_handles.tex: handles "can be used in
+# initialization expressions"; an `extern const` object is not a constant
+# expression in C). The exported object holds the same token. The values
+# must equal the library's: DEFAULT_TOKEN in openshmem-c/src/ctx.rs, whose
+# unit test reads the committed header (#145).
+HANDLE_TOKENS = {"SHMEM_CTX_DEFAULT": 1}
+HANDLE_MACRO_COMMENT = ("/* The same handles as constant expressions (usable in static initializers);\n"
+                        " * each object above holds the same value. */")
 CTX_TYPEDEF = "typedef struct shmem_ctx_opaque *shmem_ctx_t;"
 
 # D3: every deprecated routine is declared with this attribute (design.md
@@ -345,6 +355,9 @@ def render(api):
     w("/* Library handles (library_handles.tex). */")
     for name, ctype in HANDLES:
         w("extern const %s %s;" % (ctype, name))
+    w(HANDLE_MACRO_COMMENT)
+    for name, ctype in HANDLES:
+        w("#define %s ((%s) (uintptr_t) %d)" % (name, ctype, HANDLE_TOKENS[name]))
     w("")
     src = None
     for f in sorted(api["functions"], key=lambda f: (f["source"], f["name"])):
