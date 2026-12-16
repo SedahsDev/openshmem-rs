@@ -139,8 +139,8 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
     ),
     (
         "src/transport/state.rs",
-        "self.fetch_sub(observed, Ordering::Release);",
-        "Shareable context bookkeeping count retirement (process-private AtomicU64)",
+        "self.fetch_update(Ordering::Release, Ordering::Relaxed, |count| {",
+        "Shareable context bookkeeping count retirement, saturating (process-private AtomicU64)",
     ),
 ];
 

@@ -127,8 +127,18 @@ pub(crate) trait Counter: std::fmt::Debug {
     /// completion point (a flush or a drain wait) that covered every
     /// operation counted in it.
     ///
-    /// [`Shareable`]: a `fetch_sub`, so an operation another thread
-    /// counted after the observation stays counted. [`OneThread`]: the
+    /// [`Shareable`]: a subtraction that saturates at zero, so an
+    /// operation another thread counted after the observation stays
+    /// counted, and two threads that retire overlapping observations (two
+    /// concurrent quiets on one context, or a quiet racing a bound drain:
+    /// each completion point covers the same operations) cannot wrap the
+    /// count. The overlap can leave the count below the number of
+    /// operations counted since, by at most the overlap. The one count
+    /// that is retired is UCX's released-nbi count, a request-pool bound
+    /// no completion waits on (the libfabric posted / drained counts only
+    /// grow), so a low count lets the pool pass the bound by at most the
+    /// overlap and loses no completion.
+    /// [`OneThread`]: the
     /// count is reset to zero. No other thread can count in between (the
     /// type is `!Sync` and its contract is one thread at a time), so the
     /// count IS `observed` here (a test build asserts it), and the store
@@ -184,7 +194,11 @@ impl Counter for AtomicU64 {
 
     #[inline]
     fn retire(&self, observed: u64) {
-        self.fetch_sub(observed, Ordering::Release);
+        // `fetch_update` returns `Err` only when the closure does; this
+        // one always answers `Some`.
+        let _ = self.fetch_update(Ordering::Release, Ordering::Relaxed, |count| {
+            Some(count.saturating_sub(observed))
+        });
     }
 }
 
@@ -433,6 +447,57 @@ mod tests {
             count.get() + retired.load(Ordering::Relaxed),
             THREADS * BUMPS,
             "every bump is either still counted or was retired once"
+        );
+    }
+
+    /// Two threads retire overlapping observations (two concurrent quiets
+    /// on one shareable context) while four threads bump: the count never
+    /// wraps below zero. With a plain `fetch_sub` the second retirement of
+    /// one observation wraps the count to near `u64::MAX`.
+    #[test]
+    fn shareable_count_survives_overlapping_retirements() {
+        const THREADS: u64 = 4;
+        const BUMPS: u64 = 50_000;
+        let count = <Shareable as StateModel>::Count::zero();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let highest = std::thread::scope(|scope| {
+            let retirers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut highest = 0;
+                        while !done.load(Ordering::Acquire) {
+                            let seen = count.get();
+                            highest = highest.max(seen);
+                            count.retire(seen);
+                        }
+                        highest
+                    })
+                })
+                .collect();
+            let bumpers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..BUMPS {
+                            count.bump();
+                        }
+                    })
+                })
+                .collect();
+            for bumper in bumpers {
+                bumper.join().expect("bumper");
+            }
+            done.store(true, Ordering::Release);
+            retirers
+                .into_iter()
+                .map(|retirer| retirer.join().expect("retirer"))
+                .max()
+                .unwrap_or(0)
+        });
+        let highest = highest.max(count.get());
+        assert!(
+            highest <= THREADS * BUMPS,
+            "the count wrapped: saw {highest}, only {} bumps happened",
+            THREADS * BUMPS
         );
     }
 
