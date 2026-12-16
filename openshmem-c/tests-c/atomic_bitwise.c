@@ -6,13 +6,10 @@
  *
  * argv:
  *   (none) or "post" — non-fetch and/or/xor on every type, complete at
- *     quiet, plus fetch_xor (wired on both transports) with the pre-op
- *     return and the post-op word. Does not call fetch_and or fetch_or:
- *     on UCX those terminate the job with FetchBitwiseUnwired until
- *     slice 08a (#135).
+ *     quiet, plus fetch_xor with the pre-op return and the post-op word.
  *   "fetch" — fetch_and, fetch_or, and fetch_xor on every type. The
  *     return is the pre-op value; the word is the post-op value.
- *     Libfabric only.
+ *     Both transports. dvm_smoke runs this mode by default.
  *
  * Patterns, both widths, chosen so and, or, and xor of the same pair
  * differ, with the high bit set and an alternating byte pattern:

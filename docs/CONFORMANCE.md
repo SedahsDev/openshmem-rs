@@ -272,10 +272,13 @@ one of the 226, and it is declared in `shmem.h`.)
   and not part of this 1.3 claim.
 - the non-ctx bitwise AMOs, `shmem_TYPENAME_atomic_{and,or,xor}` and
   `shmem_TYPENAME_atomic_fetch_{and,or,xor}` over Table bitamotypes, are
-  exported (#134). They are 1.4 and not part of this 1.3 claim. On UCX,
-  `fetch_and` and `fetch_or` terminate the job with
-  `FetchBitwiseUnwired` until #135; that is not a xor. Context forms are
-  not exported.
+  exported (#134). UCX `fetch_and` / `fetch_or` call ucx-rs `amo_fand*` /
+  `amo_for*` (#135); they no longer terminate the job. They are 1.4 and
+  not part of this 1.3 claim. The tcp iface has no atomic operations;
+  under `UCX_TLS=tcp,self` UCP completes these fetches by software
+  emulation over active messages. `UCX_ATOMIC_MODE` (`cpu`, `device`,
+  `guess`) does not add atomics to a transport that has none. Context
+  forms are not exported.
 - teams, `shmem_team_*` (1.5); put-with-signal, `shmem_put_signal*` (1.5);
   and the pointwise `shmem_test_{all,any,some}[_vector]` and
   `shmem_wait_until_{all,any,some}[_vector]` routines (1.5)

@@ -35,14 +35,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   advertised level. Quiet holds the worker mutex for the flush at
   SERIALIZED. The default build does not switch to an `--enable-mt`
   UCX: Serialized is granted without it; Multi is not.
+- **UCX fetching bitwise AND/OR (#135, slice 08a of #126).** `FetchAmoOp::And`
+  and `Or` on UCX call ucx-rs `Ep::amo_fand32/64` and `amo_for32/64`
+  (explicit arms, not a xor, not `ucp_atomic_op_t` from this crate).
+  `Error::FetchBitwiseUnwired` is removed. The UCX DVM test asserts the
+  pre-op return and the post-op word at np 2 and np 3.
 
 - **Fetching bitwise AMOs (#134, slice 08 of #126).** `FetchAmoOp::And`
   and `Or`. libfabric maps them to `fi_fetch_atomic` `FI_BAND` / `FI_BOR`
   (1.22.0 `tcp;ofi_rxm` accepts those on the 32/64-bit integer types;
   `FI_FLOAT` / `FI_DOUBLE` return `-FI_EOPNOTSUPP` and are not posted).
-  UCX returns `Error::FetchBitwiseUnwired` from an explicit arm until
-  slice 08a (#135) wires `amo_fand*` / `amo_for*`; that is not a xor and
-  not `Ok`. Non-ctx `shmem_TYPENAME_atomic_{and,or,xor}` and
+  UCX fetch-and/or is wired in #135. Non-ctx `shmem_TYPENAME_atomic_{and,or,xor}` and
   `fetch_{and,or,xor}` for the 7 bitwise types (v1.4 Table bitamotypes),
   42 symbols. Non-fetching ops are the post family (complete at quiet).
   No `shmem_ctx_*` (slice 20).
