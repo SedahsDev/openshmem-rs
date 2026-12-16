@@ -131,14 +131,16 @@
 //!
 //! `shmem_init` provides FUNNELED (decision D1). Other threads may exist
 //! and run non-OpenSHMEM code. Only the thread that called `init` or
-//! `init_thread` may call the library. The worker is still
-//! `ThreadMode::Single` behind the lock-free `StWorker` — slice 14
-//! selects Serialized when the caller asked for it — so a library call
-//! from another thread is undefined behavior. This is not SERIALIZED
-//! and not MULTIPLE. `init_thread(SERIALIZED)` and
-//! `init_thread(MULTIPLE)` succeed and provide FUNNELED until those
-//! slices raise the level. The no-ctx put/get path does not load the
-//! level and does not take a lock.
+//! `init_thread(FUNNELED|SINGLE)` may call the library. The UCX worker
+//! is still `ThreadMode::Single` behind the lock-free `StWorker` — slice
+//! 14 selects Serialized when the caller asked for it. On libfabric,
+//! `init_thread(SERIALIZED)` provides SERIALIZED when the domain grant
+//! is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`, and FUNNELED otherwise;
+//! `init_thread(MULTIPLE)` provides that same level, never MULTIPLE.
+//! The caller of a SERIALIZED library serializes every call, so the
+//! `Cell`/`RefCell` hot state stays and the no-ctx path still takes no
+//! lock and does not load the level. A `FI_THREAD_SAFE` grant is not a
+//! reason to advertise MULTIPLE.
 //!
 //! Under that Single-mode worker the contract is LOAD-BEARING: **every
 //! library interaction — posts, gets, quiet, held non-blocking request

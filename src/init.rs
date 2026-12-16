@@ -48,8 +48,10 @@
 //! to license a library call from another thread. Cross-thread request
 //! access, which the pre-Single (#45-review) invariant allowed, is
 //! undefined behavior (see `PutmemRequest`'s contract note). This is not
-//! SERIALIZED and not MULTIPLE: [`init_thread`] reports FUNNELED for
-//! those requests until slices 14/15 and 25/26. The level is an
+//! SERIALIZED when libfabric grants `FI_THREAD_DOMAIN` or
+//! `FI_THREAD_SAFE`, and not MULTIPLE: [`init_thread`] reports FUNNELED
+//! for a UCX request (slice 14) and for a libfabric grant that is
+//! neither of those. The level is an
 //! `AtomicI32` the no-ctx path does not load. The snapshot's lock-free
 //! reads are safe under this contract because publication happens-before
 //! [`init`] returns, and the snapshot allocation is never freed (see
@@ -328,28 +330,30 @@ fn leak_hot(hot: Option<Box<HotContext>>) {
 /// deprecated `SMA_*` name; when both are set the `SHMEM_*` one wins
 /// ([`crate::env::SpecVar::select`]).
 pub fn init() -> Result<()> {
-    init_with_level(crate::thread::ThreadLevel::Funneled)
+    init_with_level(crate::thread::ThreadLevel::Funneled).map(|_| ())
 }
 
 /// Initialize and report the thread level this build actually provides.
 ///
 /// [`crate::thread::ThreadLevel::Single`] and [`crate::thread::ThreadLevel::Funneled`] are provided as
-/// requested. [`crate::thread::ThreadLevel::Serialized`] and [`crate::thread::ThreadLevel::Multiple`]
-/// are not implemented in this slice (the worker mode is unchanged), so
-/// the honest lower level is [`crate::thread::ThreadLevel::Funneled`]. The call still
-/// succeeds: the spec's return code is 0, and the caller reads the
-/// provided level. A second call returns [`Error::AlreadyInitialized`]
+/// requested, on today's worker and today's libfabric grant.
+/// [`crate::thread::ThreadLevel::Serialized`] provides SERIALIZED on
+/// libfabric when the domain grant is `FI_THREAD_DOMAIN` or
+/// `FI_THREAD_SAFE`, and FUNNELED otherwise (init still succeeds). On
+/// UCX it provides FUNNELED until slice 14. [`crate::thread::ThreadLevel::Multiple`]
+/// provides that same SERIALIZED-or-FUNNELED answer, never MULTIPLE
+/// (slice 26). The spec's return code is 0 either way; the caller reads
+/// the provided level. A second call returns [`Error::AlreadyInitialized`]
 /// and does not change the level the first call provided.
 ///
 /// # Errors
 ///
 /// [`Error::AlreadyInitialized`] if the library is already initialized.
 /// Any other error is a real init failure, the same class as [`init`];
-/// the library is left uninitialized.
+/// the library is left uninitialized. A threading grant that is neither
+/// `FI_THREAD_DOMAIN` nor `FI_THREAD_SAFE` is not that failure.
 pub fn init_thread(requested: crate::thread::ThreadLevel) -> Result<crate::thread::ThreadLevel> {
-    let provided = requested.provide();
-    init_with_level(provided)?;
-    Ok(provided)
+    init_with_level(requested)
 }
 
 /// The thread level the last successful init provided.
@@ -369,7 +373,7 @@ pub fn query_thread() -> Result<crate::thread::ThreadLevel> {
     crate::thread::load_provided()
 }
 
-fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
+fn init_with_level(requested: crate::thread::ThreadLevel) -> Result<crate::thread::ThreadLevel> {
     let mut state = lock_state()?;
     if state.is_some() {
         return Err(Error::AlreadyInitialized);
@@ -425,13 +429,21 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     };
     crate::env::debug(format_args!("init: PMIx connected, {size} PEs"));
     let estimated_num_eps = size.saturating_sub(1).max(1);
+    // The backend reads the request while it negotiates (libfabric's
+    // threading hint). UCX ignores it until slice 14. Not a hot-path load.
+    crate::thread::arm_construction(requested);
     let transport = match Backend::new(estimated_num_eps) {
         Ok(transport) => transport,
         Err(error) => {
+            let _ = crate::thread::take_construction_provided();
             let _ = client.disconnect(None);
             return Err(error);
         }
     };
+    // Libfabric stores the grant's level. UCX does not, so the fallback
+    // is `provide` (FUNNELED for SERIALIZED and MULTIPLE).
+    let provided =
+        crate::thread::take_construction_provided().unwrap_or_else(|| requested.provide());
     // The heap registers the internal sync block (barrier counters, #75,
     // plus the collective framework's block, #80) past the user-visible
     // capacity, so the user still gets exactly the requested
@@ -648,11 +660,15 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     // Publish the level before the snapshot, so a query that observes
     // HOT also observes the level (Release here, Release in publish_hot,
     // Acquire in query_thread). The no-ctx path does not load it.
-    crate::thread::store_provided(level);
+    crate::thread::store_provided(provided);
     publish_hot(hot);
     crate::env::debug(format_args!("init: complete"));
-    crate::env::debug(format_args!("init: thread level {}", level.as_str()));
-    Ok(())
+    crate::env::debug(format_args!(
+        "init: thread level {} (requested {})",
+        provided.as_str(),
+        requested.as_str()
+    ));
+    Ok(provided)
 }
 
 /// Return this process's PE rank, mirroring `shmem_my_pe()`.

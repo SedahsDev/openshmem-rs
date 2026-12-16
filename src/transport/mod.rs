@@ -52,15 +52,14 @@
 //!
 //! ## Threading contract (the consumer's)
 //!
-//! Every backend runs under the crate's `SHMEM_THREAD_FUNNELED` contract
-//! (`shmem_init` provides FUNNELED): other threads may exist, but all
-//! interaction — startup, posts, gets, quiet/quiet_pe, held-request
-//! `test`/`wait`/drop, `finalize` — happens on the init thread. The
-//! worker is still `ThreadMode::Single`. The trait itself adds no
-//! synchronization and promises none; the concrete types carry the
-//! `!Send`/`!Sync` pins (see `ucx::UcxTransport` and
-//! `libfabric::FiTransport`) and the soundness audits. This is not
-//! SERIALIZED and not MULTIPLE.
+//! `shmem_init` provides FUNNELED. Other threads may exist, but on that
+//! path every library call happens on the init thread. The UCX worker is
+//! still `ThreadMode::Single` (slice 14 selects Serialized when asked).
+//! Libfabric `init_thread(SERIALIZED)` provides SERIALIZED when the
+//! domain grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`; the caller
+//! serializes every call, so the trait still adds no lock. The concrete
+//! types stay `!Send`/`!Sync` (see `ucx::UcxTransport` and
+//! `libfabric::FiTransport`). This is not MULTIPLE.
 //!
 //! ## Worker/progress mapping
 //!

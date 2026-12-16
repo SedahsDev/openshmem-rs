@@ -33,11 +33,14 @@
 //!
 //! `shmem_init` provides `SHMEM_THREAD_FUNNELED` (decision D1): other
 //! threads may exist, but only the thread that called `shmem_init` or
-//! `shmem_init_thread` may call the library. The worker is still
-//! single-threaded; a library call from another thread is undefined
-//! behavior. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` and
-//! `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` return 0 and provide
-//! `SHMEM_THREAD_FUNNELED` until later slices raise the level.
+//! `shmem_init_thread(SHMEM_THREAD_FUNNELED|SHMEM_THREAD_SINGLE)` may
+//! call the library. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` returns
+//! 0 and provides `SHMEM_THREAD_SERIALIZED` on libfabric when the domain
+//! grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`, and
+//! `SHMEM_THREAD_FUNNELED` otherwise (including the UCX backend, until
+//! slice 14). `SHMEM_THREAD_MULTIPLE` provides that same level, never
+//! `SHMEM_THREAD_MULTIPLE`. The caller of a SERIALIZED library serializes
+//! every call. The no-ctx path does not take a lock.
 //! `shmem_query_thread` reports exactly the level that was provided.
 
 use std::ffi::{c_char, c_int, c_void};
@@ -199,8 +202,11 @@ fn register_implicit_finalize() {
 ///
 /// Initializes like [`shmem_init`] and writes the level actually
 /// provided. 0 on success, including when the provided level is lower
-/// than requested (this build provides `SINGLE` or `FUNNELED` only;
-/// `SERIALIZED` and `MULTIPLE` provide `FUNNELED`). Nonzero is a real
+/// than requested. `SERIALIZED` provides `SERIALIZED` on libfabric when
+/// the domain grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`, and
+/// `FUNNELED` otherwise (the UCX backend until slice 14, and a libfabric
+/// grant that is neither). `MULTIPLE` provides that same level, never
+/// `MULTIPLE`. Nonzero is a real
 /// init failure or a `requested`/`provided` the spec does not allow;
 /// the library is left uninitialized and `*provided` is not written.
 /// A second init is the current `AlreadyInitialized` no-op: return 0

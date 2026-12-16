@@ -23,6 +23,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Libfabric thread level follows the request (#142, slice 15 of #126).**
+  `init_thread(SERIALIZED)` hints `FI_THREAD_DOMAIN` and provides
+  `SERIALIZED` when the grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`
+  (stronger; `tcp;ofi_rxm` 1.22.0 returns SAFE for a DOMAIN hint). If
+  neither is granted, the call provides `FUNNELED` and still succeeds.
+  `SINGLE` and `FUNNELED` keep today's grant. `shmem_init` stays
+  `FUNNELED`. `init_thread(MULTIPLE)` provides that SERIALIZED answer
+  when the grant allows, otherwise `FUNNELED`, never `MULTIPLE`. The
+  `progress-thread` feature still hints and requires `FI_THREAD_SAFE`
+  and still takes no crate lock. No `Cell`/`RefCell` is replaced.
+  Version macros stay 1/3.
+
 - **Fetching bitwise AMOs (#134, slice 08 of #126).** `FetchAmoOp::And`
   and `Or`. libfabric maps them to `fi_fetch_atomic` `FI_BAND` / `FI_BOR`
   (1.22.0 `tcp;ofi_rxm` accepts those on the 32/64-bit integer types;

@@ -74,21 +74,36 @@ for np in "${nps[@]}"; do
     done
 done
 
-# query_thread.c (#140): one process per mode (PMIx cannot re-init). Each
-# PE prints "query_thread <mode> provided=<level>" and exits 0. The bad
-# mode's follow-up is init_thread(SINGLE), so a secret FUNNELED init fails
-# inside the binary (rc != 0), not only in this grep.
+# query_thread.c (#140, libfabric expectation #142): one process per mode
+# (PMIx cannot re-init). Each PE prints "query_thread <mode> provided=<level>"
+# and exits 0. The bad mode's follow-up is init_thread(SINGLE), so a secret
+# FUNNELED init fails inside the binary (rc != 0), not only in this grep.
+# serialized/multiple: UCX still provides FUNNELED (slice 14). libfabric
+# provides SERIALIZED when the linked lib is libfabric (tcp;ofi_rxm grants
+# FI_THREAD_SAFE, which this slice accepts). The number is argv[2].
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
     "$here/tests-c/query_thread.c"; then
     echo "BUILD FAIL query_thread"
     exit 1
+fi
+qt_lib=$(ldd "$out/query_thread" | sed -n 's/.*libopenshmem\.so => \([^ ]*\).*/\1/p')
+qt_lf=0
+qt_serialized=1
+qt_multiple=1
+if [ -n "$qt_lib" ] && ldd "$qt_lib" | grep -q 'libfabric\.so'; then
+    qt_lf=1
+    qt_serialized=2
+    qt_multiple=2
 fi
 qt_modes=(init single funneled serialized multiple bad)
 for np in "${nps[@]}"; do
     for mode in "${qt_modes[@]}"; do
         name="query_thread/$mode"
         log="$out/query_thread.$mode.np$np.log"
-        timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" \
+        extra=()
+        if [ "$mode" = serialized ]; then extra=("$qt_serialized"); fi
+        if [ "$mode" = multiple ]; then extra=("$qt_multiple"); fi
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" "${extra[@]}" \
             > "$log" 2>&1 < /dev/null
         rc=$?
         noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
@@ -102,6 +117,46 @@ for np in "${nps[@]}"; do
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
 done
+
+# lf_thread_level.c (#142): libfabric only. init_thread(SERIALIZED) provides
+# SERIALIZED. SMA_DEBUG prints the grant. tcp;ofi_rxm raises a DOMAIN request
+# to FI_THREAD_SAFE; the row says so. A DOMAIN-only provider (sockets, shm,
+# udp;ofi_rxd grant DOMAIN when asked) is not this DVM provider — the unit
+# test's fake grant covers that branch, and a sockets child covers the real
+# grant when that provider opens.
+if [ "$qt_lf" -eq 1 ]; then
+    if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/lf_thread_level" \
+        "$here/tests-c/lf_thread_level.c"; then
+        echo "BUILD FAIL lf_thread_level"
+        exit 1
+    fi
+    for np in "${nps[@]}"; do
+        for mode in serialized multiple funneled; do
+            name="lf_thread_level/$mode"
+            log="$out/lf_thread_level.$mode.np$np.log"
+            timeout 120 env SMA_DEBUG=1 SHMEM_DEBUG=1 "$here/bin/oshrun" -np "$np" \
+                "$out/lf_thread_level" "$mode" > "$log" 2>&1 < /dev/null
+            rc=$?
+            got=$(grep -c "lf_thread $mode provided=" "$log")
+            grant=$(grep -c "threading Safe" "$log" || true)
+            verdict=PASS
+            if [ "$rc" -ne 0 ] || [ "$got" -ne "$np" ]; then
+                verdict=FAIL
+                fail=1
+            fi
+            if [ "$mode" = serialized ] && [ "$grant" -eq 0 ]; then
+                verdict=FAIL
+                fail=1
+            fi
+            note=""
+            if [ "$mode" = serialized ]; then
+                note=" grant=FI_THREAD_SAFE (tcp;ofi_rxm raised a DOMAIN request; sockets unit test covers a real DOMAIN grant)"
+            fi
+            printf '%-4s np%-2s %-24s rc=%-3s lines=%s safe=%s%s  (%s)\n' \
+                "$verdict" "$np" "$name" "$rc" "$got" "$grant" "$note" "$log"
+        done
+    done
+fi
 
 # sync.c (#138): happy path at every np, plus the usage fatals. Absence
 # of quiet is the Rust counter test, not a put-visibility row: on
