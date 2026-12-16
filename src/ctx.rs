@@ -388,8 +388,19 @@ fn live<'a>(handle: CtxHandle) -> Result<&'a CtxObject> {
 /// transport error if the context's worker (UCX) or endpoint
 /// (libfabric) cannot be created. The C shim (`openshmem-c/src/ctx.rs`)
 /// maps every one of them to a nonzero `shmem_ctx_create` return and never
-/// takes its fatal path.
+/// takes its fatal path. With `SHMEM_DEBUG` set, the error is printed as a
+/// debug line, since the C return value cannot carry it.
 pub fn ctx_create(options: i64) -> Result<CtxHandle> {
+    let result = try_ctx_create(options);
+    if let Err(error) = &result {
+        crate::env::debug(format_args!(
+            "ctx_create(options {options:#x}) failed, no context created: {error}"
+        ));
+    }
+    result
+}
+
+fn try_ctx_create(options: i64) -> Result<CtxHandle> {
     let options = CtxOptions::parse(options)?;
     if !crate::init::is_initialized() {
         return Err(Error::NotInitialized);

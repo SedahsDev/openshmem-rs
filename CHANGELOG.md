@@ -30,7 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   option bits, a full context table, a worker or endpoint the transport
   cannot create, a call before init, a NULL `ctx`) returns nonzero,
   writes nothing, and never takes the fatal path; the library stays
-  usable. `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)`, and a destroyed or
+  usable. With `SHMEM_DEBUG` set, the reason is printed as a debug line.
+  `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)`, and a destroyed or
   malformed handle passed to destroy, quiet or fence, are fatal usage
   errors like the other usage errors. Destroy of a live context quiets it,
   then frees it. `shmem_ctx_quiet` / `shmem_ctx_fence` on
@@ -51,7 +52,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   / `ctx_fence` are public; the context RMA/AMO entries stay
   crate-internal. New `tests-c/ctx_create.c` (dvm_smoke rows `ok` and
   `exhaust`) and `tools/ctx_usage_check.sh` (the usage fatals, also run
-  by `dvm_smoke.sh`). No context RMA or AMO symbols yet (slices 19, 20).
+  by `dvm_smoke.sh`). No context RMA or AMO symbols yet (slices 19, 20):
+  `shmem_ctx_pipelined_reduce` stays a 1.4 spec-example xfail (the derived
+  list now names only `shmem_ctx_int_put_nbi`), and the 14 `expected-fail-sos145.txt`
+  rows stay link failures with their reasons narrowed to the context RMA
+  and AMO names the unit145 run still reports.
 - **libfabric communication contexts, Rust side (#144, slice 17 of
   #126).** The context methods #143 added to the transport trait are
   implemented for libfabric. Each context is one more endpoint on the
