@@ -194,11 +194,17 @@ impl Counter for AtomicU64 {
 
     #[inline]
     fn retire(&self, observed: u64) {
-        // `fetch_update` returns `Err` only when the closure does; this
-        // one always answers `Some`.
-        let _ = self.fetch_update(Ordering::Release, Ordering::Relaxed, |count| {
-            Some(count.saturating_sub(observed))
-        });
+        // A compare-exchange loop rather than `fetch_update` (deprecated
+        // in newer toolchains in favour of `try_update`, which older ones
+        // lack).
+        let mut count = self.load(Ordering::Relaxed);
+        loop {
+            let next = count.saturating_sub(observed);
+            match self.compare_exchange_weak(count, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => count = now,
+            }
+        }
     }
 }
 

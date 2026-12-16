@@ -139,7 +139,7 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
     ),
     (
         "src/transport/state.rs",
-        "self.fetch_update(Ordering::Release, Ordering::Relaxed, |count| {",
+        "match self.compare_exchange_weak(count, next, Ordering::Release, Ordering::Relaxed) {",
         "Shareable context bookkeeping count retirement, saturating (process-private AtomicU64)",
     ),
 ];
