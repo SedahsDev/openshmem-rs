@@ -65,6 +65,17 @@
 //! reads are safe because publication happens-before [`init`] returns,
 //! and the snapshot allocation is never freed (see [`finalize`]'s leak
 //! note).
+//!
+//! Per-context bookkeeping (UCX's released-nbi count and endpoint slots;
+//! libfabric's posted / drained counts, completion inbox and read-fence
+//! tables) is typed by a state model (`crate::transport::state`):
+//! `OneThread` (`Cell` / `RefCell` / `OnceCell`) for every context this
+//! build creates, including the default one, and `Shareable` (atomics, a
+//! per-context mutex, `OnceLock`) for the shareable contexts MULTIPLE
+//! will publish. The model is a type parameter, so FUNNELED pays no lock
+//! and no atomic read-modify-write for it. No data-plane wait runs with
+//! the lifecycle mutex held (malloc/free and `ctx_destroy` release it
+//! first; test builds check every wait, `assert_lifecycle_released`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -152,8 +163,12 @@ pub(crate) struct ShmemState {
 // is the consumer-boundary assertion for that contract; it is NOT a
 // license to touch the PE's state concurrently, and there is deliberately
 // no `Sync` impl — none of the statics in this crate require it. MULTIPLE
-// is not provided. If a shareable surface is added, this impl and the
-// worker-mode request must be re-audited.
+// is not provided. The per-context state a MULTIPLE surface needs exists
+// (`crate::transport::state`: a `Shareable` context's counts are atomics
+// and its tables sit behind a per-context mutex that is never held
+// across a remote wait), but every context this build publishes is
+// `OneThread`. When slices 25/26 publish a shareable context, this impl
+// and the worker-mode request must be re-audited.
 unsafe impl Send for ShmemState {}
 
 /// Everything the post-init API surface needs, immutable until `finalize`.
@@ -234,9 +249,86 @@ fn state() -> &'static Mutex<Option<ShmemState>> {
     STATE.get_or_init(|| Mutex::new(None))
 }
 
-fn lock_state() -> Result<std::sync::MutexGuard<'static, Option<ShmemState>>> {
+/// The lifecycle `STATE` mutex guard.
+///
+/// A plain newtype over the `MutexGuard` in release builds. Test builds
+/// also count, per thread, the guards this thread holds, so
+/// [`assert_lifecycle_released`] can prove that no data-plane wait
+/// (quiet, a barrier signal wait, a lock or `wait_until` poll) runs with
+/// the lifecycle mutex held: malloc/free release it before their
+/// implicit barrier, `ctx_destroy` before its implicit quiet, and
+/// `clear_lock` never takes it (design §3; slice 21). `init` and
+/// `finalize` hold it across their own bootstrap and teardown waits by
+/// design (they are the lifecycle, and no other library call may run
+/// concurrently with them).
+struct LifecycleGuard(std::sync::MutexGuard<'static, Option<ShmemState>>);
+
+impl LifecycleGuard {
+    fn new(guard: std::sync::MutexGuard<'static, Option<ShmemState>>) -> Self {
+        #[cfg(test)]
+        LIFECYCLE_HELD.with(|held| held.set(held.get() + 1));
+        Self(guard)
+    }
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        LIFECYCLE_HELD.with(|held| held.set(held.get() - 1));
+    }
+}
+
+impl std::ops::Deref for LifecycleGuard {
+    type Target = Option<ShmemState>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LifecycleGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lifecycle guards this thread holds (test builds only).
+    static LIFECYCLE_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// [`assert_lifecycle_released`] calls this thread has made.
+    static LIFECYCLE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Called at the entry of every data-plane wait (`rma::quiet`,
+/// `rma::quiet_pe`, `rma::ctx_quiet`, the barrier engine's signal wait,
+/// `sync::progress_until`): test builds panic if this thread holds the
+/// lifecycle mutex, naming `site`. Release builds compile it to nothing.
+#[inline(always)]
+pub(crate) fn assert_lifecycle_released(site: &'static str) {
+    #[cfg(test)]
+    {
+        LIFECYCLE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        assert_eq!(
+            LIFECYCLE_HELD.with(std::cell::Cell::get),
+            0,
+            "{site}: a data-plane wait ran with the lifecycle mutex held"
+        );
+    }
+    #[cfg(not(test))]
+    let _ = site;
+}
+
+/// How many [`assert_lifecycle_released`] checks this thread has made.
+#[cfg(test)]
+pub(crate) fn lifecycle_checks() -> u64 {
+    LIFECYCLE_CHECKS.with(std::cell::Cell::get)
+}
+
+fn lock_state() -> Result<LifecycleGuard> {
     state()
         .lock()
+        .map(LifecycleGuard::new)
         .map_err(|_| Error::Internal("lifecycle state lock poisoned"))
 }
 
@@ -734,12 +826,15 @@ pub fn is_initialized() -> bool {
 /// computing outside the library (still #59).
 ///
 /// The PMIx client proc is read under the lifecycle mutex; the wait loop
-/// runs without it (single-thread contract — there is no contender).
+/// runs without it. That is required, not a style choice: at MULTIPLE
+/// (slices 25/26) another thread's `shmem_malloc` or `shmem_ctx_create`
+/// takes the same mutex and must not block behind this wait
+/// (`threads_intro.tex` item 3). Test builds check it at every
+/// data-plane wait ([`assert_lifecycle_released`]).
 pub fn barrier_all_oob() -> Result<()> {
     crate::rma::quiet()?;
     // Clone the client out so the wait loop runs WITHOUT the lifecycle
-    // mutex (single-thread contract — there is no contender, but the
-    // lock discipline stays as it was).
+    // mutex (the guard drops at the end of this statement).
     let client = with_state_mut(|state| Ok(state.client.clone()))?;
     fence_nb_wait(&client, || {
         with_hot(|hot| {
@@ -1746,7 +1841,8 @@ pub fn finalize() -> Result<()> {
     // Teardown barrier: no nb request's worker clone may outlive the UCX
     // context this function is about to destroy. The ledger is polled
     // through an `Arc`; under the Single-mode worker requests are dropped
-    // on the PE's owning thread (the single-thread contract), so this is
+    // on the PE's owning thread (requests are `!Send`, so they drop on
+    // the thread that posted them), so this is
     // a same-thread usage barrier rather than a cross-thread wait.
     let outstanding = shmem_state.transport.outstanding_requests();
     let deadline = std::time::Instant::now() + FINALIZE_REQUEST_DRAIN_TIMEOUT;
@@ -2127,5 +2223,106 @@ mod tests {
         let observed = crate::rma::get::<u64>(peer, offset, 1).expect("cross-PE get");
         assert_eq!(observed, vec![peer as u64]);
         crate::init::finalize().expect("PMIx finalize");
+    }
+
+    /// Slice 21, under a PMIx DVM (np >= 2; one test per launch):
+    ///
+    /// - after `shmem_init` the provided level is FUNNELED and, on UCX
+    ///   without `progress-thread`, the published default worker is the
+    ///   lock-free `StWorker` (the FUNNELED put path takes no mutex);
+    /// - `shmem_malloc`'s shape (`symheap::malloc`, then the exit
+    ///   `barrier_all`, as `openshmem-c/src/memory.rs` calls them)
+    ///   releases the lifecycle mutex before the barrier waits; so does
+    ///   `shmem_free`'s (entry barrier, then `symheap::free`, then any
+    ///   later barrier); the barrier's signal wait and its quiet reached
+    ///   the lifecycle check (which panics if this thread still holds the
+    ///   mutex);
+    /// - `clear_lock` quiets the default context only (exactly one
+    ///   `rma::quiet` entry; it takes no context argument, so it cannot
+    ///   reach one), and that quiet and the hand-off wait run with no
+    ///   lifecycle mutex held;
+    /// - `ctx_destroy`'s implicit quiet runs after the mutex is released.
+    ///
+    /// What it does not show: that another THREAD could run while this
+    /// one waits (no MULTIPLE in this slice; slices 25/26 add that test),
+    /// or that the context's put was still in flight at the lock release
+    /// (shared memory completes puts inline).
+    #[test]
+    #[ignore = "requires a live PMIx server / PRRTE DVM"]
+    fn dvm_funneled_state_model_waits_run_without_the_lifecycle_mutex() {
+        use crate::thread::ThreadLevel;
+        init().expect("init");
+        assert_eq!(
+            crate::thread::load_provided().expect("level"),
+            ThreadLevel::Funneled
+        );
+        #[cfg(all(feature = "ucx", not(feature = "progress-thread")))]
+        assert!(
+            with_hot(|hot| Ok(hot.transport.uses_st_worker())).expect("hot"),
+            "shmem_init publishes StWorker"
+        );
+        let me = my_pe().expect("rank") as usize;
+        let n = n_pes().expect("size");
+        let right = (me + 1) % n;
+        let held = || LIFECYCLE_HELD.with(std::cell::Cell::get);
+
+        // shmem_malloc = allocate, then the implicit barrier.
+        let checks = lifecycle_checks();
+        let block = crate::symheap::malloc(64).expect("malloc");
+        assert_eq!(held(), 0, "malloc returned with the lifecycle mutex held");
+        crate::barrier::barrier_all().expect("malloc's implicit barrier");
+        assert!(
+            lifecycle_checks() >= checks + 2,
+            "the barrier's quiet and signal wait ran their lifecycle check"
+        );
+        let base = crate::symheap::heap_base().expect("base");
+        let offset = block.offset_from(base).expect("offset");
+        let local = crate::symheap::malloc_local_ptr(block)
+            .expect("local")
+            .cast::<u64>();
+        for word in 0..8 {
+            // SAFETY: inside the fresh 64-byte allocation; no peer touches
+            // it before the barrier below.
+            unsafe { local.add(word).write_volatile(0) };
+        }
+        crate::barrier::barrier_all().expect("zeroed");
+
+        // A context put, then the default-only clear_lock.
+        let ctx = crate::ctx::ctx_create(0).expect("ctx_create");
+        crate::lock::set_lock(offset).expect("set_lock");
+        crate::rma::ctx_putmem(ctx, right, &[me as u8 + 1; 8], offset + 16).expect("ctx put");
+        let quiets = crate::rma::quiet_calls();
+        let checks = lifecycle_checks();
+        crate::lock::clear_lock(offset).expect("clear_lock");
+        assert_eq!(
+            crate::rma::quiet_calls() - quiets,
+            1,
+            "clear_lock ran exactly one default-context quiet"
+        );
+        assert!(lifecycle_checks() > checks, "its quiet ran the check");
+        assert_eq!(held(), 0);
+        crate::rma::ctx_quiet(ctx).expect("the context's own quiet");
+        let checks = lifecycle_checks();
+        crate::ctx::ctx_destroy(ctx).expect("ctx_destroy");
+        assert!(
+            lifecycle_checks() > checks,
+            "ctx_destroy's implicit quiet ran after the mutex was released"
+        );
+        crate::barrier::barrier_all().expect("puts visible");
+        let landed = crate::rma::getmem(me, offset + 16, 8).expect("local get");
+        let left = (me + n - 1) % n;
+        assert_eq!(landed, vec![left as u8 + 1; 8], "the left PE's context put");
+
+        // shmem_free = the entry barrier, then free (memory.rs); a later
+        // barrier must not find the mutex still held either.
+        let checks = lifecycle_checks();
+        crate::barrier::barrier_all().expect("free's entry barrier");
+        assert!(lifecycle_checks() >= checks + 2);
+        crate::symheap::free(block).expect("free");
+        assert_eq!(held(), 0, "free returned with the lifecycle mutex held");
+        let checks = lifecycle_checks();
+        crate::barrier::barrier_all().expect("barrier after free");
+        assert!(lifecycle_checks() >= checks + 2);
+        finalize().expect("finalize");
     }
 }

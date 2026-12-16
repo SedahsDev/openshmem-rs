@@ -23,6 +23,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Per-context state model for MULTIPLE, Rust internals (#148, slice 21
+  of #126).** Context bookkeeping is typed by a state model chosen by a
+  type parameter (`transport::state`): `OneThread` keeps `Cell` /
+  `RefCell` / `OnceCell`, and `Shareable` uses `AtomicU64`, a
+  per-context `Mutex` and `OnceLock`. This covers UCX's released-nbi
+  count and endpoint slots, and libfabric's posted and drained counts,
+  completion inbox and read-fence tables (one mutex per lane). Every
+  context this build creates, including the default one, is `OneThread`.
+  MULTIPLE is still not provided, and the release code of the FUNNELED
+  put/nbi/quiet path is unchanged (UCX instruction streams are identical
+  to main's). A table borrow is never held across a post or a wait. Test
+  builds panic if one is, and also panic if any data-plane wait (quiet,
+  barrier signal wait, `progress_until`, `ctx_destroy`'s quiet) runs
+  with the lifecycle mutex held. Context first touch on libfabric now
+  reads a frozen address table instead of the transport's `RefCell`.
+  SAFETY and threading text that named a "single-thread contract" now
+  cites the finalize ordering rule (`shmem_finalize.tex`).
+
 - **libfabric communication contexts, Rust side (#144, slice 17 of
   #126).** The context methods #143 added to the transport trait are
   implemented for libfabric. Each context is one more endpoint on the

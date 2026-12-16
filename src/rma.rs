@@ -1114,7 +1114,11 @@ fn in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> bool
 /// by `init_thread(SERIALIZED)` / `init_thread(MULTIPLE)` or by the
 /// `progress-thread` feature, takes the worker mutex inside the
 /// transport; this function does not. `shmem_init` (FUNNELED) must not
-/// grow a lock, an atomic RMW, or a thread here.
+/// grow a lock, an atomic RMW, or a thread here. The default context's
+/// bookkeeping is `OneThread` state (`crate::transport::state`: plain
+/// `Cell` loads and stores, chosen by type, not by a runtime branch); the
+/// `Shareable` model's atomics and mutexes are never instantiated on
+/// this path.
 pub fn putmem(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<()> {
     // No-ctx hot path (D1): do not load the thread level, do not take a
     // lock, do not consult the context registry. One snapshot load.
@@ -1934,6 +1938,10 @@ pub fn quiet() -> Result<()> {
     // quieted and then returned Usage would still move the counter.
     #[cfg(test)]
     QUIET_CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
+    // No process mutex is held across this wait: barrier_all, the
+    // allocation barriers and `clear_lock` reach it with the lifecycle
+    // mutex released (test builds check; nothing in release).
+    crate::init::assert_lifecycle_released("rma::quiet");
     crate::init::with_hot(|hot| {
         let endpoints: Vec<&<Backend as Transport>::Ep> =
             hot.peers.iter().flatten().map(|peer| &peer.ep).collect();
@@ -1979,6 +1987,7 @@ pub(crate) fn quiet_calls() -> u64 {
 /// `progress-thread` feature, the endpoint flush holds the worker mutex
 /// for the wait. libfabric takes no crate lock at any level.
 pub fn quiet_pe(pe: usize) -> Result<()> {
+    crate::init::assert_lifecycle_released("rma::quiet_pe");
     crate::init::with_hot(|hot| {
         let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
         let peer = hot
@@ -2247,6 +2256,7 @@ pub(crate) fn ctx_quiet(ctx: crate::ctx::CtxHandle) -> Result<()> {
     if ctx.is_default() {
         return quiet();
     }
+    crate::init::assert_lifecycle_released("rma::ctx_quiet");
     crate::init::with_hot(|hot| {
         crate::ctx::with_ctx(ctx, |object| hot.transport.ctx_quiet(object.resources()))
     })

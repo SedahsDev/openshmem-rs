@@ -278,6 +278,7 @@ use libfabric_rs::{
 use crate::addr::{Segment, SymAddr};
 use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
+use crate::transport::state::{Book, Counter, OnceSlot, OneThread, Shareable, StateModel};
 use crate::transport::{
     AmoOp, AmoPostOp, AmoWidth, CtxThreading, FetchAmoOp, GetOpHandle, HeapSegment,
     OutstandingRequests, PeerRecord, PeerSegment, PutOpHandle, Transport, TransportCapabilities,
@@ -853,15 +854,35 @@ struct OpCtx(
     u8,
 );
 
+/// One completed-but-unclaimed operation's correlation identity: the
+/// address of its `Box<OpCtx>` (see [`OpCtx`]), or null for a
+/// fire-and-forget posted AMO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpToken(*mut c_void);
+
+// SAFETY: an `OpToken` is an address used only as a key: the inbox
+// compares it with `==` and hands it back to the one handle that owns the
+// `Box<OpCtx>` behind it (which reclaims it on its own thread). Nothing
+// reads or writes through it, so moving the address to another thread
+// moves no access. `Send` is what a `Shareable` inbox (`Mutex<Vec<..>>`)
+// needs to be `Sync`.
+unsafe impl Send for OpToken {}
+
 /// The transport's shared progress state: the TX completion queue (the
 /// per-op correlation drain surface) and the inbox of completed
 /// contexts. Shared with the nb op handles through an `Arc` — the
-/// handles keep this alive. The `RefCell`/`Cell` interior mutability is
-/// sound because only the application thread inside the library touches
-/// it: the init thread at FUNNELED, one thread at a time (ordered by the
-/// program's serialization) at SERIALIZED. MULTIPLE is not provided, and
-/// the progress thread never touches it. No lock exists by design.
-struct FiInner {
+/// handles keep this alive.
+///
+/// The bookkeeping (inbox, completion and error counts) is held in the
+/// state model `M` (`crate::transport::state`). Every lane in this build
+/// is [`OneThread`] (`RefCell` / `Cell`): sound because only the
+/// application thread inside the library touches it — the init thread at
+/// FUNNELED, one thread at a time (ordered by the program's
+/// serialization) at SERIALIZED — and the progress thread never does.
+/// MULTIPLE is not provided; a shareable lane (slice 26) is the
+/// [`Shareable`] model over the same code (a per-lane `Mutex` inbox,
+/// atomic counts). No lock exists in the one-thread model.
+struct FiInner<M: StateModel = OneThread> {
     /// The TX CQ transmit completions arrive on (tagged-format entries;
     /// data ops carry `op_context`, the correlation key).
     tx_cq: Cq<'static>,
@@ -879,10 +900,10 @@ struct FiInner {
     /// arrival order. Entries for live ops are claimed by their
     /// handle; entries for abandoned (leaked-context) ops stay until
     /// process exit — bounded by the number of in-flight abandons.
-    inbox: RefCell<Vec<(*mut c_void, Option<FiError>)>>,
+    inbox: M::Book<Vec<(OpToken, Option<FiError>)>>,
     /// Error completions for context-less (fire-and-forget posted-AMO)
     /// ops — `quiet`'s only error surface for those.
-    unattributed_errors: Cell<u64>,
+    unattributed_errors: M::Count,
     /// Total TX completions the drain has observed (success and error,
     /// attributed and NULL-context alike) — the completion ledger
     /// `quiet`/`quiet_pe`/`fence` wait out against the transport's
@@ -892,10 +913,10 @@ struct FiInner {
     /// `FI_SEND` only and never counted an RMA or AMO completion; it is
     /// now bound `FI_SEND | FI_WRITE | FI_READ` and counts the same
     /// operations, pinned by a unit test, but nothing waits on it.)
-    completed: Cell<u64>,
+    completed: M::Count,
 }
 
-impl FiInner {
+impl<M: StateModel> FiInner<M> {
     /// One `FI_PROGRESS_MANUAL` progress round: drain the TX CQ into
     /// the inbox until it is empty (`-FI_EAGAIN`).
     ///
@@ -915,14 +936,15 @@ impl FiInner {
                         // Every drained entry is a completed op: the
                         // quiet ledger counts it FIRST (the count is
                         // what `wait_posted` waits out).
-                        self.completed.set(self.completed.get() + 1);
+                        self.completed.bump();
                         // NULL context = fire-and-forget posted AMO:
                         // its completion is progress only; do not flood
                         // the inbox.
                         if entry.op_context.is_null() {
                             continue;
                         }
-                        self.inbox.borrow_mut().push((entry.op_context, None));
+                        self.inbox
+                            .with(|inbox| inbox.push((OpToken(entry.op_context), None)));
                     }
                     Ok(None) => break,
                     Err(error) if error.0 == -FI_EAVAIL => {
@@ -931,14 +953,16 @@ impl FiInner {
                         // completed op too — the quiet ledger counts it.
                         match cq.readerr() {
                             Ok(err_entry) => {
-                                self.completed.set(self.completed.get() + 1);
+                                self.completed.bump();
                                 if err_entry.op_context.is_null() {
-                                    self.unattributed_errors
-                                        .set(self.unattributed_errors.get() + 1);
+                                    self.unattributed_errors.bump();
                                 } else {
-                                    self.inbox
-                                        .borrow_mut()
-                                        .push((err_entry.op_context, Some(err_entry.err)));
+                                    self.inbox.with(|inbox| {
+                                        inbox.push((
+                                            OpToken(err_entry.op_context),
+                                            Some(err_entry.err),
+                                        ))
+                                    });
                                 }
                             }
                             // No error entry after -FI_EAVAIL cannot
@@ -959,10 +983,17 @@ impl FiInner {
     /// `Some(None)` = completed successfully, `Some(Some(err))` =
     /// completed in error, `None` = still in flight.
     fn claim(&self, ctx: *mut c_void) -> Option<Option<FiError>> {
-        let mut inbox = self.inbox.borrow_mut();
-        let index = inbox.iter().position(|(c, _)| *c == ctx)?;
-        let (_, error) = inbox.remove(index);
-        Some(error)
+        self.inbox.with(|inbox| {
+            let index = inbox.iter().position(|(c, _)| c.0 == ctx)?;
+            let (_, error) = inbox.remove(index);
+            Some(error)
+        })
+    }
+
+    /// True when an attributed error completion waits in the inbox.
+    fn inbox_has_error(&self) -> bool {
+        self.inbox
+            .with(|inbox| inbox.iter().any(|(_, error)| error.is_some()))
     }
 
     /// Fresh progress state over a lane's two CQs.
@@ -970,9 +1001,9 @@ impl FiInner {
         Self {
             tx_cq,
             rx_cq,
-            inbox: RefCell::new(Vec::new()),
-            unattributed_errors: Cell::new(0),
-            completed: Cell::new(0),
+            inbox: Book::new(Vec::new()),
+            unattributed_errors: Counter::zero(),
+            completed: Counter::zero(),
         }
     }
 }
@@ -986,7 +1017,7 @@ type FiEp = Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static>;
 /// wait iteration, at least one per blocking call (#102).
 trait Rounds {
     /// One progress round for a lane whose own state is `own`.
-    fn round(&self, own: &FiInner) -> Result<()>;
+    fn round<M: StateModel>(&self, own: &FiInner<M>) -> Result<()>;
 }
 
 /// The default context's rounds: its own CQ drain, exactly the code the
@@ -996,7 +1027,7 @@ struct OwnRounds;
 
 impl Rounds for OwnRounds {
     #[inline(always)]
-    fn round(&self, own: &FiInner) -> Result<()> {
+    fn round<M: StateModel>(&self, own: &FiInner<M>) -> Result<()> {
         own.drive_progress()
     }
 }
@@ -1014,13 +1045,18 @@ impl Rounds for OwnRounds {
 /// `FI_PROGRESS_MANUAL` a PE whose only library calls are context waits
 /// would otherwise never accept a peer's context connection or apply its
 /// writes, and two such PEs waiting on each other would deadlock.
-struct CtxRounds<'t> {
-    default: &'t FiInner,
+///
+/// `D` is the default lane's state model: [`OneThread`] in this build.
+/// At MULTIPLE two threads' context waits drain the default lane at once,
+/// so slice 26 must publish that lane as [`Shareable`]; this parameter
+/// is where it plugs in.
+struct CtxRounds<'t, D: StateModel = OneThread> {
+    default: &'t FiInner<D>,
 }
 
-impl Rounds for CtxRounds<'_> {
+impl<D: StateModel> Rounds for CtxRounds<'_, D> {
     #[inline]
-    fn round(&self, own: &FiInner) -> Result<()> {
+    fn round<M: StateModel>(&self, own: &FiInner<M>) -> Result<()> {
         own.drive_progress()?;
         self.default.drive_progress()
     }
@@ -1036,16 +1072,24 @@ impl Rounds for CtxRounds<'_> {
 /// dirty peers, on that lane's endpoint. The domain, the memory
 /// registrations and the address vector are shared and are not here.
 ///
-/// `Cell`/`RefCell` state, no lock: only the one application thread
-/// inside the library touches a lane (the init thread at FUNNELED; one
-/// thread at a time at SERIALIZED; the creator thread for a
-/// single-threaded context, checked by `crate::ctx`).
+/// ## State model
+///
+/// The posted count and the read-fence tables are held in `M`
+/// (`crate::transport::state`). Every lane in this build is
+/// [`OneThread`] (`Cell` / `RefCell`, no lock): only the one application
+/// thread inside the library touches a lane (the init thread at
+/// FUNNELED; one thread at a time at SERIALIZED; the creator thread for
+/// a single-threaded context, checked by `crate::ctx`). A [`Shareable`]
+/// lane (slice 26: a shareable context at MULTIPLE, on `SafeDomain`
+/// handles) is the same code over an atomic posted count and one
+/// per-lane `Mutex` around the tables, which every caller copies out of
+/// and releases before it posts or waits ([`Self::read_fence`]).
 ///
 /// ## Field drop order is load-bearing
 ///
 /// `ep` is declared first, so `fi_close` runs on it before the TX
 /// counter and the CQs (in `shared`) it is bound to close.
-struct Lane {
+struct Lane<M: StateModel = OneThread> {
     /// The active endpoint (bound to the CQs in `shared`, `tx_cntr`, an
     /// RX counter, and the shared AV).
     ep: FiEp,
@@ -1059,7 +1103,7 @@ struct Lane {
     /// This lane's progress state (its TX and RX CQs live here). The
     /// default lane's is shared with the nb handles and `FiWorker`;
     /// closing the last `Arc` closes both CQs, after the endpoint.
-    shared: Arc<FiInner>,
+    shared: Arc<FiInner<M>>,
     /// The remote-completion mode negotiated at init (module docs). The
     /// same for every lane: every endpoint is opened from the one
     /// negotiated `fi_info` record.
@@ -1067,15 +1111,10 @@ struct Lane {
     /// Total transmits posted on this endpoint (writes, reads, atomics —
     /// every op its CQs will report a completion for). This lane's
     /// `quiet`/`fence` wait for its CQ drain count to cover this.
-    posted: Cell<u64>,
-    /// Read-fence mode only: one record per peer slot (the index is
-    /// [`FiPeerEndpoint::index`]), the per-peer `DIRTY_*` bits, and the
-    /// list of peers whose bits are set (so `quiet` visits only the
-    /// peers written on this endpoint since its last quiet, never all
-    /// PEs). Untouched in delivery-complete mode beyond the sizing.
-    fence_peers: RefCell<Vec<FencePeer>>,
-    dirty: RefCell<Vec<u8>>,
-    dirty_list: RefCell<Vec<u32>>,
+    posted: M::Count,
+    /// Read-fence mode only: this lane's [`FenceTables`]. Untouched in
+    /// delivery-complete mode beyond the sizing.
+    fence: M::Book<FenceTables>,
     /// Test-only fault injection (#120): when set, the next read
     /// fence's drain-count wait reports an error (after the wait itself
     /// ran), so the unit tests can drive [`Self::read_fence`]'s error
@@ -1083,6 +1122,56 @@ struct Lane {
     #[cfg(test)]
     fail_next_fence_wait: Cell<bool>,
 }
+
+/// One lane's read-fence bookkeeping: one record per peer slot (the
+/// index is [`FiPeerEndpoint::index`]), the per-peer `DIRTY_*` bits, and
+/// the list of peers whose bits are set (so `quiet` visits only the
+/// peers written on this endpoint since its last quiet, never all PEs).
+#[derive(Debug, Default)]
+struct FenceTables {
+    peers: Vec<FencePeer>,
+    dirty: Vec<u8>,
+    list: Vec<u32>,
+}
+
+impl FenceTables {
+    /// `peer_slots` empty slots.
+    fn with_slots(peer_slots: usize) -> Self {
+        Self {
+            peers: vec![
+                FencePeer {
+                    fi_addr: libfabric_rs::FI_ADDR_UNSPEC,
+                    key: 0,
+                };
+                peer_slots
+            ],
+            dirty: vec![0; peer_slots],
+            list: Vec::new(),
+        }
+    }
+
+    /// Set `kind` on slot `index`, listing the slot on its first mark
+    /// since the last quiet.
+    #[inline]
+    fn mark(&mut self, index: u32, kind: u8) {
+        let slot = &mut self.dirty[index as usize];
+        if *slot == 0 {
+            self.list.push(index);
+        }
+        *slot |= kind;
+    }
+}
+
+// The shareable flavor of every per-lane table is `Send + Sync` (the
+// endpoint and CQ handles next to them are not: slice 26 replaces those
+// with `SafeDomain` handles).
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    shareable::<<Shareable as StateModel>::Count>();
+    shareable::<<Shareable as StateModel>::Book<FenceTables>>();
+    shareable::<<Shareable as StateModel>::Book<Vec<(OpToken, Option<FiError>)>>>();
+    shareable::<<Shareable as StateModel>::Once<FiPeerEndpoint>>();
+};
 
 /// A fully-addressed libfabric connection to one peer.
 ///
@@ -1287,11 +1376,19 @@ pub struct FiTransport {
     /// (`Verified`), or not requested.
     auto_progress: Cell<AutoProgress>,
     /// Every peer blob's `fi_getname` bytes and the `fi_addr_t` the one
-    /// `fi_av_insert` at `create_endpoint` returned for them (init time
-    /// only). A context resolves a peer's address here on first touch
-    /// instead of inserting it again (module docs, *Communication
-    /// contexts*).
+    /// `fi_av_insert` at `create_endpoint` returned for them. Written at
+    /// init only (the bootstrap's `create_endpoint` calls), on the init
+    /// thread; read once more by the first `ctx_create`, which freezes it
+    /// into [`Self::ctx_addresses`] under the lifecycle mutex. No context
+    /// path borrows this `RefCell`.
     addresses: RefCell<Vec<(Vec<u8>, libfabric_rs::FiAddr)>>,
+    /// The frozen copy of [`Self::addresses`] every context resolves a
+    /// peer's address in on first touch (module docs, *Communication
+    /// contexts*), instead of inserting it again. An immutable
+    /// `Arc<[..]>` behind a `OnceLock`, so two contexts' first touches on
+    /// two threads (MULTIPLE, slice 26) read it without sharing a
+    /// `RefCell` borrow flag.
+    ctx_addresses: std::sync::OnceLock<AddressTable>,
     /// The heap record (key + base), set by `register_heap`; the
     /// bootstrap's call order guarantees it exists before
     /// `packed_address`.
@@ -1431,8 +1528,10 @@ impl FiTransport {
         // build's `ProgressHandle` reads, and `std::thread::spawn` needs
         // that handle to be `'static` (libfabric-rs's "leak" pattern). It
         // is never closed; the endpoint bound to it still closes first at
-        // transport drop, and the progress thread is joined by `finalize`
-        // before any endpoint closes (crate::init, committed teardown).
+        // transport drop. `finalize` joins the progress thread after it
+        // destroys the leftover context endpoints (which never bind this
+        // counter) and before the default endpoint closes (crate::init,
+        // committed teardown).
         let rx_cntr: &'static Cntr<'static> = Box::leak(Box::new(
             domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?,
         ));
@@ -1534,6 +1633,7 @@ impl FiTransport {
                 AutoProgress::NotRequested
             }),
             addresses: RefCell::new(Vec::new()),
+            ctx_addresses: std::sync::OnceLock::new(),
             heap: RefCell::new(None),
             packed: std::cell::OnceCell::new(),
             outstanding: Arc::new(OutstandingRequests::default()),
@@ -1592,16 +1692,82 @@ impl FiTransport {
             default: &self.lane.shared,
         }
     }
+
+    /// A context's lane in the state model `M`: its own endpoint, TX/RX
+    /// CQs and counters on the shared domain, bound to the shared AV,
+    /// with `peer_slots` read-fence slots. Returns the lane and the
+    /// endpoint's RX counter, which must drop AFTER the lane (the
+    /// endpoint is bound to it): [`FiCtx`] declares them in that order,
+    /// and a `(lane, counter)` tuple drops `.0` first.
+    ///
+    /// [`Transport::ctx_create`] opens [`OneThread`] lanes. The unit tests
+    /// also open a [`Shareable`] one, to drive the shareable state over
+    /// the real data path on one thread (slice 26 adds the `SafeDomain`
+    /// handles a shared lane needs before two threads may enter it).
+    fn open_lane<M: StateModel>(&self, peer_slots: usize) -> Result<(Lane<M>, Cntr<'static>)> {
+        let info = self.info.first();
+        if self.lane.quiet == QuietMode::DeliveryComplete
+            && !info.tx_op_flags().contains(OpFlags::DELIVERY_COMPLETE)
+        {
+            return Err(Error::Internal(
+                "the negotiated fi_info record lost its FI_DELIVERY_COMPLETE tx default",
+            ));
+        }
+        let domain = self.domain;
+        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
+        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
+        let tx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
+        let rx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
+        // The same binds as the default endpoint (TX counter
+        // SEND|WRITE|READ, so it counts every RMA and AMO this endpoint
+        // initiates), except that the RX counter is the context's own:
+        // the progress thread's counter stays bound to the default
+        // endpoint only, so its `fi_cntr_read` never walks a context
+        // endpoint (libfabric-rs `gate.rs`; the provider's domain-wide
+        // tcp engine is ordered by its own lock there).
+        let ep = domain
+            .endpoint_cntr_with(
+                &info,
+                self.av,
+                &tx_cq,
+                &rx_cq,
+                &tx_cntr,
+                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                &rx_cntr,
+                CntrBind::RECV,
+            )
+            .map_err(Error::from)?;
+        // SAFETY: the context's endpoint transmute, justified exactly as
+        // the default one in `with_config`: the lifetime parameters are
+        // `PhantomData` over borrows of the LOCAL `tx_cq`/`rx_cq`/
+        // `tx_cntr`/`rx_cntr` (the AV and domain are `'static`, leaked).
+        // The endpoint, its TX counter and its CQs move into the returned
+        // lane, whose `ep` field drops first; the RX counter is returned
+        // beside it and the caller drops it after the lane (see this
+        // function's docs; `FiCtx` declares `lane` before `rx_cntr`).
+        // Moving the values does not move the libfabric objects (they
+        // hold the fids), so no extended borrow outlives its referent.
+        // Threading is unchanged (see `FiCtx`'s `## Threading`).
+        let ep: FiEp = unsafe { std::mem::transmute(ep) };
+        // One field type for both lanes: a context's progress state has
+        // no nb handle to share it with, so this `Arc` has one owner.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Arc::new(FiInner::<M>::new(tx_cq, rx_cq));
+        Ok((
+            Lane::new(ep, tx_cntr, shared, self.lane.quiet, peer_slots),
+            rx_cntr,
+        ))
+    }
 }
 
-impl Lane {
+impl<M: StateModel> Lane<M> {
     /// A lane over a freshly enabled endpoint, with `peer_slots` empty
     /// read-fence slots (the default lane grows its tables at
     /// `create_endpoint`; a context's has one slot per PE).
     fn new(
         ep: FiEp,
         tx_cntr: Cntr<'static>,
-        shared: Arc<FiInner>,
+        shared: Arc<FiInner<M>>,
         quiet: QuietMode,
         peer_slots: usize,
     ) -> Self {
@@ -1610,16 +1776,8 @@ impl Lane {
             tx_cntr,
             shared,
             quiet,
-            posted: Cell::new(0),
-            fence_peers: RefCell::new(vec![
-                FencePeer {
-                    fi_addr: libfabric_rs::FI_ADDR_UNSPEC,
-                    key: 0,
-                };
-                peer_slots
-            ]),
-            dirty: RefCell::new(vec![0; peer_slots]),
-            dirty_list: RefCell::new(Vec::new()),
+            posted: Counter::zero(),
+            fence: Book::new(FenceTables::with_slots(peer_slots)),
             #[cfg(test)]
             fail_next_fence_wait: Cell::new(false),
         }
@@ -1638,6 +1796,8 @@ impl Lane {
         mut post: impl FnMut(*mut c_void) -> std::result::Result<(), FiError>,
         ctx: *mut c_void,
     ) -> Result<()> {
+        // The retry loop can wait for a peer's handshake.
+        crate::transport::state::assert_no_book_held("libfabric post_retry");
         loop {
             match post(ctx) {
                 Ok(()) => return Ok(()),
@@ -1662,7 +1822,7 @@ impl Lane {
         ctx: *mut c_void,
     ) -> Result<()> {
         self.post_retry(rounds, post, ctx)?;
-        self.posted.set(self.posted.get() + 1);
+        self.posted.bump();
         Ok(())
     }
 
@@ -1670,6 +1830,7 @@ impl Lane {
     /// entry. Returns the claimed error, if the op completed in error.
     #[inline]
     fn wait_ctx(&self, rounds: &impl Rounds, ctx: *mut c_void) -> Result<()> {
+        crate::transport::state::assert_no_book_held("libfabric wait_ctx");
         loop {
             rounds.round(&self.shared)?;
             match self.shared.claim(ctx) {
@@ -1693,7 +1854,17 @@ impl Lane {
     /// fence otherwise. Only THIS lane's posted count and CQs are
     /// waited on: a context's `rounds` also progress the default lane,
     /// but never wait for its ledger.
+    ///
+    /// The count argument is exact for one thread at a time. On a
+    /// [`Shareable`] lane with another thread posting during the wait,
+    /// "the drain observed `target` completions" can include completions
+    /// of operations posted after the snapshot (the provider may complete
+    /// out of order), so it does not by itself prove the first `target`
+    /// operations complete. Slice 26 must settle that before a shareable
+    /// lane is published (module docs of `crate::transport::state`; the
+    /// slice 21 PR body lists it).
     fn wait_posted(&self, rounds: &impl Rounds) -> Result<()> {
+        crate::transport::state::assert_no_book_held("libfabric wait_posted");
         let target = self.posted.get();
         let error_baseline = self.shared.unattributed_errors.get();
         loop {
@@ -1710,13 +1881,7 @@ impl Lane {
                 // handles to claim — but a quiet that leaves a failed
                 // op unreported would be dishonest: surface the fact
                 // (not the specific op) here.
-                if self
-                    .shared
-                    .inbox
-                    .borrow()
-                    .iter()
-                    .any(|(_, error)| error.is_some())
-                {
+                if self.shared.inbox_has_error() {
                     return Err(Error::Internal(
                         "a posted operation completed in error before quiet; \
                          its own handle surfaces the detailed status",
@@ -1734,35 +1899,34 @@ impl Lane {
     /// before the next nbi post. The count includes every transmit, nbi or
     /// not; only the nbi posts check it.
     fn drain_nbi_at_bound(&self, rounds: &impl Rounds) -> Result<()> {
-        let outstanding = self
-            .posted
-            .get()
-            .saturating_sub(self.shared.completed.get());
-        if outstanding >= crate::transport::NBI_OUTSTANDING_BOUND as u64 {
+        if self.outstanding() >= crate::transport::NBI_OUTSTANDING_BOUND as u64 {
             self.wait_posted(rounds)?;
         }
         Ok(())
     }
 
+    /// Transmits posted on this lane and not yet drained from its CQs:
+    /// what the nbi bound counts (the libfabric counterpart of UCX's
+    /// released-request count), per lane.
+    #[inline]
+    fn outstanding(&self) -> u64 {
+        self.posted
+            .get()
+            .saturating_sub(self.shared.completed.get())
+    }
+
     /// Remember that `peer` needs a read fence of `kind` at the next
     /// quiet. A single predictable branch under delivery complete (the
-    /// mode `tcp;ofi_rxm` negotiates); a bit test, and on the first mark
-    /// since the last quiet one push, under the read fence. Single-thread
-    /// state (no lock, no atomic).
+    /// mode `tcp;ofi_rxm` negotiates); under the read fence, a bit test
+    /// and, on the first mark since the last quiet, one push, inside one
+    /// short table borrow (no lock and no atomic on a [`OneThread`]
+    /// lane; the lane's mutex on a [`Shareable`] one, never held across
+    /// the post that follows).
     #[inline]
     fn mark_dirty(&self, peer: &FiPeerEndpoint, kind: u8) {
         if self.quiet == QuietMode::ReadFence {
-            self.mark_dirty_index(peer.index, kind);
+            self.fence.with(|tables| tables.mark(peer.index, kind));
         }
-    }
-
-    fn mark_dirty_index(&self, index: u32, kind: u8) {
-        let mut dirty = self.dirty.borrow_mut();
-        let slot = &mut dirty[index as usize];
-        if *slot == 0 {
-            self.dirty_list.borrow_mut().push(index);
-        }
-        *slot |= kind;
     }
 
     /// Remote completion of everything posted on this lane so far
@@ -1792,17 +1956,27 @@ impl Lane {
     /// (re-fencing a peer whose read did complete costs only an extra
     /// round trip; a peer left unmarked would let the retry return `Ok`
     /// with nothing fenced, #120).
+    ///
+    /// The tables are copied out (and the dirty marks taken) in ONE short
+    /// borrow, which ends before the first post: no table lock is held
+    /// across a post, a retry, or the wait (the `Shareable` item-3
+    /// split; test builds check it in every wait loop).
     fn read_fence(&self, rounds: &impl Rounds) -> Result<()> {
-        let list = std::mem::take(&mut *self.dirty_list.borrow_mut());
+        let (list, kinds, peers) = self.fence.with(|tables| {
+            let list = std::mem::take(&mut tables.list);
+            let kinds: Vec<u8> = list
+                .iter()
+                .map(|&index| std::mem::take(&mut tables.dirty[index as usize]))
+                .collect();
+            let peers: Vec<FencePeer> = list
+                .iter()
+                .map(|&index| tables.peers[index as usize])
+                .collect();
+            (list, kinds, peers)
+        });
         if list.is_empty() {
             return Ok(());
         }
-        let kinds: Vec<u8> = {
-            let mut dirty = self.dirty.borrow_mut();
-            list.iter()
-                .map(|&index| std::mem::take(&mut dirty[index as usize]))
-                .collect()
-        };
         // Two 8-byte sinks per peer (RMA read, atomic read). The provider
         // writes them until the wait below covers the reads; if that wait
         // does not succeed they are leaked, never freed under the provider.
@@ -1810,9 +1984,7 @@ impl Lane {
         let sink_base = sinks.as_mut_ptr();
         let operand = [0_u64];
         let mut outcome = Ok(());
-        let peers = self.fence_peers.borrow();
-        for (n, (&index, &kind)) in list.iter().zip(&kinds).enumerate() {
-            let peer = peers[index as usize];
+        for (n, (&peer, &kind)) in peers.iter().zip(&kinds).enumerate() {
             let post = || -> Result<()> {
                 if kind & DIRTY_RMA != 0 {
                     // SAFETY: sink 2n lies inside `sinks` (2 per peer),
@@ -1875,7 +2047,6 @@ impl Lane {
                 break;
             }
         }
-        drop(peers);
         if outcome.is_ok() {
             outcome = self.wait_posted(rounds);
             #[cfg(test)]
@@ -1885,13 +2056,28 @@ impl Lane {
         }
         if outcome.is_err() {
             // Put back everything taken above (the slots were zeroed,
-            // so each index is pushed onto the list once).
-            for (&index, &kind) in list.iter().zip(&kinds) {
-                self.mark_dirty_index(index, kind);
-            }
+            // so each index is pushed onto the list once), in one short
+            // borrow after the wait.
+            self.fence.with(|tables| {
+                for (&index, &kind) in list.iter().zip(&kinds) {
+                    tables.mark(index, kind);
+                }
+            });
             std::mem::forget(sinks);
         }
         outcome
+    }
+
+    /// This lane's dirty-peer list (unit tests).
+    #[cfg(test)]
+    fn dirty_list(&self) -> Vec<u32> {
+        self.fence.with(|tables| tables.list.clone())
+    }
+
+    /// Slot `index`'s `DIRTY_*` bits (unit tests).
+    #[cfg(test)]
+    fn dirty_bits(&self, index: usize) -> u8 {
+        self.fence.with(|tables| tables.dirty[index])
     }
 }
 
@@ -1964,8 +2150,9 @@ impl FiTransport {
     /// the domain's GRANTED threading is `FI_THREAD_SAFE` (init fails
     /// then). Lifetime: the counter and its domain are leaked for the
     /// process lifetime (never closed), so the handle cannot dangle;
-    /// `finalize` still joins the thread before its teardown closes
-    /// anything.
+    /// `finalize` joins the thread before it closes the default endpoint
+    /// and releases the domain's resources (leftover context endpoints,
+    /// which this counter is not bound to, close before the join).
     #[cfg(feature = "progress-thread")]
     pub(crate) fn progress_handle(&self) -> Option<libfabric_rs::ProgressHandle<'static>> {
         self.domain.progress_handle(self.rx_cntr)
@@ -2024,7 +2211,7 @@ impl FiTransport {
 // The data operations, on one lane. The default context's trait methods
 // call them with `OwnRounds` (the no-ctx path's code, monomorphized with a
 // ZST), a context's with `CtxRounds`.
-impl Lane {
+impl<M: StateModel> Lane<M> {
     /// Blocking put: `fi_write` + per-op correlation wait. The source
     /// borrow ends when the op completes (the provider has read its
     /// last byte when the completion is claimed).
@@ -2569,15 +2756,17 @@ impl Transport for FiTransport {
         if fi_addr == libfabric_rs::FI_ADDR_UNSPEC {
             return Err(Error::Internal("fi_av_insert rejected the peer address"));
         }
-        // The read-fence tables (init time only; see `Lane::fence_peers`).
-        let mut fence_peers = self.lane.fence_peers.borrow_mut();
-        let index = u32::try_from(fence_peers.len())
-            .map_err(|_| Error::Internal("too many libfabric peer endpoints"))?;
-        fence_peers.push(FencePeer {
-            fi_addr,
-            key: parsed.key,
-        });
-        self.lane.dirty.borrow_mut().push(0);
+        // The read-fence tables (init time only; see `Lane::fence`).
+        let index = self.lane.fence.with(|tables| {
+            let index = u32::try_from(tables.peers.len())
+                .map_err(|_| Error::Internal("too many libfabric peer endpoints"))?;
+            tables.peers.push(FencePeer {
+                fi_addr,
+                key: parsed.key,
+            });
+            tables.dirty.push(0);
+            Ok::<u32, Error>(index)
+        })?;
         // The one insert of this name: a context resolves it here.
         self.addresses
             .borrow_mut()
@@ -2979,59 +3168,21 @@ impl Transport for FiTransport {
     /// below that the program may call from the init thread only.
     fn ctx_create(&self, threading: CtxThreading, peers: Arc<[PeerRecord]>) -> Result<FiCtx> {
         let _ = threading;
-        let info = self.info.first();
-        if self.lane.quiet == QuietMode::DeliveryComplete
-            && !info.tx_op_flags().contains(OpFlags::DELIVERY_COMPLETE)
-        {
-            return Err(Error::Internal(
-                "the negotiated fi_info record lost its FI_DELIVERY_COMPLETE tx default",
-            ));
-        }
-        let domain = self.domain;
-        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let tx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
-        let rx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
-        // The same binds as the default endpoint (TX counter
-        // SEND|WRITE|READ, so it counts every RMA and AMO this endpoint
-        // initiates), except that the RX counter is the context's own:
-        // the progress thread's counter stays bound to the default
-        // endpoint only, so its `fi_cntr_read` never walks a context
-        // endpoint (libfabric-rs `gate.rs`; the provider's domain-wide
-        // tcp engine is ordered by its own lock there).
-        let ep = domain
-            .endpoint_cntr_with(
-                &info,
-                self.av,
-                &tx_cq,
-                &rx_cq,
-                &tx_cntr,
-                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
-                &rx_cntr,
-                CntrBind::RECV,
-            )
-            .map_err(Error::from)?;
-        // SAFETY: the context's endpoint transmute, justified exactly as
-        // the default one in `with_config`: the lifetime parameters are
-        // `PhantomData` over borrows of the LOCAL `tx_cq`/`rx_cq`/
-        // `tx_cntr`/`rx_cntr` (the AV and domain are `'static`, leaked),
-        // and all four move into the returned `FiCtx` in fields that drop
-        // AFTER `ep` (the lane's `ep` first, then its TX counter and CQs,
-        // then the context's RX counter; see `FiCtx`). Moving the values
-        // does not move the libfabric objects (they hold the fids), so
-        // no extended borrow outlives its referent. Threading is
-        // unchanged (see `FiCtx`'s `## Threading`).
-        let ep: FiEp = unsafe { std::mem::transmute(ep) };
-        // One field type for both lanes: a context's progress state has
-        // no nb handle to share it with, so this `Arc` has one owner.
-        #[allow(clippy::arc_with_non_send_sync)]
-        let shared = Arc::new(FiInner::new(tx_cq, rx_cq));
+        let (lane, rx_cntr) = self.open_lane::<OneThread>(peers.len())?;
+        // The address table is complete once init returned (the bootstrap
+        // made every `create_endpoint` call); this first context freezes
+        // it, under the lifecycle mutex `crate::ctx::ctx_create` holds.
+        let addresses = Arc::clone(
+            self.ctx_addresses
+                .get_or_init(|| self.addresses.borrow().clone().into()),
+        );
         let slots = peers.len();
         Ok(FiCtx {
-            lane: Lane::new(ep, tx_cntr, shared, self.lane.quiet, slots),
+            lane,
             rx_cntr,
-            peers: (0..slots).map(|_| Cell::new(None)).collect(),
+            peers: (0..slots).map(|_| OnceSlot::empty()).collect(),
             directory: peers,
+            addresses,
         })
     }
 
@@ -3047,7 +3198,7 @@ impl Transport for FiTransport {
     }
 
     fn ctx_put_blocking(&self, ctx: &FiCtx, pe: u32, data: &[u8], target: SymAddr) -> Result<()> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         ctx.lane
             .put_blocking(&self.ctx_rounds(), &peer, data, target)
     }
@@ -3059,7 +3210,7 @@ impl Transport for FiTransport {
         buf: &mut [u8],
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         ctx.lane
             .get_blocking(&self.ctx_rounds(), &peer, buf, target)
     }
@@ -3072,7 +3223,7 @@ impl Transport for FiTransport {
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         // SAFETY: forwarded caller contract; the completion point is this
         // context's lane's quiet (`ctx_quiet` / `ctx_destroy`).
         unsafe {
@@ -3089,7 +3240,7 @@ impl Transport for FiTransport {
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         // SAFETY: as `ctx_put_nbi`.
         unsafe {
             ctx.lane
@@ -3106,7 +3257,7 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         ctx.lane
             .amo(&self.ctx_rounds(), &peer, op, width, operand, target)
     }
@@ -3123,7 +3274,7 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         ctx.lane
             .amo_post(&self.ctx_rounds(), &peer, op, width, operand, target)
     }
@@ -3137,7 +3288,7 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         ctx.lane
             .amo_fetch(&self.ctx_rounds(), &peer, op, width, operand, target)
     }
@@ -3151,7 +3302,7 @@ impl Transport for FiTransport {
         replacement: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        let peer = ctx.peer(self, pe)?;
+        let peer = ctx.peer(pe)?;
         ctx.lane.amo_cswap(
             &self.ctx_rounds(),
             &peer,
@@ -3215,12 +3366,21 @@ pub struct FiCtx {
     /// deliberately not the default's progress counter.
     #[allow(dead_code)]
     rx_cntr: Cntr<'static>,
-    /// Per-PE addressing, filled on the first operation to each PE.
-    peers: Box<[Cell<Option<FiPeerEndpoint>>]>,
+    /// Per-PE addressing, filled on the first operation to each PE
+    /// ([`OneThread`] slots: `OnceCell`).
+    peers: Box<[<OneThread as StateModel>::Once<FiPeerEndpoint>]>,
     /// Every PE's bootstrap records (shared by every context of this
     /// init), indexed by PE.
     directory: Arc<[PeerRecord]>,
+    /// The transport's frozen address table ([`FiTransport`]'s
+    /// `ctx_addresses`), shared by every context: first touch reads it
+    /// here, not through a transport `RefCell`.
+    addresses: AddressTable,
 }
+
+/// Every peer's `fi_getname` bytes and its `fi_addr_t` in the shared AV,
+/// frozen after init (see [`FiTransport`]'s `ctx_addresses`).
+type AddressTable = Arc<[(Vec<u8>, libfabric_rs::FiAddr)]>;
 
 impl std::fmt::Debug for FiCtx {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3232,7 +3392,7 @@ impl std::fmt::Debug for FiCtx {
                 &self
                     .peers
                     .iter()
-                    .filter(|cell| cell.get().is_some())
+                    .filter(|slot| slot.get().is_some())
                     .count(),
             )
             .finish_non_exhaustive()
@@ -3244,18 +3404,17 @@ impl FiCtx {
     ///
     /// The peer's bootstrap record is parsed and cross-checked exactly as
     /// `create_endpoint` did, and its `fi_addr_t` is the one that single
-    /// `fi_av_insert` at init returned (looked up by name in
-    /// [`FiTransport::addresses`]; no second insert, no exchange). The
-    /// record's slot in this context's read-fence tables is the PE
-    /// number.
-    fn peer(&self, transport: &FiTransport, pe: u32) -> Result<FiPeerEndpoint> {
+    /// `fi_av_insert` at init returned (looked up by name in the frozen
+    /// address table; no second insert, no exchange). The record's slot
+    /// in this context's read-fence tables is the PE number.
+    fn peer(&self, pe: u32) -> Result<FiPeerEndpoint> {
         let index = pe as usize;
-        let cell = self
+        let slot = self
             .peers
             .get(index)
             .ok_or(Error::Usage("PE number is not in the job"))?;
-        if let Some(peer) = cell.get() {
-            return Ok(peer);
+        if let Some(peer) = slot.get() {
+            return Ok(*peer);
         }
         let record = self
             .directory
@@ -3267,9 +3426,8 @@ impl FiCtx {
             record.heap_base,
             record.data_segment(),
         )?;
-        let fi_addr = transport
+        let fi_addr = self
             .addresses
-            .borrow()
             .iter()
             .find(|(name, _)| name.as_slice() == parsed.name)
             .map(|&(_, fi_addr)| fi_addr)
@@ -3283,11 +3441,16 @@ impl FiCtx {
             index: pe,
             heap_base: record.heap_base,
         };
-        self.lane.fence_peers.borrow_mut()[index] = FencePeer {
-            fi_addr,
-            key: parsed.key,
-        };
-        cell.set(Some(peer));
+        self.lane.fence.with(|tables| {
+            tables.peers[index] = FencePeer {
+                fi_addr,
+                key: parsed.key,
+            };
+        });
+        // One thread at a time enters this context, so the slot is still
+        // empty and `set` succeeds; the value is a pure function of the
+        // directory either way.
+        let _ = slot.set(peer);
         Ok(peer)
     }
 
@@ -3296,7 +3459,7 @@ impl FiCtx {
     pub(crate) fn connected_peers(&self) -> usize {
         self.peers
             .iter()
-            .filter(|cell| cell.get().is_some())
+            .filter(|slot| slot.get().is_some())
             .count()
     }
 }
@@ -4539,8 +4702,8 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("posted amo");
-        assert_eq!(*t.lane.dirty_list.borrow(), vec![index as u32]);
-        assert_eq!(t.lane.dirty.borrow()[index], DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.lane.dirty_list(), vec![index as u32]);
+        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
         let before = t.lane.posted.get();
         t.quiet(&[&lb.peer]).expect("quiet");
         assert_eq!(
@@ -4548,8 +4711,8 @@ mod tests {
             2,
             "one RMA read and one atomic read"
         );
-        assert!(t.lane.dirty_list.borrow().is_empty());
-        assert_eq!(t.lane.dirty.borrow()[index], 0);
+        assert!(t.lane.dirty_list().is_empty());
+        assert_eq!(t.lane.dirty_bits(index), 0);
         let base = lb.heap.local_base() as usize;
         // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
         unsafe {
@@ -4571,7 +4734,7 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("fetch");
-        assert!(t.lane.dirty_list.borrow().is_empty());
+        assert!(t.lane.dirty_list().is_empty());
         // fence = the full quiet here.
         t.put_blocking(&lb.peer, &[1; 8], SymAddr::heap(512))
             .expect("put");
@@ -4585,7 +4748,7 @@ mod tests {
         dc.transport
             .put_blocking(&dc.peer, &[1; 8], SymAddr::heap(0))
             .expect("put");
-        assert!(dc.transport.lane.dirty_list.borrow().is_empty());
+        assert!(dc.transport.lane.dirty_list().is_empty());
     }
 
     /// A read fence whose drain-count wait fails must leave its peers
@@ -4621,7 +4784,7 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("posted amo");
-        assert_eq!(t.lane.dirty.borrow()[index], DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
 
         t.lane.fail_next_fence_wait.set(true);
         let before = t.lane.posted.get();
@@ -4634,11 +4797,11 @@ mod tests {
             "both fence reads were posted"
         );
         assert_eq!(
-            *t.lane.dirty_list.borrow(),
+            t.lane.dirty_list(),
             vec![index as u32],
             "a failed fence wait must re-mark the peer"
         );
-        assert_eq!(t.lane.dirty.borrow()[index], DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
 
         // The retry re-fences.
         let before = t.lane.posted.get();
@@ -4648,8 +4811,8 @@ mod tests {
             2,
             "the retried quiet must post the RMA read and the atomic read again"
         );
-        assert!(t.lane.dirty_list.borrow().is_empty());
-        assert_eq!(t.lane.dirty.borrow()[index], 0);
+        assert!(t.lane.dirty_list().is_empty());
+        assert_eq!(t.lane.dirty_bits(index), 0);
         let base = lb.heap.local_base() as usize;
         // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
         unsafe {
@@ -5207,18 +5370,18 @@ mod tests {
         // Post on B: only B's peer is dirty.
         t.ctx_put_blocking(&b, 0, &[0xB; 8], SymAddr::heap(0))
             .expect("put on B");
-        assert_eq!(*b.lane.dirty_list.borrow(), vec![0]);
-        assert_eq!(b.lane.dirty.borrow()[0], DIRTY_RMA);
-        assert!(a.lane.dirty_list.borrow().is_empty());
-        assert!(t.lane.dirty_list.borrow().is_empty());
+        assert_eq!(b.lane.dirty_list(), vec![0]);
+        assert_eq!(b.lane.dirty_bits(0), DIRTY_RMA);
+        assert!(a.lane.dirty_list().is_empty());
+        assert!(t.lane.dirty_list().is_empty());
 
         // Quiet A (A clean): no fence read anywhere; B still dirty.
         let (a_before, b_before) = (a.lane.posted.get(), b.lane.posted.get());
         t.ctx_quiet(&a).expect("quiet A");
         assert_eq!(a.lane.posted.get(), a_before, "A had nothing to fence");
         assert_eq!(b.lane.posted.get(), b_before, "quiet A posted nothing on B");
-        assert_eq!(*b.lane.dirty_list.borrow(), vec![0], "B's peer still dirty");
-        assert_eq!(b.lane.dirty.borrow()[0], DIRTY_RMA);
+        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert_eq!(b.lane.dirty_bits(0), DIRTY_RMA);
 
         // Dirty A and the default too; quiet A fences A's peer only.
         t.ctx_amo_post(&a, 0, AmoPostOp::Add, AmoWidth::W64, 1, SymAddr::heap(64))
@@ -5226,7 +5389,7 @@ mod tests {
         t.put_blocking(&lb.peer, &[0xD; 8], SymAddr::heap(128))
             .expect("default put");
         let index = lb.peer.index as usize;
-        assert_eq!(t.lane.dirty.borrow()[index], DIRTY_RMA);
+        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA);
         let (a_before, b_before, d_before) = (
             a.lane.posted.get(),
             b.lane.posted.get(),
@@ -5238,19 +5401,15 @@ mod tests {
             1,
             "A's one atomic fence read"
         );
-        assert!(a.lane.dirty_list.borrow().is_empty());
+        assert!(a.lane.dirty_list().is_empty());
         assert_eq!(b.lane.posted.get(), b_before);
-        assert_eq!(*b.lane.dirty_list.borrow(), vec![0], "B's peer still dirty");
+        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
         assert_eq!(
             t.lane.posted.get(),
             d_before,
             "no fence on the default lane"
         );
-        assert_eq!(
-            t.lane.dirty.borrow()[index],
-            DIRTY_RMA,
-            "default still dirty"
-        );
+        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA, "default still dirty");
 
         // The default quiet fences the default's peer only.
         let b_before = b.lane.posted.get();
@@ -5260,14 +5419,14 @@ mod tests {
             1,
             "the default's RMA fence read"
         );
-        assert!(t.lane.dirty_list.borrow().is_empty());
+        assert!(t.lane.dirty_list().is_empty());
         assert_eq!(b.lane.posted.get(), b_before);
-        assert_eq!(*b.lane.dirty_list.borrow(), vec![0], "B's peer still dirty");
+        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
 
         // B's own fence (ctx_fence = completion) cleans B.
         t.ctx_fence(&b).expect("fence B");
         assert_eq!(b.lane.posted.get() - b_before, 1, "B's RMA fence read");
-        assert!(b.lane.dirty_list.borrow().is_empty());
+        assert!(b.lane.dirty_list().is_empty());
         assert_eq!(heap_u64(&lb, 0), u64::from_ne_bytes([0xB; 8]));
         assert_eq!(heap_u64(&lb, 64), 1);
         t.ctx_destroy(a).expect("destroy A");
@@ -5301,5 +5460,179 @@ mod tests {
             assert_eq!(ctx.connected_peers(), 0, "{label}: nothing cached");
             t.ctx_destroy(ctx).expect("destroy");
         }
+    }
+
+    /// Slice 21 acceptance (libfabric): two contexts do not share their
+    /// nbi bookkeeping (the posted / drained counts the nbi bound reads,
+    /// libfabric's counterpart of UCX's `nbi_released`). Puts posted on
+    /// A grow A's posted and outstanding counts only; B's quiet and the
+    /// default quiet leave A's outstanding count alone (they never drain
+    /// A's CQs); A's own quiet drains it to zero. Run over two
+    /// [`OneThread`] contexts (`ctx_create`) and over two
+    /// [`crate::transport::state::Shareable`] lanes (`AtomicU64` counts,
+    /// mutex-guarded inbox and fence tables) opened on the same domain.
+    ///
+    /// What it does not show: two threads on one shareable lane (slice
+    /// 26 adds the `SafeDomain` handles that must come first).
+    #[test]
+    fn two_contexts_do_not_share_nbi_outstanding() {
+        use crate::transport::state::Shareable;
+        let lb = loopback(64 * 1024);
+        let t = &lb.transport;
+        let words: Vec<u64> = (0..6).map(|i| 0xF00D_0000 + i).collect();
+
+        // OneThread contexts, through the trait.
+        let a = t
+            .ctx_create(CtxThreading::Single, self_directory(&lb))
+            .expect("A");
+        let b = t
+            .ctx_create(CtxThreading::Serialized, self_directory(&lb))
+            .expect("B");
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: `words` outlives A's quiet below.
+            unsafe {
+                t.ctx_put_nbi(
+                    &a,
+                    0,
+                    std::ptr::from_ref(word).cast(),
+                    8,
+                    SymAddr::heap(i * 8),
+                )
+            }
+            .expect("A nbi put");
+        }
+        assert_eq!(a.lane.posted.get(), 6, "A counts its own posts");
+        assert_eq!(b.lane.posted.get(), 0, "B does not see A's posts");
+        t.ctx_quiet(&b).expect("quiet B");
+        t.quiet(&[&lb.peer]).expect("default quiet");
+        assert_eq!(b.lane.outstanding(), 0);
+        assert_eq!(
+            a.lane.posted.get(),
+            6,
+            "other quiets do not touch A's ledger"
+        );
+        t.ctx_quiet(&a).expect("quiet A");
+        assert_eq!(a.lane.outstanding(), 0, "A's quiet drains A");
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(heap_u64(&lb, i * 8), *word);
+        }
+        t.ctx_destroy(a).expect("destroy A");
+        t.ctx_destroy(b).expect("destroy B");
+
+        // Shareable lanes over the same generic code.
+        let rounds = t.ctx_rounds();
+        let (sa, sa_rx) = t.open_lane::<Shareable>(1).expect("shareable A");
+        let (sb, sb_rx) = t.open_lane::<Shareable>(1).expect("shareable B");
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: as above.
+            unsafe {
+                sa.put_nbi(
+                    &rounds,
+                    &lb.peer,
+                    std::ptr::from_ref(word).cast(),
+                    8,
+                    SymAddr::heap(512 + i * 8),
+                )
+            }
+            .expect("shareable A nbi put");
+        }
+        assert_eq!(sa.posted.get(), 6);
+        assert_eq!(sb.posted.get(), 0);
+        sb.complete_remote(&rounds).expect("quiet shareable B");
+        assert_eq!(sa.posted.get(), 6);
+        sa.complete_remote(&rounds).expect("quiet shareable A");
+        assert_eq!(sa.outstanding(), 0);
+        assert_eq!(sb.outstanding(), 0);
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(heap_u64(&lb, 512 + i * 8), *word);
+        }
+        drop((sa, sa_rx));
+        drop((sb, sb_rx));
+    }
+
+    /// The shareable state model over the libfabric data path and the
+    /// read fence, on one thread: a [`crate::transport::state::Shareable`]
+    /// lane (mutex-guarded fence tables and completion inbox, atomic
+    /// counts) runs put, get, posted and fetching AMOs and cswap with the
+    /// values checked; under `read-fence` its quiet posts exactly one
+    /// fence read per marked kind and cleans its table; an injected
+    /// fence-wait failure re-marks the peer (#120) and a retry fences it.
+    /// Every wait loop reached its no-table-lock check (each would have
+    /// panicked had the table mutex been held: `state::tests`).
+    #[test]
+    fn shareable_lane_runs_the_data_path_and_read_fence() {
+        use crate::transport::state::{Shareable, wait_checks};
+        let lb = loopback_with(
+            config(DataProgress::Manual, QuietRequest::ReadFence),
+            64 * 1024,
+        )
+        .expect("loopback");
+        let t = &lb.transport;
+        let rounds = t.ctx_rounds();
+        let (lane, rx) = t.open_lane::<Shareable>(1).expect("shareable lane");
+        let peer = FiPeerEndpoint {
+            index: 0,
+            ..lb.peer
+        };
+        lane.fence.with(|tables| {
+            tables.peers[0] = FencePeer {
+                fi_addr: peer.fi_addr,
+                key: peer.key,
+            };
+        });
+        let checks = wait_checks();
+        lane.put_blocking(&rounds, &peer, &[0x3C; 8], SymAddr::heap(0))
+            .expect("put");
+        let mut back = [0_u8; 8];
+        lane.get_blocking(&rounds, &peer, &mut back, SymAddr::heap(0))
+            .expect("get");
+        assert_eq!(back, [0x3C; 8]);
+        lane.amo_post(
+            &rounds,
+            &peer,
+            AmoPostOp::Add,
+            AmoWidth::W64,
+            4,
+            SymAddr::heap(64),
+        )
+        .expect("posted add");
+        assert_eq!(lane.dirty_list(), vec![0]);
+        assert_eq!(lane.dirty_bits(0), DIRTY_RMA | DIRTY_AMO);
+
+        // An injected fence-wait failure re-marks; the retry fences.
+        lane.fail_next_fence_wait.set(true);
+        let before = lane.posted.get();
+        assert!(lane.complete_remote(&rounds).is_err());
+        assert_eq!(lane.posted.get() - before, 2, "both fence reads posted");
+        assert_eq!(lane.dirty_list(), vec![0], "the failure re-marked the peer");
+        assert_eq!(lane.dirty_bits(0), DIRTY_RMA | DIRTY_AMO);
+        let before = lane.posted.get();
+        lane.complete_remote(&rounds).expect("retried quiet");
+        assert_eq!(lane.posted.get() - before, 2);
+        assert!(lane.dirty_list().is_empty());
+
+        assert_eq!(
+            lane.amo_fetch(
+                &rounds,
+                &peer,
+                FetchAmoOp::Add,
+                AmoWidth::W64,
+                1,
+                SymAddr::heap(64)
+            )
+            .expect("fetch-add"),
+            4
+        );
+        assert_eq!(
+            lane.amo_cswap(&rounds, &peer, AmoWidth::W64, 5, 77, SymAddr::heap(64))
+                .expect("cswap"),
+            5
+        );
+        lane.complete_remote(&rounds).expect("quiet");
+        assert_eq!(heap_u64(&lb, 64), 77);
+        assert_eq!(heap_u64(&lb, 0), u64::from_ne_bytes([0x3C; 8]));
+        assert_eq!(lane.outstanding(), 0);
+        assert!(wait_checks() > checks, "the wait loops ran their check");
+        drop((lane, rx));
     }
 }

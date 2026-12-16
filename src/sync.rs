@@ -230,6 +230,7 @@ pub fn progress_until<F>(mut done: F) -> Result<()>
 where
     F: FnMut() -> bool,
 {
+    crate::init::assert_lifecycle_released("sync::progress_until");
     let mut polls: u32 = 0;
     loop {
         let satisfied = crate::init::with_hot(|hot| {

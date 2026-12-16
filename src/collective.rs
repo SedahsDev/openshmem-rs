@@ -249,8 +249,10 @@ impl CollState {
         // 16-aligned and every slot offset is a multiple of 8, so the
         // `u64` is naturally aligned. The memory stays mapped while the
         // snapshot is published (`finalize` unpublishes before it
-        // releases the heap; the single-thread contract rules out a
-        // collective racing `finalize`). Peers write it only through the
+        // releases the heap; the finalize ordering rule — `finalize` is
+        // the program's last library call (`shmem_finalize.tex`), at
+        // every thread level — rules out a collective racing
+        // `finalize`). Peers write it only through the
         // transport. A signal slot is read only through this atomic; a
         // scratch slot is also read as plain bytes, when `allgather`
         // forwards it (`std::slice::from_raw_parts` there), but only after

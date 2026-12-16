@@ -98,6 +98,7 @@ use crate::symheap::AllocMode;
 
 #[cfg(feature = "libfabric")]
 pub mod libfabric;
+pub(crate) mod state;
 #[cfg(feature = "ucx")]
 pub mod ucx;
 

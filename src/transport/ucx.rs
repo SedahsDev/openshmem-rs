@@ -20,7 +20,6 @@
 //! descriptor publication). A successful `UcxTransport::new` only claims
 //! that UCX accepted the RMA context features on this process.
 
-use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use ucx_sys::context;
@@ -34,6 +33,7 @@ use ucx_sys::{Completion, RequestParamBuilder};
 use crate::addr::{Segment, SymAddr};
 use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
+use crate::transport::state::{Counter, OnceSlot, OneThread, StateModel};
 use crate::transport::{
     AmoOp, AmoPostOp, AmoWidth, FetchAmoOp, HeapSegment, OutstandingRequests, PeerRecord,
     PeerSegment, PutOpHandle, Transport, TransportCapabilities, WorkerProgress,
@@ -288,12 +288,15 @@ pub struct UcxTransport {
     outstanding: Arc<OutstandingRequests>,
     /// Non-blocking-implicit requests released to UCX while still in
     /// flight since the last completion point (see [`Self::post_nbi`]
-    /// and [`crate::transport::NBI_OUTSTANDING_BOUND`]). A `Cell`:
-    /// the FUNNELED path touches it only on the init thread. At
+    /// and [`crate::transport::NBI_OUTSTANDING_BOUND`]). The default
+    /// context's count, in the [`OneThread`] state model: a `Cell<u64>`.
+    /// The FUNNELED path touches it only on the init thread; at
     /// SERIALIZED the program's non-concurrent calls are the
     /// happens-before; the progress thread never reads it. Not an
-    /// atomic: the FUNNELED path must not gain one.
-    nbi_released: Cell<usize>,
+    /// atomic: the FUNNELED path must not gain one. A MULTIPLE default
+    /// context (slice 25) needs the [`crate::transport::state::Shareable`]
+    /// count here, chosen at init, not by a branch on this path.
+    nbi_released: <OneThread as StateModel>::Count,
 }
 
 // Deliberately NO `unsafe impl Send`/`Sync` here. This type is PUBLIC with
@@ -554,19 +557,30 @@ impl UcxTransport {
 /// [`UcxTransport::post_nbi`] against a caller-owned released-request
 /// count: the default context's `nbi_released`, or a non-default
 /// context's own (so one context's posts never drain another's).
+///
+/// Generic over the state model's [`Counter`]: a [`OneThread`] count
+/// compiles to the `Cell` load and stores the default context always ran
+/// (the drain resets it to zero); a
+/// [`crate::transport::state::Shareable`] count retires only the
+/// requests it observed before the drain, so a request another thread
+/// released after the observation stays counted. Under concurrent posting
+/// on one shareable context the bound can be passed by the number of
+/// threads posting at once (each may pass the check before any counts):
+/// it bounds UCX's request pool, it is not a completion mechanism.
 #[inline]
-fn post_nbi_counted(
-    released: &Cell<usize>,
+fn post_nbi_counted<C: Counter>(
+    released: &C,
     drain: impl FnOnce() -> Result<()>,
     post: impl FnOnce() -> Result<Option<ucx_sys::Request>>,
 ) -> Result<()> {
-    if released.get() + 1 >= crate::transport::NBI_OUTSTANDING_BOUND {
+    let seen = released.get();
+    if seen + 1 >= crate::transport::NBI_OUTSTANDING_BOUND as u64 {
         drain()?;
-        released.set(0);
+        released.retire(seen);
     }
     if let Some(request) = post()? {
         request.free();
-        released.set(released.get() + 1);
+        released.bump();
     }
     Ok(())
 }
@@ -585,6 +599,7 @@ fn drive_owned_on<D, R: Rounds>(
         ucx_sys::Status,
     >,
 ) -> Result<D> {
+    crate::transport::state::assert_no_book_held("ucx drive_owned_on");
     handle.with(|worker| {
         let mut request = match post(worker).map_err(Error::from)? {
             Completion::Immediate(data) => {
@@ -719,6 +734,7 @@ fn complete_amo_with<R: Rounds>(
     completion: ucx_sys::rma::AmoCompletion<'_>,
     rounds: &R,
 ) -> Result<()> {
+    crate::transport::state::assert_no_book_held("ucx complete_amo_with");
     let Completion::Pending(mut request) = completion else {
         rounds.round(worker);
         return Ok(());
@@ -751,6 +767,7 @@ fn complete_fetch_with<T: ucx_sys::rma::AmoWord, R: Rounds>(
     completion: ucx_sys::rma::FetchAmoCompletion<'_, T>,
     rounds: &R,
 ) -> Result<T> {
+    crate::transport::state::assert_no_book_held("ucx complete_fetch_with");
     let mut request = match completion {
         Completion::Immediate(old) => {
             rounds.round(worker);
@@ -819,7 +836,7 @@ fn open_transport(
         },
         packed_address,
         outstanding: Arc::new(OutstandingRequests::default()),
-        nbi_released: Cell::new(0),
+        nbi_released: Counter::zero(),
     })
 }
 
@@ -1132,6 +1149,10 @@ impl Transport for UcxTransport {
     /// [`progress_after_immediate`] round (#102).
     fn quiet(&self, eps: &[&Self::Ep]) -> Result<()> {
         self.worker.with(|worker| {
+            // Observed before the flushes, which complete every request
+            // released before them. On this `OneThread` count the load is
+            // dead in a release build (`retire` stores zero).
+            let released = self.nbi_released.get();
             let mut progressed = false;
             for peer in eps {
                 progressed |= flush_endpoint(&peer.endpoint, worker)?;
@@ -1139,7 +1160,7 @@ impl Transport for UcxTransport {
             if !progressed {
                 progress_after_immediate(worker);
             }
-            self.nbi_released.set(0);
+            self.nbi_released.retire(released);
             Ok(())
         })
     }
@@ -1363,6 +1384,197 @@ impl Transport for UcxTransport {
 
     type Ctx = UcxCtx;
 
+    /// A worker of the context's own on the process `ucp_context`
+    /// ([`UcxCtx::open`]), in the [`OneThread`] state model: every
+    /// context this build can create is entered by one thread at a time
+    /// (MULTIPLE is not provided; slice 25 adds the shareable arm).
+    fn ctx_create(
+        &self,
+        threading: crate::transport::CtxThreading,
+        peers: Arc<[PeerRecord]>,
+    ) -> Result<UcxCtx> {
+        UcxCtx::open(self, threading, peers)
+    }
+
+    /// [`UcxCtx::destroy`].
+    fn ctx_destroy(&self, ctx: UcxCtx) -> Result<()> {
+        ctx.destroy(self)
+    }
+
+    fn ctx_put_blocking(&self, ctx: &UcxCtx, pe: u32, data: &[u8], target: SymAddr) -> Result<()> {
+        ctx.put_blocking(self, pe, data, target)
+    }
+
+    fn ctx_get_blocking(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        buf: &mut [u8],
+        target: SymAddr,
+    ) -> Result<()> {
+        ctx.get_blocking(self, pe, buf, target)
+    }
+
+    /// [`UcxCtx::put_nbi`].
+    unsafe fn ctx_put_nbi(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        source: *const u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()> {
+        // SAFETY: forwarded caller contract (`Transport::ctx_put_nbi`).
+        unsafe { ctx.put_nbi(self, pe, source, len, target) }
+    }
+
+    /// [`UcxCtx::get_nbi`].
+    unsafe fn ctx_get_nbi(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        dest: *mut u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()> {
+        // SAFETY: forwarded caller contract (`Transport::ctx_get_nbi`).
+        unsafe { ctx.get_nbi(self, pe, dest, len, target) }
+    }
+
+    fn ctx_amo(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        op: AmoOp,
+        width: AmoWidth,
+        operand: u64,
+        target: SymAddr,
+    ) -> Result<()> {
+        ctx.amo(self, pe, op, width, operand, target)
+    }
+
+    /// [`UcxCtx::amo_post`].
+    fn ctx_amo_post(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        op: AmoPostOp,
+        width: AmoWidth,
+        operand: u64,
+        target: SymAddr,
+    ) -> Result<()> {
+        ctx.amo_post(self, pe, op, width, operand, target)
+    }
+
+    fn ctx_amo_fetch(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        op: FetchAmoOp,
+        width: AmoWidth,
+        operand: u64,
+        target: SymAddr,
+    ) -> Result<u64> {
+        ctx.amo_fetch(self, pe, op, width, operand, target)
+    }
+
+    fn ctx_amo_cswap(
+        &self,
+        ctx: &UcxCtx,
+        pe: u32,
+        width: AmoWidth,
+        expected: u64,
+        replacement: u64,
+        target: SymAddr,
+    ) -> Result<u64> {
+        ctx.amo_cswap(self, pe, width, expected, replacement, target)
+    }
+
+    /// [`UcxCtx::quiet`].
+    fn ctx_quiet(&self, ctx: &UcxCtx) -> Result<()> {
+        ctx.quiet(self)
+    }
+
+    /// [`UcxCtx::fence`].
+    fn ctx_fence(&self, ctx: &UcxCtx) -> Result<()> {
+        ctx.fence(self)
+    }
+}
+
+/// A non-default communication context on UCX (§shmem_ctx_create).
+///
+/// Its own `ucp_worker` on the process `ucp_context`, so registrations
+/// and the peers' rkeys stay the ones the bootstrap exchanged. Each
+/// endpoint targets a peer's **default** worker, from the address the
+/// bootstrap already published (`shmem.worker.addr`): contexts are
+/// origin-side, there is no remote context object, and no exchange
+/// runs at `ctx_create`. UCX's wireup carries this worker's own address
+/// to the peer inside the connection request, so the peer's default
+/// worker builds its reply lane without a collective (the peer only has
+/// to progress, which every blocking call and the barrier do).
+///
+/// The endpoint to a PE is created on first touch, so a context costs
+/// O(peers contacted), not O(npes). Quiet flushes this worker's
+/// endpoints; fence is the same flush (never `ucp_worker_fence`, see
+/// [`Self::fence`]); the nbi bound counts this context's released
+/// requests only. No context operation calls a libucp entry point that
+/// waits inside the call (`ucp_worker_fence`, `ucp_atomic_post`): such a
+/// wait progresses only this worker, while completion can need the
+/// default worker, which only [`CtxRounds`] progresses.
+///
+/// ## State model
+///
+/// `M` ([`StateModel`]) holds the context's own bookkeeping: the
+/// endpoint table (filled on first touch) and the released-nbi count.
+/// Every context [`Transport::ctx_create`] makes is [`OneThread`]
+/// (`OnceCell`, `Cell<u64>`). [`crate::transport::state::Shareable`]
+/// (`OnceLock`, `AtomicU64`) is the same code over `Sync` state, for the
+/// shareable MULTIPLE context slice 25 creates on a Multi worker; until
+/// then only the unit tests build one.
+///
+/// ## Threading
+///
+/// [`WorkerHandle::Single`] (`StWorker`, no lock) for a PRIVATE context
+/// and for a shareable context at SINGLE/FUNNELED: one thread enters,
+/// which `crate::ctx` checks (the creator thread) before every call.
+/// [`WorkerHandle::Serialized`] (`LockedWorker`) for SERIALIZED: any
+/// thread, never two at once (the program's promise). `!Send + !Sync`
+/// in every state model, like [`UcxTransport`]: the Single worker is
+/// master-thread-only and `LockedWorker` is pinned `!Send + !Sync`.
+///
+/// ## Field drop order is load-bearing
+///
+/// `peers` (endpoints and their rkeys) drop before `worker`: the worker
+/// must outlive its endpoints. [`Self::destroy`] is the real teardown
+/// (quiet, graceful close, worker destroy); this order is the fallback
+/// for a plain drop.
+pub(crate) struct UcxCtx<M: StateModel = OneThread> {
+    peers: Box<[M::Once<UcxPeerEndpoint>]>,
+    worker: WorkerHandle,
+    directory: Arc<[PeerRecord]>,
+    /// As [`UcxTransport`]'s `nbi_released`, for this context only (a
+    /// later nbi AMO family must not share one count across contexts).
+    nbi_released: M::Count,
+}
+
+impl<M: StateModel> std::fmt::Debug for UcxCtx<M> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UcxCtx")
+            .field("worker", &self.worker)
+            .field(
+                "connected",
+                &self
+                    .peers
+                    .iter()
+                    .filter(|slot| slot.get().is_some())
+                    .count(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M: StateModel> UcxCtx<M> {
     /// A worker of the context's own on the process `ucp_context`, in
     /// the mode `threading` names. The granted mode is queried, not
     /// trusted: a SERIALIZED request granted only Single fails
@@ -1370,11 +1582,11 @@ impl Transport for UcxTransport {
     /// several threads. A Single request granted a threaded mode is
     /// wrapped in the mutex (correct, only slower). No endpoint is
     /// created here: each PE's is created on first touch.
-    fn ctx_create(
-        &self,
+    fn open(
+        transport: &UcxTransport,
         threading: crate::transport::CtxThreading,
         peers: Arc<[PeerRecord]>,
-    ) -> Result<UcxCtx> {
+    ) -> Result<Self> {
         use crate::transport::CtxThreading;
         let mode = match threading {
             CtxThreading::Single => ucx_sys::ThreadMode::Single,
@@ -1383,7 +1595,7 @@ impl Transport for UcxTransport {
         let params = ucx_sys::worker::ParamsBuilder::new()
             .thread_mode(mode)
             .build();
-        let worker = self
+        let worker = transport
             .with_context_mut(|context| context.worker_create(&params))?
             .map_err(Error::from)?;
         let granted = worker
@@ -1411,35 +1623,35 @@ impl Transport for UcxTransport {
                 ));
             }
         };
-        Ok(UcxCtx {
-            peers: (0..peers.len()).map(|_| OnceCell::new()).collect(),
+        Ok(Self {
+            peers: (0..peers.len()).map(|_| OnceSlot::empty()).collect(),
             worker,
             directory: peers,
-            nbi_released: Cell::new(0),
+            nbi_released: Counter::zero(),
         })
     }
 
-    /// `ctx_quiet`, then every endpoint this context created is closed
-    /// gracefully (rkeys first) with the same bounded drain as
-    /// [`Self::close_peers`], and the worker is dropped
+    /// [`Self::quiet`], then every endpoint this context created is
+    /// closed gracefully (rkeys first) with the same bounded drain as
+    /// [`Transport::close_peers`], and the worker is dropped
     /// (`ucp_worker_destroy`). Nothing is leaked on any path: a failed
     /// quiet or close is reported after the release.
-    fn ctx_destroy(&self, ctx: UcxCtx) -> Result<()> {
-        let quieted = self.ctx_quiet(&ctx);
+    fn destroy(self, transport: &UcxTransport) -> Result<()> {
+        let quieted = self.quiet(transport);
         let rounds = CtxRounds {
-            default: &self.worker,
+            default: &transport.worker,
         };
         let UcxCtx {
             peers,
             worker,
             directory,
             nbi_released: _,
-        } = ctx;
+        } = self;
         let closed = worker.with(|w| {
             let mut first_error: Option<Error> = None;
             let mut in_flight: Vec<ucx_sys::OwningRequest<'_, ()>> = Vec::new();
-            for cell in peers.into_vec() {
-                let Some(peer) = cell.into_inner() else {
+            for slot in peers.into_vec() {
+                let Some(peer) = slot.into_inner() else {
                     continue;
                 };
                 match peer.into_endpoint().close(w, ucx_sys::ep::CloseMode::Flush) {
@@ -1479,23 +1691,31 @@ impl Transport for UcxTransport {
         quieted.and(closed)
     }
 
-    fn ctx_put_blocking(&self, ctx: &UcxCtx, pe: u32, data: &[u8], target: SymAddr) -> Result<()> {
+    /// [`Transport::put_blocking`] on this context's endpoint to `pe`.
+    fn put_blocking(
+        &self,
+        transport: &UcxTransport,
+        pe: u32,
+        data: &[u8],
+        target: SymAddr,
+    ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
-        let peer = ctx.peer(pe)?;
+        let peer = self.peer(pe)?;
         let params = RequestParamBuilder::new().build();
-        let (address, rkey) = Self::remote(peer, target)?;
-        drive_owned_on(&ctx.worker, &ctx.rounds(self), |worker| {
+        let (address, rkey) = UcxTransport::remote(peer, target)?;
+        drive_owned_on(&self.worker, &self.rounds(transport), |worker| {
             peer.endpoint
                 .rma_put(worker, data.to_vec(), address, rkey, &params)
         })?;
         Ok(())
     }
 
-    fn ctx_get_blocking(
+    /// [`Transport::get_blocking`] on this context's endpoint to `pe`.
+    fn get_blocking(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         buf: &mut [u8],
         target: SymAddr,
@@ -1503,10 +1723,10 @@ impl Transport for UcxTransport {
         if buf.is_empty() {
             return Ok(());
         }
-        let peer = ctx.peer(pe)?;
+        let peer = self.peer(pe)?;
         let params = RequestParamBuilder::new().build();
-        let (address, rkey) = Self::remote(peer, target)?;
-        let observed = drive_owned_on(&ctx.worker, &ctx.rounds(self), |worker| {
+        let (address, rkey) = UcxTransport::remote(peer, target)?;
+        let observed = drive_owned_on(&self.worker, &self.rounds(transport), |worker| {
             peer.endpoint
                 .rma_get(worker, vec![0_u8; buf.len()], address, rkey, &params)
         })?;
@@ -1514,74 +1734,102 @@ impl Transport for UcxTransport {
         Ok(())
     }
 
-    /// As [`Self::put_nbi`], on the context's worker and against the
+    /// As [`Transport::put_nbi`], on the context's worker and against the
     /// context's own `nbi_released` count; the bound drain flushes the
     /// context's worker only.
-    unsafe fn ctx_put_nbi(
+    ///
+    /// # Safety
+    ///
+    /// As [`Transport::ctx_put_nbi`].
+    unsafe fn put_nbi(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         source: *const u8,
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
         let params = RequestParamBuilder::new().build();
-        let (address, rkey) = Self::remote(peer, target)?;
-        let rounds = ctx.rounds(self);
-        ctx.worker.with(|worker| {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.post_put_nbi(transport, pe, source, len, target, &params) }
+    }
+
+    /// [`Self::put_nbi`] with explicit request parameters (the unit tests
+    /// pass `NO_IMM_CMPL` to force the released-request path).
+    ///
+    /// # Safety
+    ///
+    /// As [`Transport::ctx_put_nbi`]; `len > 0`.
+    unsafe fn post_put_nbi(
+        &self,
+        transport: &UcxTransport,
+        pe: u32,
+        source: *const u8,
+        len: usize,
+        target: SymAddr,
+        params: &ucx_sys::RequestParam,
+    ) -> Result<()> {
+        let peer = self.peer(pe)?;
+        let (address, rkey) = UcxTransport::remote(peer, target)?;
+        let rounds = self.rounds(transport);
+        self.worker.with(|worker| {
             // SAFETY: forwarded caller contract (`Transport::ctx_put_nbi`):
             // `source` is valid for `len` reads until this context's next
             // completion point.
             let bytes = unsafe { std::slice::from_raw_parts(source, len) };
             post_nbi_counted(
-                &ctx.nbi_released,
+                &self.nbi_released,
                 || flush_worker_with(worker, &|w| rounds.round(w)),
-                // SAFETY: as `post_put_nbi`; the endpoint and rkey belong
-                // to this context's worker.
-                || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, &params) },
+                // SAFETY: as `UcxTransport::post_put_nbi`; the endpoint and
+                // rkey belong to this context's worker.
+                || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) },
             )
         })
     }
 
-    /// As [`Self::get_nbi`], on the context (see [`Self::ctx_put_nbi`]).
-    unsafe fn ctx_get_nbi(
+    /// As [`Transport::get_nbi`], on the context (see [`Self::put_nbi`]).
+    ///
+    /// # Safety
+    ///
+    /// As [`Transport::ctx_get_nbi`].
+    unsafe fn get_nbi(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         dest: *mut u8,
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
+        let peer = self.peer(pe)?;
         let params = RequestParamBuilder::new().build();
-        let (address, rkey) = Self::remote(peer, target)?;
-        let rounds = ctx.rounds(self);
-        ctx.worker.with(|worker| {
+        let (address, rkey) = UcxTransport::remote(peer, target)?;
+        let rounds = self.rounds(transport);
+        self.worker.with(|worker| {
             // SAFETY: forwarded caller contract (`Transport::ctx_get_nbi`).
             let bytes = unsafe { std::slice::from_raw_parts_mut(dest, len) };
             post_nbi_counted(
-                &ctx.nbi_released,
+                &self.nbi_released,
                 || flush_worker_with(worker, &|w| rounds.round(w)),
-                // SAFETY: as `post_get_nbi`.
+                // SAFETY: as `UcxTransport::post_get_nbi`.
                 || unsafe { post_raw_get(&peer.endpoint, bytes, address, rkey, &params) },
             )
         })
     }
 
-    fn ctx_amo(
+    /// [`Transport::amo`] on this context.
+    fn amo(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         op: AmoOp,
         width: AmoWidth,
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
+        let peer = self.peer(pe)?;
         amo_on(
-            &ctx.worker,
-            &ctx.rounds(self),
+            &self.worker,
+            &self.rounds(transport),
             peer,
             op,
             width,
@@ -1600,46 +1848,38 @@ impl Transport for UcxTransport {
     /// deadlocked three PEs). No test has made `ucp_atomic_post` itself
     /// hang here, so this is by construction. Remote completion is the
     /// context's quiet, as for any posted AMO.
-    fn ctx_amo_post(
+    fn amo_post(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         op: AmoPostOp,
         width: AmoWidth,
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
         let op = match op {
             AmoPostOp::Add => AmoOp::Add,
             AmoPostOp::Xor => AmoOp::Xor,
             AmoPostOp::And => AmoOp::And,
             AmoPostOp::Or => AmoOp::Or,
         };
-        amo_on(
-            &ctx.worker,
-            &ctx.rounds(self),
-            peer,
-            op,
-            width,
-            operand,
-            target,
-        )
+        self.amo(transport, pe, op, width, operand, target)
     }
 
-    fn ctx_amo_fetch(
+    /// [`Transport::amo_fetch`] on this context.
+    fn amo_fetch(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         op: FetchAmoOp,
         width: AmoWidth,
         operand: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        let peer = ctx.peer(pe)?;
+        let peer = self.peer(pe)?;
         amo_fetch_on(
-            &ctx.worker,
-            &ctx.rounds(self),
+            &self.worker,
+            &self.rounds(transport),
             peer,
             op,
             width,
@@ -1648,19 +1888,20 @@ impl Transport for UcxTransport {
         )
     }
 
-    fn ctx_amo_cswap(
+    /// [`Transport::amo_cswap`] on this context.
+    fn amo_cswap(
         &self,
-        ctx: &UcxCtx,
+        transport: &UcxTransport,
         pe: u32,
         width: AmoWidth,
         expected: u64,
         replacement: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        let peer = ctx.peer(pe)?;
+        let peer = self.peer(pe)?;
         amo_cswap_on(
-            &ctx.worker,
-            &ctx.rounds(self),
+            &self.worker,
+            &self.rounds(transport),
             peer,
             width,
             expected,
@@ -1671,17 +1912,19 @@ impl Transport for UcxTransport {
 
     /// Flush every endpoint THIS context created, on this context's
     /// worker: the same per-endpoint `ucp_ep_flush_nbx` + wait as
-    /// [`Self::quiet`] (origin and target completion), over a disjoint
-    /// set of endpoints. The default worker is only progressed (one
-    /// round per wait round, [`CtxRounds`]), never flushed, and no other
-    /// context's worker is touched. Restarts this context's nbi count.
-    fn ctx_quiet(&self, ctx: &UcxCtx) -> Result<()> {
-        ctx.flush(&ctx.rounds(self))?;
-        ctx.nbi_released.set(0);
+    /// [`Transport::quiet`] (origin and target completion), over a
+    /// disjoint set of endpoints. The default worker is only progressed
+    /// (one round per wait round, [`CtxRounds`]), never flushed, and no
+    /// other context's worker is touched. Retires the released requests
+    /// this context had counted when the flush began.
+    fn quiet(&self, transport: &UcxTransport) -> Result<()> {
+        let released = self.nbi_released.get();
+        self.flush(&self.rounds(transport))?;
+        self.nbi_released.retire(released);
         Ok(())
     }
 
-    /// The context's endpoint flushes, as [`Self::ctx_quiet`] (§shmem_fence
+    /// The context's endpoint flushes, as [`Self::quiet`] (§shmem_fence
     /// permits completion as the ordering): NOT `ucp_worker_fence`, whose
     /// strong mode (UCX 1.20's `auto` default) is a flush waited for
     /// inside libucp progressing only the context worker. Three PEs each
@@ -1690,75 +1933,10 @@ impl Transport for UcxTransport {
     /// flushes here are driven with [`CtxRounds`]. The worker carries only
     /// this context's endpoints, so no other context's operations are
     /// waited on.
-    fn ctx_fence(&self, ctx: &UcxCtx) -> Result<()> {
-        ctx.flush(&ctx.rounds(self))
+    fn fence(&self, transport: &UcxTransport) -> Result<()> {
+        self.flush(&self.rounds(transport))
     }
-}
 
-/// A non-default communication context on UCX (§shmem_ctx_create).
-///
-/// Its own `ucp_worker` on the process `ucp_context`, so registrations
-/// and the peers' rkeys stay the ones the bootstrap exchanged. Each
-/// endpoint targets a peer's **default** worker, from the address the
-/// bootstrap already published (`shmem.worker.addr`): contexts are
-/// origin-side, there is no remote context object, and no exchange
-/// runs at `ctx_create`. UCX's wireup carries this worker's own address
-/// to the peer inside the connection request, so the peer's default
-/// worker builds its reply lane without a collective (the peer only has
-/// to progress, which every blocking call and the barrier do).
-///
-/// The endpoint to a PE is created on first touch, so a context costs
-/// O(peers contacted), not O(npes). Quiet flushes this worker's
-/// endpoints; fence is the same flush (never `ucp_worker_fence`, see
-/// `ctx_fence`); the nbi bound counts this context's released requests
-/// only. No context operation calls a libucp entry point that waits
-/// inside the call (`ucp_worker_fence`, `ucp_atomic_post`): such a wait
-/// progresses only this worker, while completion can need the default
-/// worker, which only [`CtxRounds`] progresses.
-///
-/// ## Threading
-///
-/// [`WorkerHandle::Single`] (`StWorker`, no lock) for a PRIVATE context
-/// and for a shareable context at SINGLE/FUNNELED: one thread enters,
-/// which `crate::ctx` checks (the creator thread) before every call.
-/// [`WorkerHandle::Serialized`] (`LockedWorker`) for SERIALIZED: any
-/// thread, never two at once (the program's promise). `!Send + !Sync`,
-/// like [`UcxTransport`]: the lazily filled endpoint table is a
-/// `OnceCell`, and the Single worker is master-thread-only.
-///
-/// ## Field drop order is load-bearing
-///
-/// `peers` (endpoints and their rkeys) drop before `worker`: the worker
-/// must outlive its endpoints. [`Transport::ctx_destroy`] is the real
-/// teardown (quiet, graceful close, worker destroy); this order is the
-/// fallback for a plain drop.
-pub struct UcxCtx {
-    peers: Box<[OnceCell<UcxPeerEndpoint>]>,
-    worker: WorkerHandle,
-    directory: Arc<[PeerRecord]>,
-    /// As [`UcxTransport`]'s `nbi_released`, for this context only (a
-    /// later nbi AMO family must not share one count across contexts).
-    nbi_released: Cell<usize>,
-}
-
-impl std::fmt::Debug for UcxCtx {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("UcxCtx")
-            .field("worker", &self.worker)
-            .field(
-                "connected",
-                &self
-                    .peers
-                    .iter()
-                    .filter(|cell| cell.get().is_some())
-                    .count(),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-impl UcxCtx {
     /// This context's endpoint to `pe`, created on first touch from the
     /// bootstrap record: the endpoint to the peer's default worker, then
     /// the heap (and data-segment) rkeys unpacked on it.
@@ -1767,11 +1945,11 @@ impl UcxCtx {
     /// `create_ep` takes the worker mutex itself.
     fn peer(&self, pe: u32) -> Result<&UcxPeerEndpoint> {
         let index = pe as usize;
-        let cell = self
+        let slot = self
             .peers
             .get(index)
             .ok_or(Error::Usage("PE number is not in the job"))?;
-        if let Some(peer) = cell.get() {
+        if let Some(peer) = slot.get() {
             return Ok(peer);
         }
         let record = self
@@ -1789,13 +1967,14 @@ impl UcxCtx {
             record.heap_base,
             record.data_segment(),
         )?;
-        // The cell was empty above and nothing between could fill it
-        // (one thread enters a context at a time), so `set` succeeds.
-        // If it ever did not, the new endpoint drops here (rkeys, then a
-        // graceful close) and the stored one is used.
-        let _ = cell.set(peer);
-        cell.get()
-            .ok_or(Error::Internal("context endpoint cell is empty after set"))
+        // `OneThread`: the slot was empty above and nothing between could
+        // fill it (one thread enters a context at a time), so `set`
+        // succeeds. `Shareable`: another thread's first touch of the same
+        // PE may have won; the new endpoint then drops here (rkeys, then
+        // a graceful close) and the stored one is used.
+        let _ = slot.set(peer);
+        slot.get()
+            .ok_or(Error::Internal("context endpoint slot is empty after set"))
     }
 
     /// This context's wait rounds: its own worker, then the default one.
@@ -1812,7 +1991,7 @@ impl UcxCtx {
     fn flush(&self, rounds: &CtxRounds<'_>) -> Result<()> {
         self.worker.with(|worker| {
             let mut progressed = false;
-            for peer in self.peers.iter().filter_map(OnceCell::get) {
+            for peer in self.peers.iter().filter_map(|slot| slot.get()) {
                 progressed |= flush_endpoint_with(&peer.endpoint, worker, rounds)?;
             }
             if !progressed {
@@ -1833,7 +2012,7 @@ impl UcxCtx {
     pub(crate) fn connected_peers(&self) -> usize {
         self.peers
             .iter()
-            .filter(|cell| cell.get().is_some())
+            .filter(|slot| slot.get().is_some())
             .count()
     }
 }
@@ -2477,6 +2656,7 @@ fn flush_worker_with(
     worker: &ucx_sys::worker::Worker,
     round: &impl Fn(&ucx_sys::worker::Worker),
 ) -> Result<()> {
+    crate::transport::state::assert_no_book_held("ucx flush_worker_with");
     let params = RequestParamBuilder::new().build();
     match worker.flush(&params).map_err(Error::from)? {
         Completion::Immediate(()) => Ok(()), // flushed inline
@@ -2512,6 +2692,7 @@ fn flush_endpoint_with<R: Rounds>(
     worker: &ucx_sys::worker::Worker,
     rounds: &R,
 ) -> Result<bool> {
+    crate::transport::state::assert_no_book_held("ucx flush_endpoint_with");
     let params = RequestParamBuilder::new().build();
     match endpoint.flush(worker, &params).map_err(Error::from)? {
         Completion::Immediate(()) => Ok(false), // flushed inline
@@ -3111,7 +3292,10 @@ mod tests {
         for i in 0..NBI_OUTSTANDING_BOUND - 1 {
             post(i);
         }
-        assert_eq!(lb.transport.nbi_released.get(), NBI_OUTSTANDING_BOUND - 1);
+        assert_eq!(
+            lb.transport.nbi_released.get(),
+            NBI_OUTSTANDING_BOUND as u64 - 1
+        );
         post(NBI_OUTSTANDING_BOUND - 1);
         assert_eq!(
             lb.transport.nbi_released.get(),
@@ -3191,13 +3375,16 @@ mod tests {
         for i in 0..NBI_OUTSTANDING_BOUND - 1 {
             post(i);
         }
-        assert_eq!(lb.transport.nbi_released.get(), NBI_OUTSTANDING_BOUND - 1);
+        assert_eq!(
+            lb.transport.nbi_released.get(),
+            NBI_OUTSTANDING_BOUND as u64 - 1
+        );
 
         let last = NBI_OUTSTANDING_BOUND - 1;
         let (address, rkey) =
             UcxTransport::remote(&lb.peer, SymAddr::heap(last * 4)).expect("slot address");
-        let posted = Cell::new(false);
-        let drained = Cell::new(false);
+        let posted = std::cell::Cell::new(false);
+        let drained = std::cell::Cell::new(false);
         let result = lb.transport.worker.with(|_worker| {
             lb.transport.post_nbi(
                 || {
@@ -3222,7 +3409,7 @@ mod tests {
         assert!(!posted.get(), "a failed bound drain must not post");
         assert_eq!(
             lb.transport.nbi_released.get(),
-            NBI_OUTSTANDING_BOUND - 1,
+            NBI_OUTSTANDING_BOUND as u64 - 1,
             "a failed drain leaves the count unchanged"
         );
 
@@ -3900,5 +4087,162 @@ mod tests {
             .ctx_destroy(serialized)
             .expect("serialized destroy");
         lb.transport.ctx_destroy(single).expect("single destroy");
+    }
+
+    /// Slice 21 acceptance: the default context's lock-free worker stays
+    /// `!Sync` (and `!Send`), and the default transport and a
+    /// [`OneThread`] context stay `!Sync`, so no safe code can share the
+    /// FUNNELED path's `Cell` state across threads. Compile-time pins: each
+    /// `check` call is ambiguous, and fails to compile, exactly when the
+    /// type implements the auto trait.
+    #[test]
+    fn stworker_and_one_thread_state_stay_unshareable() {
+        trait AmbiguousIfSync<A> {
+            fn sync_check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        struct IsSync;
+        impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
+        trait AmbiguousIfSend<A> {
+            fn send_check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        struct IsSend;
+        impl<T: ?Sized + Send> AmbiguousIfSend<IsSend> for T {}
+
+        <StWorker as AmbiguousIfSync<_>>::sync_check();
+        <StWorker as AmbiguousIfSend<_>>::send_check();
+        <UcxTransport as AmbiguousIfSync<_>>::sync_check();
+        <UcxCtx as AmbiguousIfSync<_>>::sync_check();
+    }
+
+    /// Slice 21 acceptance (UCX): two contexts do not share
+    /// `nbi_released`. Real released requests (`NO_IMM_CMPL` keeps every
+    /// nbi put in flight when its request is freed) are counted on the
+    /// context that posted them only; a quiet on the other context, or on
+    /// the default context, leaves them counted; the posting context's
+    /// own quiet retires them. Run for both state models: the
+    /// [`OneThread`] contexts `ctx_create` makes, and a
+    /// [`crate::transport::state::Shareable`] one (`AtomicU64` count,
+    /// `OnceLock` endpoint slots) over the same code. A mutant that
+    /// shares one count, or resets every count in any quiet, fails.
+    ///
+    /// What it does not show: two threads on one shareable context (no
+    /// Multi worker exists until slice 25; `state::tests` hammers the
+    /// shareable count itself from eight threads).
+    #[test]
+    fn two_contexts_do_not_share_nbi_released() {
+        use crate::transport::CtxThreading;
+        use crate::transport::state::Shareable;
+        fn post_in_flight<M: StateModel>(lb: &Loopback, ctx: &UcxCtx<M>, words: &[u32]) {
+            let params = forced_request_params();
+            for (i, word) in words.iter().enumerate() {
+                // SAFETY: `words` outlives the posting context's quiet in
+                // the caller; slot i lies inside the 4 KiB target.
+                unsafe {
+                    ctx.post_put_nbi(
+                        &lb.transport,
+                        0,
+                        std::ptr::from_ref(word).cast(),
+                        4,
+                        SymAddr::heap(i * 4),
+                        &params,
+                    )
+                }
+                .expect("context nbi put");
+            }
+        }
+        fn run<M: StateModel>(lb: &Loopback) {
+            let a = UcxCtx::<M>::open(&lb.transport, CtxThreading::Single, loopback_directory(lb))
+                .expect("context A");
+            let b = UcxCtx::<M>::open(
+                &lb.transport,
+                CtxThreading::Serialized,
+                loopback_directory(lb),
+            )
+            .expect("context B");
+            let words: Vec<u32> = (0..8).map(|i| 0xA000_0000 | i).collect();
+            post_in_flight(lb, &a, &words);
+            assert_eq!(a.nbi_released.get(), 8, "A counts its own released puts");
+            assert_eq!(b.nbi_released.get(), 0, "B does not see A's puts");
+            assert_eq!(lb.transport.nbi_released.get(), 0, "nor does the default");
+            b.quiet(&lb.transport).expect("quiet B");
+            lb.transport.quiet(&[&lb.peer]).expect("default quiet");
+            assert_eq!(
+                a.nbi_released.get(),
+                8,
+                "neither B's quiet nor the default's retires A's puts"
+            );
+            post_in_flight(lb, &b, &words[..3]);
+            assert_eq!(b.nbi_released.get(), 3);
+            a.quiet(&lb.transport).expect("quiet A");
+            assert_eq!(a.nbi_released.get(), 0, "A's quiet retires A's count");
+            assert_eq!(b.nbi_released.get(), 3, "and only A's");
+            b.quiet(&lb.transport).expect("quiet B");
+            assert_eq!(b.nbi_released.get(), 0);
+            assert_eq!(wrong_words(&lb.target, &words, 8), 0, "A's puts landed");
+            a.destroy(&lb.transport).expect("destroy A");
+            b.destroy(&lb.transport).expect("destroy B");
+        }
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
+        run::<OneThread>(&lb);
+        run::<Shareable>(&lb);
+    }
+
+    /// The shareable state model over the whole UCX context data path,
+    /// on one thread: put, get, nbi put/get, strict / posted / fetching
+    /// AMOs, cswap, fence and quiet through a `UcxCtx<Shareable>`, with
+    /// the values checked, and every wait loop's no-table-lock check
+    /// reached. What it does not show: concurrency (see
+    /// `two_contexts_do_not_share_nbi_released`).
+    #[test]
+    fn shareable_context_state_runs_the_data_path() {
+        use crate::transport::CtxThreading;
+        use crate::transport::state::Shareable;
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
+        let t = &lb.transport;
+        let ctx = UcxCtx::<Shareable>::open(t, CtxThreading::Serialized, loopback_directory(&lb))
+            .expect("shareable context");
+        let checks = crate::transport::state::wait_checks();
+        let bytes = [7_u8; 8];
+        ctx.put_blocking(t, 0, &bytes, SymAddr::heap(0))
+            .expect("put");
+        let mut back = [0_u8; 8];
+        ctx.get_blocking(t, 0, &mut back, SymAddr::heap(0))
+            .expect("get");
+        assert_eq!(back, bytes);
+        let source = [0x5A_u8; 16];
+        // SAFETY: `source` outlives the quiet below.
+        unsafe { ctx.put_nbi(t, 0, source.as_ptr(), 16, SymAddr::heap(64)) }.expect("nbi put");
+        ctx.quiet(t).expect("quiet");
+        assert_eq!(&lb.target[64..80], &source);
+        let mut dest = [0_u8; 16];
+        // SAFETY: `dest` is untouched until the quiet below.
+        unsafe { ctx.get_nbi(t, 0, dest.as_mut_ptr(), 16, SymAddr::heap(64)) }.expect("nbi get");
+        ctx.quiet(t).expect("quiet");
+        assert_eq!(dest, source);
+        let word = SymAddr::heap(256);
+        ctx.amo(t, 0, AmoOp::Swap, AmoWidth::W64, 10, word)
+            .expect("swap");
+        ctx.amo_post(t, 0, AmoPostOp::Add, AmoWidth::W64, 5, word)
+            .expect("posted add");
+        ctx.fence(t).expect("fence");
+        assert_eq!(
+            ctx.amo_fetch(t, 0, FetchAmoOp::Add, AmoWidth::W64, 1, word)
+                .expect("fetch-add"),
+            15
+        );
+        assert_eq!(
+            ctx.amo_cswap(t, 0, AmoWidth::W64, 16, 99, word)
+                .expect("cswap"),
+            16
+        );
+        ctx.quiet(t).expect("quiet");
+        assert_eq!(ctx.nbi_released.get(), 0);
+        assert!(
+            crate::transport::state::wait_checks() > checks,
+            "the wait loops ran their no-table-lock check"
+        );
+        ctx.destroy(t).expect("destroy");
     }
 }

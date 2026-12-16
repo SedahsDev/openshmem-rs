@@ -433,6 +433,7 @@ pub(crate) fn ctx_destroy(handle: CtxHandle) -> Result<()> {
         Ok((object, Arc::clone(&state.transport)))
     })?;
     // Mutex released: the implicit quiet may wait on peers.
+    crate::init::assert_lifecycle_released("ctx::ctx_destroy");
     transport.ctx_destroy(object.resources)
 }
 

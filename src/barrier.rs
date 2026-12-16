@@ -246,10 +246,14 @@ impl SyncState {
         // slot offset is a multiple of 8, so the `u64` is naturally
         // aligned. The memory stays mapped while the snapshot is
         // published (`finalize` unpublishes before it releases the heap,
-        // and the single-thread contract rules out a barrier racing
-        // `finalize`). Peers update it only through transport AMOs, and
-        // this PE only ever reads it through this atomic, never through
-        // a plain reference.
+        // and the finalize ordering rule rules out a barrier racing
+        // `finalize`: `shmem_finalize` "must be the last OpenSHMEM
+        // library call encountered" (`shmem_finalize.tex`), on the
+        // thread that called init (`threads_intro.tex` item 1), at every
+        // thread level including MULTIPLE, so no barrier is in flight on
+        // another thread when the heap goes). Peers update it only
+        // through transport AMOs, and this PE only ever reads it through
+        // this atomic, never through a plain reference.
         unsafe { AtomicU64::from_ptr(address as *mut u64) }
     }
 }
@@ -324,6 +328,9 @@ pub(crate) fn schedule(index: usize, size: usize) -> impl Iterator<Item = (usize
 /// that one round only (never across the wait). See the module docs for
 /// the yield cadence.
 fn wait_for_signal(hot: &HotContext, slot: &AtomicU64, target: u64) {
+    // A thread blocked here must not hold the lifecycle mutex (the
+    // allocation routines' implicit barrier runs after it is released).
+    crate::init::assert_lifecycle_released("barrier::wait_for_signal");
     let mut polls: u32 = 0;
     while slot.load(Ordering::Acquire) < target {
         hot.transport
