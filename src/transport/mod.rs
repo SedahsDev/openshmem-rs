@@ -243,8 +243,6 @@ pub(crate) struct PeerSegment<'a> {
 /// nonzero size). A context's endpoint always targets the peer's
 /// default resources, which own the registrations: contexts are
 /// origin-side. No new exchange runs after init.
-// Read by the UCX context path only until slice 17 (libfabric contexts).
-#[cfg_attr(not(feature = "ucx"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct PeerRecord {
     pub(crate) address: Vec<u8>,
@@ -257,8 +255,6 @@ pub(crate) struct PeerRecord {
 
 impl PeerRecord {
     /// The data-segment record in the shape `create_endpoint` takes.
-    // Read by the UCX context path only; libfabric's slice 17 will.
-    #[cfg_attr(not(feature = "ucx"), allow(dead_code))]
     pub(crate) fn data_segment(&self) -> Option<PeerSegment<'_>> {
         self.data.as_ref().map(|(descriptor, base)| PeerSegment {
             descriptor,
@@ -276,11 +272,14 @@ impl PeerRecord {
 pub(crate) enum CtxThreading {
     /// One thread enters: the creator for `SHMEM_CTX_PRIVATE`, the init
     /// thread for a shareable context at SINGLE/FUNNELED. UCX:
-    /// `ThreadMode::Single` behind `StWorker`, no lock.
+    /// `ThreadMode::Single` behind `StWorker`, no lock. libfabric: the
+    /// context's own endpoint, no lock.
     Single,
     /// Any thread, never two at once: `SHMEM_CTX_SERIALIZED`, or a
     /// shareable context when the library provides SERIALIZED. UCX:
-    /// `ThreadMode::Serialized` behind the worker mutex.
+    /// `ThreadMode::Serialized` behind the worker mutex. libfabric: the
+    /// same endpoint as `Single`, no lock, on a domain granted
+    /// `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (refused otherwise).
     Serialized,
 }
 
@@ -632,9 +631,8 @@ pub(crate) trait Transport: private::Sealed {
     // The default context is NOT represented here: it is the transport
     // itself (the methods above), and the no-ctx entry points keep
     // calling them. These methods are the non-default contexts' backend
-    // half. Slice 16 implements them for UCX; libfabric returns
-    // `Error::CtxUnsupported` from `ctx_create` until slice 17, which
-    // implements this same method set.
+    // half: slice 16 implemented them for UCX, slice 17 for libfabric,
+    // with this one method set.
     //
     // Every `pe` argument has already been validated against the job and
     // the address range against the region (`crate::rma`'s geometry

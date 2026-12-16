@@ -126,17 +126,11 @@ pub(crate) struct ShmemState {
     /// resolved `PeerConnection` rkeys are what RMA uses).
     #[allow(dead_code)]
     peer_rkeys: crate::symheap::PeerRkeys,
-    /// Exactly one context: the default. Its resources are [`Self::transport`]
-    /// (the same `Arc`, not a second worker). Drops with this state; it
-    /// does not join the `HotContext` leak. The no-ctx path does not
-    /// look it up.
-    contexts: crate::thread::CtxRegistry,
     /// The non-default communication contexts' per-init record (the peer
     /// directory they connect from). The contexts themselves live in
     /// [`crate::ctx`]'s table; [`finalize`] destroys every one still
-    /// there. `contexts` above stays the default's record (its type lives
-    /// in `src/thread.rs`, outside this slice). The no-ctx path does not
-    /// look this up.
+    /// there. The default context is [`Self::transport`] itself, not an
+    /// entry here. The no-ctx path does not look this up.
     pub(crate) user_contexts: crate::ctx::CtxRegistry,
 }
 
@@ -585,8 +579,13 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         });
         match spawned {
             Ok(Some(thread)) => {
+                // The thread drives the DEFAULT context only (UCX: the
+                // default worker; libfabric: the default endpoint's RX
+                // counter). Incoming RMA/AMO lands there for every
+                // context; a non-default context's own completions are
+                // progressed by the thread waiting on it.
                 crate::env::debug(format_args!(
-                    "init: progress thread started, interval {:?}",
+                    "init: progress thread started on the default context only, interval {:?}",
                     progress_config.interval
                 ));
                 Some(thread)
@@ -620,20 +619,8 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         None
     };
     // The default context's resources are this transport, not a second
-    // worker and not a new leak. The no-ctx path does not look the
-    // registry up.
-    #[allow(clippy::arc_with_non_send_sync)]
-    let contexts = crate::thread::CtxRegistry::with_default(Arc::clone(&transport));
-    assert!(
-        contexts.shares_transport(&transport),
-        "the default context must be the process transport"
-    );
-    assert_eq!(
-        crate::thread::CtxRegistry::LEN,
-        1,
-        "this slice's registry holds exactly one context"
-    );
-    // Non-default contexts connect lazily from `directory`.
+    // worker and not a registry entry. Non-default contexts connect
+    // lazily from `directory`.
     let user_contexts = crate::ctx::CtxRegistry::new(directory);
     *state = Some(ShmemState {
         #[cfg(feature = "progress-thread")]
@@ -647,7 +634,6 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         client,
         exit_handler,
         peer_rkeys,
-        contexts,
         user_contexts,
     });
     #[cfg(feature = "collectives")]
@@ -1940,13 +1926,9 @@ pub fn finalize() -> Result<()> {
         client,
         exit_handler,
         peer_rkeys,
-        contexts,
         user_contexts,
         ..
     } = shmem_state;
-    // The registry is an Arc clone of the transport, not a leaked
-    // allocation. Drop it here; the leaked snapshot keeps the transport.
-    drop(contexts);
     // Only the peer directory is left in it: every context was destroyed
     // at the start of the committed teardown.
     drop(user_contexts);
