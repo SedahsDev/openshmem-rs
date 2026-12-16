@@ -212,12 +212,13 @@ document. Each is specified in full in
   claim does not cover one (slice 22 rewrites the claim). The library
   exports `shmem_init_thread` and `shmem_query_thread`; `shmem_init`
   provides FUNNELED (only the init thread calls the library; that path's
-  UCX worker is `ThreadMode::Single`). On UCX, `init_thread(SERIALIZED)`
-  and `init_thread(MULTIPLE)` provide SERIALIZED when the worker grant is
-  Serialized: another thread may call, not concurrently. MULTIPLE is not
-  advertised. The libfabric build still provides FUNNELED for those
-  requests. The opt-in progress thread is internal and does not raise the
-  advertised level.
+  UCX worker is `ThreadMode::Single`). `init_thread(SERIALIZED)` and
+  `init_thread(MULTIPLE)` provide SERIALIZED when the transport's grant
+  supports it — UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN`
+  or `FI_THREAD_SAFE` domain (`tcp;ofi_rxm` grants SAFE) — and FUNNELED
+  otherwise, without failing init. At SERIALIZED another thread may call,
+  not concurrently. MULTIPLE is not advertised. The opt-in progress
+  thread is internal and does not raise the advertised level.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its
   include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation attribute macro
@@ -286,7 +287,8 @@ one of the 226, and it is declared in `shmem.h`.)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
 one job-wide team and no communication contexts. `init` provides FUNNELED;
-`init_thread` and `query_thread` report that level. It makes no claim
+`init_thread` and `query_thread` follow the **Threading** bullet above
+(SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked
 separately (#32).
 

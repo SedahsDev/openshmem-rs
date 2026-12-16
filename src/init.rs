@@ -26,13 +26,15 @@
 //! published once at the end of [`init`] and read through a single
 //! `AtomicPtr` load — and takes **no lifecycle lock at all**. In the
 //! default build, [`init`] and [`init_thread`]`(SINGLE|FUNNELED)` run the
-//! worker `ThreadMode::Single` behind a lock-free `StWorker`, so that hot
-//! call takes **zero locks of any kind**. [`init_thread`]`(SERIALIZED)` in
-//! the same binary publishes `LockedWorker`: every worker touch takes that
-//! mutex, including `quiet`'s flush. With the opt-in `progress-thread`
-//! feature (#61) the worker is Serialized behind the same mutex on every
-//! init, and the advertised level is not raised. That is the cost that
-//! keeps the feature off by default.
+//! UCX worker `ThreadMode::Single` behind a lock-free `StWorker`, so that
+//! hot call takes **zero locks of any kind**. [`init_thread`]`(SERIALIZED)`
+//! in the same binary publishes `LockedWorker` on UCX: every worker touch
+//! takes that mutex, including `quiet`'s flush. On libfabric the same
+//! request only changes the `fi_getinfo` threading hint
+//! (`FI_THREAD_DOMAIN`); no crate lock is added at any level. With the
+//! opt-in `progress-thread` feature (#61) the UCX worker is Serialized
+//! behind the same mutex on every init, and the advertised level is not
+//! raised. That is the cost that keeps the feature off by default.
 //!
 //! The `STATE` mutex below is lifecycle-only: [`init`], [`finalize`], and the
 //! heap-mutating symheap entry points (`malloc`/`free`) take it; nothing on
@@ -48,12 +50,16 @@
 //! library. That path's UCX worker is `ThreadMode::Single` behind
 //! `StWorker`, so there is no worker mutex. Cross-thread request access
 //! is undefined behavior. [`init_thread`]`(SERIALIZED)` provides
-//! SERIALIZED when the UCX grant is Serialized (or Multi): the worker is
-//! `LockedWorker`, another thread may call while the first is outside
-//! the library, and calls must not overlap. `init` and `finalize` stay
-//! on the same thread. MULTIPLE is not provided: a SERIALIZED or
-//! MULTIPLE request that the grant cannot support is reported as
-//! FUNNELED. The `progress-thread` feature keeps the worker Serialized
+//! SERIALIZED when the transport's grant supports it — UCX: a Serialized
+//! (or Multi) worker, published as `LockedWorker`; libfabric: a
+//! `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain. Then another thread may
+//! call while the first is outside the library, and calls must not
+//! overlap. `init` and `finalize` stay on the same thread. A SERIALIZED
+//! or MULTIPLE request that the grant cannot support is reported as
+//! FUNNELED, and init still succeeds. MULTIPLE is never provided. Both
+//! transports answer through `Transport::provided_thread_level` and
+//! [`crate::thread::ThreadLevel::granted`]. The `progress-thread` feature
+//! keeps the UCX worker Serialized (libfabric: `FI_THREAD_SAFE`)
 //! internally and does not raise the advertised level. The level is an
 //! `AtomicI32` the no-ctx path does not load. The snapshot's lock-free
 //! reads are safe because publication happens-before [`init`] returns,
@@ -138,7 +144,10 @@ pub(crate) struct ShmemState {
 // only the init thread may call the library, and the default worker is
 // ThreadMode::Single, master-thread-only, including the last drop;
 // SERIALIZED: another thread may call only when the first is outside,
-// not concurrently, and the worker mutex covers the worker). This impl
+// not concurrently; the UCX worker mutex, or the libfabric
+// FI_THREAD_DOMAIN/FI_THREAD_SAFE grant, covers the backend handles,
+// and the program's serialization orders the crate's own `Cell` state).
+// This impl
 // is the consumer-boundary assertion for that contract; it is NOT a
 // license to touch the PE's state concurrently, and there is deliberately
 // no `Sync` impl — none of the statics in this crate require it. MULTIPLE
@@ -339,12 +348,14 @@ pub fn init() -> Result<()> {
 /// Initialize and report the thread level this build actually provides.
 ///
 /// [`crate::thread::ThreadLevel::Single`] and [`crate::thread::ThreadLevel::Funneled`] are provided as
-/// requested. [`crate::thread::ThreadLevel::Serialized`] is provided when the
-/// transport's grant supports it (UCX: a Serialized worker). A grant that
-/// does not is reported as [`crate::thread::ThreadLevel::Funneled`]; init
-/// still succeeds. [`crate::thread::ThreadLevel::Multiple`] is not provided:
-/// the same Serialized grant is reported, never MULTIPLE. The
-/// `progress-thread` feature does not raise the level. A second call
+/// requested, on today's worker and today's libfabric grant.
+/// [`crate::thread::ThreadLevel::Serialized`] is provided when the
+/// transport's grant supports it (UCX: a Serialized worker; libfabric: a
+/// `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain). A grant that does not
+/// is reported as [`crate::thread::ThreadLevel::Funneled`]; init still
+/// succeeds. [`crate::thread::ThreadLevel::Multiple`] is not provided:
+/// the same SERIALIZED-or-FUNNELED answer is reported, never MULTIPLE.
+/// The `progress-thread` feature does not raise the level. A second call
 /// returns [`Error::AlreadyInitialized`] and does not change the level
 /// the first call provided.
 ///
@@ -352,11 +363,14 @@ pub fn init() -> Result<()> {
 ///
 /// [`Error::AlreadyInitialized`] if the library is already initialized.
 /// Any other error is a real init failure, the same class as [`init`];
-/// the library is left uninitialized.
+/// the library is left uninitialized. A grant too low for the request
+/// (a UCX Single worker, a libfabric model that is neither DOMAIN nor
+/// SAFE) is not that failure.
 pub fn init_thread(requested: crate::thread::ThreadLevel) -> Result<crate::thread::ThreadLevel> {
-    // Pass the request through. The transport grant, not `provide()`,
-    // decides the level: clamping first would build a Single worker and
-    // then have nothing left to raise.
+    // Pass the request through. The transport grant decides the level
+    // (`Transport::provided_thread_level`): clamping first would build a
+    // Single worker or skip the DOMAIN hint and then have nothing left
+    // to raise.
     init_with_level(requested)?;
     query_thread()
 }
@@ -444,7 +458,8 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     // The grant may be lower than `level`. Store that, not the request.
     // `shmem_init` passes FUNNELED and gets FUNNELED. The no-ctx path
     // does not load this.
-    let level = transport.provided_thread_level(level);
+    let requested = level;
+    let level = transport.provided_thread_level(requested);
     // The heap registers the internal sync block (barrier counters, #75,
     // plus the collective framework's block, #80) past the user-visible
     // capacity, so the user still gets exactly the requested
@@ -531,12 +546,16 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     // Allocator determinism input (see `crate::symheap`): every PE checks
     // the same published bases against the capacity's base alignment.
     heap.agree_base_congruence(peers.values().map(|peer| peer.heap_base));
-    // `Arc` for co-ownership with the (same-thread) `HotContext` snapshot
-    // and with the default-context registry, not for sharing across
-    // threads: the backend transport is deliberately `!Send + !Sync`
-    // (master-thread-only handles inside, under both backends), and every
-    // clone lives on this PE's init thread per the SHMEM_THREAD_FUNNELED
-    // contract (only that thread may call the library).
+    // `Arc` for co-ownership with the `HotContext` snapshot and with the
+    // default-context registry. Not a license for concurrent use: the
+    // backend transport is deliberately `!Send + !Sync`. At FUNNELED
+    // every use and clone of it happens on this PE's init thread. At
+    // SERIALIZED another thread may reach it through the snapshot
+    // pointer while no other thread is inside the library; the UCX
+    // Serialized worker's mutex or the libfabric DOMAIN/SAFE grant covers
+    // the backend handles, and the program's non-concurrent calls order
+    // the crate's own state. The last drop is `finalize`, on the init
+    // thread. MULTIPLE is not provided.
     #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
     // The opt-in progress thread (#61; libfabric since #59) starts once
@@ -664,7 +683,11 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     crate::thread::store_provided(level);
     publish_hot(hot);
     crate::env::debug(format_args!("init: complete"));
-    crate::env::debug(format_args!("init: thread level {}", level.as_str()));
+    crate::env::debug(format_args!(
+        "init: thread level {} (requested {})",
+        level.as_str(),
+        requested.as_str()
+    ));
     Ok(())
 }
 

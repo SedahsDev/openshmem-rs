@@ -65,15 +65,21 @@
 //!   and touches nothing else. The application thread's posts and CQ reads
 //!   and the thread's `fi_cntr_read` are serialized INSIDE the provider,
 //!   which is what `FI_THREAD_SAFE` promises (fi_domain(3)). The crate's
-//!   own state (the inbox, the ledger, the read-fence set) stays
-//!   single-thread, so the libfabric hot path takes no crate lock in this
+//!   own state (the inbox, the ledger, the read-fence set) is touched only
+//!   by the one application thread inside the library (never by this
+//!   thread), so the libfabric hot path takes no crate lock in this
 //!   build either. The handle's counter is leaked for the process lifetime
 //!   (as is the domain it lives on), which is what makes the handle
 //!   `'static` for `std::thread::spawn`.
 //!
-//! The application-facing contract (SHMEM_THREAD_FUNNELED: only the init
-//! thread calls the library; this progress thread is internal and does
-//! not raise the advertised level) is unchanged.
+//! The application-facing contract does not change in this build: this
+//! progress thread is internal and does not raise the advertised level.
+//! `shmem_init` stays FUNNELED (only the init thread calls the library);
+//! `init_thread(SERIALIZED)` provides SERIALIZED on the same grant the
+//! feature already requires (UCX Serialized worker, libfabric
+//! `FI_THREAD_SAFE`), so another application thread may call while no
+//! other application thread is inside the library. The progress thread
+//! is not one of those callers.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

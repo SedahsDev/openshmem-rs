@@ -33,13 +33,15 @@
 //!
 //! `shmem_init` provides `SHMEM_THREAD_FUNNELED` (decision D1): other
 //! threads may exist, but only the thread that called `shmem_init` or
-//! `shmem_init_thread` may call the library, and that path's worker is
-//! single-threaded. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` provides
-//! `SHMEM_THREAD_SERIALIZED` on UCX when the worker grant is Serialized:
+//! `shmem_init_thread(SHMEM_THREAD_SINGLE|SHMEM_THREAD_FUNNELED)` may call
+//! the library, and in the default build that path takes no lock. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)`
+//! provides `SHMEM_THREAD_SERIALIZED` when the transport's grant supports
+//! it — UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
+//! `FI_THREAD_SAFE` domain (`tcp;ofi_rxm` grants SAFE) — and
+//! `SHMEM_THREAD_FUNNELED` otherwise, still returning 0. At SERIALIZED
 //! another thread may call while the first is outside the library, not
 //! concurrently. `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` returns 0 and
-//! provides `SHMEM_THREAD_SERIALIZED` on that grant, not MULTIPLE.
-//! libfabric still provides `SHMEM_THREAD_FUNNELED` for those requests.
+//! provides that same level, never `SHMEM_THREAD_MULTIPLE`.
 //! `shmem_query_thread` reports exactly the level that was provided.
 //! The `progress-thread` feature does not raise the advertised level.
 
@@ -202,8 +204,12 @@ fn register_implicit_finalize() {
 ///
 /// Initializes like [`shmem_init`] and writes the level actually
 /// provided. 0 on success, including when the provided level is lower
-/// than requested (this build provides `SINGLE` or `FUNNELED` only;
-/// `SERIALIZED` and `MULTIPLE` provide `FUNNELED`). Nonzero is a real
+/// than requested. `SINGLE` and `FUNNELED` are provided as requested.
+/// `SERIALIZED` provides `SERIALIZED` when the transport's grant supports
+/// it (UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
+/// `FI_THREAD_SAFE` domain) and `FUNNELED` otherwise. `MULTIPLE`
+/// provides that same level, never `MULTIPLE`. The `progress-thread`
+/// feature does not raise the level. Nonzero is a real
 /// init failure or a `requested`/`provided` the spec does not allow;
 /// the library is left uninitialized and `*provided` is not written.
 /// A second init is the current `AlreadyInitialized` no-op: return 0

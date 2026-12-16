@@ -6,8 +6,9 @@
  *   funneled    init_thread(FUNNELED) returns 0 and provides FUNNELED
  *   serialized  init_thread(SERIALIZED) returns 0. The expected level is
  *               argv[2] when dvm_smoke passes it: SERIALIZED on UCX
- *               (#141), FUNNELED on libfabric until slice 15. Absent
- *               argv[2] expects FUNNELED, which fails on UCX.
+ *               (#141, Serialized worker) and on libfabric (#142,
+ *               FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). Absent argv[2]
+ *               expects FUNNELED, the pre-slice level.
  *   multiple    init_thread(MULTIPLE) returns 0 and provides the same
  *               level as serialized (never MULTIPLE).
  *   bad         init_thread(99) and a NULL provided return nonzero, do not

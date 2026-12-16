@@ -100,8 +100,10 @@
 //! other (see "One atomic domain" above): with UCX 1.20 on a single
 //! host, `UCX_PROTO_INFO=y` shows them on the `self` transport's 4- and
 //! 8-byte atomic lane (`self/memory`; Ubuntu 24.04's UCX 1.16 picks the
-//! same lane), and intra-node peers' AMOs as software emulation over
-//! `sysv/memory` — CPU atomics inside UCX in both cases; the libfabric
+//! same lane), and intra-node peers' AMOs on the `sysv`/`posix` UCT
+//! atomic lane (`amo(sysv/memory posix/memory)`, measured with
+//! `UCX_LOG_LEVEL=info` on UCX 1.20.1) — CPU atomics inside UCX in both
+//! cases; the libfabric
 //! loopback runs them through the provider. Atomic operations on
 //! `ib`/`rc`-class transports require an AMO-capable transport.
 //! Cross-PE atomic tests are DVM-gated.
@@ -553,9 +555,12 @@ mod tests {
     /// the transport. On Beast's default UCX 1.20 every one of these AMOs
     /// already executes as a CPU atomic on PE 0's memory
     /// (`UCX_PROTO_INFO=y`: the self endpoint's atomics take the `self`
-    /// transport's `self/memory` lane, the intra-node peers' are software
-    /// emulation over `sysv/memory`, whose target-side handler applies
-    /// `ucs_atomic_*` — ucx `src/ucp/rma/amo_sw.c`), so a CPU-atomic owner
+    /// transport's `self/memory` lane, the intra-node peers' take the
+    /// `amo(sysv/memory posix/memory)` UCT lane, whose mm transports apply
+    /// CPU atomics to the mapped peer segment; under
+    /// `UCX_ATOMIC_MODE=device` they move to `amo_am(sysv/memory)`, whose
+    /// target-side handler applies `ucs_atomic_*` — ucx
+    /// `src/ucp/rma/amo_sw.c`), so a CPU-atomic owner
     /// fast path would sit in the SAME atomic domain and still pass here;
     /// that bypass is what the `amo_guard` source lint forbids. A domain
     /// split is only observable with NIC atomics (`UCX_ATOMIC_MODE=device`
@@ -1915,11 +1920,11 @@ pub fn fence() -> Result<()> {
 /// Lock cost: zero on the path `shmem_init` publishes — one lock-free
 /// snapshot read; this function does not load the thread level and does
 /// not consult the context registry. The backend's own wait drives its
-/// progress mechanism. At SERIALIZED, and with the `progress-thread`
-/// feature, the backend's flush holds the worker mutex for the whole
-/// wait. That hold is conformant at SERIALIZED and is not dropped. The
-/// feature does not change the level `shmem_init` advertises (still
-/// FUNNELED).
+/// progress mechanism. At UCX SERIALIZED, and with the `progress-thread`
+/// feature on UCX, the backend's flush holds the worker mutex for the
+/// whole wait. That hold is conformant at SERIALIZED and is not dropped.
+/// libfabric takes no crate lock at any level. The feature does not
+/// change the level `shmem_init` advertises (still FUNNELED).
 ///
 /// Test builds count entries on a thread-local cell (`quiet_calls`).
 /// That cell is not in the release binary: no atomic, no branch, no
@@ -1969,7 +1974,10 @@ pub(crate) fn quiet_calls() -> u64 {
 /// strictly stricter than the scoped contract, and the
 /// documented limitation of that young path (see the backend's docs).
 ///
-/// Lock cost: as [`quiet`] — one snapshot read, zero locks.
+/// Lock cost: as [`quiet`] — one snapshot read and zero locks on the
+/// path `shmem_init` publishes; on the UCX SERIALIZED path, and with the
+/// `progress-thread` feature, the endpoint flush holds the worker mutex
+/// for the wait. libfabric takes no crate lock at any level.
 pub fn quiet_pe(pe: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
         let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
@@ -2079,8 +2087,10 @@ mod pod_tests {
         let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
         assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
 
-        // 32-bit alternating pattern, bit 31 set. A 64-bit op would
-        // spill into the next word; the get is 4 bytes.
+        // 32-bit alternating pattern, bit 31 set. These asserts check
+        // the 32-bit word's values only: nothing here reads the bytes
+        // past `off32 + 4`, so a 64-bit spill is not caught by this test
+        // (the C test's tail bytes in tests-c/atomic_bitwise.c do that).
         let pre32 = 0xA5A5_A5A5u32;
         let opnd32 = 0x0F0F_0F0Fu32;
         crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
@@ -2106,10 +2116,14 @@ mod pod_tests {
     /// wired to the other opcode fails). Non-fetch `or` is visible after
     /// quiet. Values after the fetching call prove the in-call completion
     /// contract, not which UCX lane ran. On Beast's default TLS the peer
-    /// lane is software emulation over `sysv/memory`. `UCX_ATOMIC_MODE=device`
-    /// uses that same lane when no device-atomic iface is selected.
-    /// `UCX_TLS=tcp,self` has no UCT atomics; UCP emulates the fetch over
-    /// `tcp` active messages (`amo_am`). That is not a native tcp atomic.
+    /// lane is `amo(sysv/memory posix/memory)`, a UCT atomic lane (the
+    /// mm transports advertise `atomic_fand` / `atomic_for`; measured with
+    /// `UCX_LOG_LEVEL=info`, UCX 1.20.1). `UCX_ATOMIC_MODE=device` with no
+    /// device-atomic iface selects `amo_am(sysv/memory)` instead: the
+    /// active-message emulation lane, whose target-side handler applies
+    /// `ucs_atomic_*` (`src/ucp/rma/amo_sw.c`). `UCX_TLS=tcp,self` has no
+    /// UCT atomics; UCP emulates the fetch over `tcp` active messages
+    /// (`amo_am`). That is not a native tcp atomic.
     ///
     /// The 08a feature-ignore is gone. This test stays `#[ignore]`d for
     /// the same reason as the other DVM tests: `cargo test` has no PMIx
@@ -2154,8 +2168,10 @@ mod pod_tests {
         let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
         assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
 
-        // 32-bit alternating pattern, bit 31 set. A 64-bit op would
-        // spill into the next word; the get is 4 bytes.
+        // 32-bit alternating pattern, bit 31 set. These asserts check
+        // the 32-bit word's values only: nothing here reads the bytes
+        // past `off32 + 4`, so a 64-bit spill is not caught by this test
+        // (the C test's tail bytes in tests-c/atomic_bitwise.c do that).
         let pre32 = 0xA5A5_A5A5u32;
         let opnd32 = 0x0F0F_0F0Fu32;
         crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
