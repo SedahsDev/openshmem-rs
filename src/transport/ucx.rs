@@ -6,7 +6,11 @@
 //!
 //! UCX transport expectations:
 //! - `self`/`cma`/intra-node transports support single-PE loopback.
-//! - `tcp` supports zcopy RMA, but does not provide atomics for this phase.
+//! - `tcp` has no UCT atomic operations. UCP still completes AMOs,
+//!   including fetching and/or, by software emulation over active
+//!   messages when tcp is the selected lane (`amo_am`). `UCX_ATOMIC_MODE`
+//!   (`cpu`, `device`, or `guess`) does not add atomics to a transport
+//!   that has none.
 //! - `ib`/`rc` and `rc_verbs` are the production inter-node transports.
 //!
 //! Transport selection and cross-node endpoint exchange are intentionally
@@ -24,16 +28,7 @@ use ucx_sys::context::Context;
 use ucx_sys::ep;
 use ucx_sys::ep::Ep;
 use ucx_sys::worker::RemoteWorkerAddress;
-// The worker handle the backend stores (and its nb request handles
-// co-own): the lock-free `ThreadMode::Single` `StWorker` by default; under
-// the opt-in `progress-thread` feature (#61) the Serialized-mode,
-// mutex-backed `LockedWorker` so the dedicated progress thread can share
-// the worker. Both expose the same `with`/`create_ep`/`clone`
-// surface, so no call site below changes.
-#[cfg(feature = "progress-thread")]
-use self::locked::LockedWorker as WorkerHandle;
-#[cfg(not(feature = "progress-thread"))]
-use ucx_sys::worker::StWorker as WorkerHandle;
+use ucx_sys::worker::StWorker;
 use ucx_sys::{Completion, RequestParamBuilder};
 
 use crate::addr::{Segment, SymAddr};
@@ -55,17 +50,40 @@ const UCP_MEM_MAP_ALLOCATE: u32 = 2;
 /// transports without RDMA registration, via sysv/posix.
 const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
 
-/// The thread mode the worker is created in: `Single` (no UCX-internal
-/// locking, the lock-free default) or, under `progress-thread`,
-/// `Serialized` — two threads (the application thread and the progress
-/// thread) use the worker, one at a time under `LockedWorker`'s mutex.
-#[cfg(not(feature = "progress-thread"))]
-const WORKER_THREAD_MODE: ucx_sys::ThreadMode = ucx_sys::ThreadMode::Single;
-#[cfg(feature = "progress-thread")]
-const WORKER_THREAD_MODE: ucx_sys::ThreadMode = ucx_sys::ThreadMode::Serialized;
+/// True when this init must create a Serialized UCX worker.
+///
+/// `progress-thread` always does: its thread shares the worker, and
+/// Serialized mode plus [`LockedWorker`]'s mutex is how those two
+/// threads stay non-concurrent inside UCX. Without that feature, only
+/// a SERIALIZED or MULTIPLE request does. SINGLE, FUNNELED, and
+/// `shmem_init` stay on `ThreadMode::Single`. MULTIPLE is not requested
+/// from UCX here (slice 25): a non-MT UCX build grants Single when asked
+/// for Multi, and this slice must not advertise MULTIPLE.
+fn wants_serialized_worker(requested: crate::thread::ThreadLevel) -> bool {
+    if cfg!(feature = "progress-thread") {
+        return true;
+    }
+    matches!(
+        requested,
+        crate::thread::ThreadLevel::Serialized | crate::thread::ThreadLevel::Multiple
+    )
+}
 
-/// The `progress-thread` worker handle (#61).
-#[cfg(feature = "progress-thread")]
+/// The UCX mode to request. Never [`ucx_sys::ThreadMode::Multi`].
+fn ucx_mode_for(requested: crate::thread::ThreadLevel) -> ucx_sys::ThreadMode {
+    if wants_serialized_worker(requested) {
+        ucx_sys::ThreadMode::Serialized
+    } else {
+        ucx_sys::ThreadMode::Single
+    }
+}
+
+/// The Serialized-mode worker handle.
+///
+/// Used by `init_thread(SERIALIZED)` / `init_thread(MULTIPLE)` and by
+/// every init when `progress-thread` is on. Not cfg-gated: decision D5
+/// is one binary, so the default build must be able to create this
+/// handle without a cargo feature.
 mod locked {
     use std::marker::PhantomData;
 
@@ -80,13 +98,11 @@ mod locked {
     ///
     /// `MtWorker` itself is `Send + Sync` (ucx-rs's audited impls); this
     /// wrapper is deliberately `!Send + !Sync` (the `PhantomData<*const
-    /// ()>` marker) so that turning the feature on does NOT change the
-    /// auto traits of `UcxTransport` or the nb request handles: the
-    /// application-facing contract stays SHMEM_THREAD_FUNNELED (only the
-    /// init thread calls the library; the progress thread is internal and
-    /// does not raise the advertised level). The only
-    /// cross-thread handle is the one [`Self::progress_handle`] gives the
-    /// crate's own progress thread.
+    /// ()>` marker) so the auto traits of `UcxTransport` and the nb
+    /// request handles stay `!Send + !Sync` on both the FUNNELED and
+    /// SERIALIZED paths. A second thread at SERIALIZED enters through the
+    /// C API's snapshot pointer, not by moving this value. The progress
+    /// thread, when the feature is on, gets its own `MtWorker` clone.
     #[derive(Debug, Clone)]
     pub(crate) struct LockedWorker {
         inner: MtWorker,
@@ -117,57 +133,124 @@ mod locked {
         }
 
         /// The `Send` clone the progress thread drives.
+        #[cfg(feature = "progress-thread")]
         pub(crate) fn progress_handle(&self) -> MtWorker {
             self.inner.clone()
         }
     }
 }
 
-/// An owned UCX context and single-thread worker for one OpenSHMEM PE.
+/// The worker handle published at init.
 ///
-/// ## The single-thread contract (breaking, supersedes the #45/#47 reviews)
+/// One binary (D5). The variant is chosen once, in [`open_transport`],
+/// and the no-ctx path does not load the thread level to find it. `with`
+/// on [`Self::Single`] is [`StWorker::with`]: no lock and no atomic. A
+/// predicted match is the cost of keeping both handles in one type; it is
+/// not a lock on the FUNNELED path. [`Self::Serialized`] is
+/// [`locked::LockedWorker`]: every `with` closure, including `quiet`'s
+/// flush, holds that mutex for the whole closure.
+#[derive(Debug, Clone)]
+enum WorkerHandle {
+    Single(StWorker),
+    Serialized(locked::LockedWorker),
+}
+
+impl WorkerHandle {
+    #[inline]
+    fn with<F, T>(&self, operation: F) -> T
+    where
+        F: FnOnce(&ucx_sys::worker::Worker) -> T,
+    {
+        match self {
+            // No lock, no atomic. This is the arm `shmem_init` publishes.
+            Self::Single(worker) => worker.with(operation),
+            Self::Serialized(worker) => worker.with(operation),
+        }
+    }
+
+    fn create_ep(
+        &self,
+        params: ucx_sys::ep::Params<'_>,
+    ) -> std::result::Result<ucx_sys::ep::Ep, ucx_sys::Status> {
+        match self {
+            Self::Single(worker) => worker.create_ep(params),
+            Self::Serialized(worker) => worker.create_ep(params),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
+
+    /// The `Send` clone the progress thread drives. Only a Serialized
+    /// handle has one; `progress-thread` init refuses to publish Single.
+    #[cfg(feature = "progress-thread")]
+    fn progress_handle(&self) -> ucx_sys::worker::MtWorker {
+        match self {
+            Self::Serialized(worker) => worker.progress_handle(),
+            Self::Single(_) => unreachable!(
+                "progress-thread init publishes LockedWorker; Single has no progress handle"
+            ),
+        }
+    }
+}
+
+/// An owned UCX context and worker for one OpenSHMEM PE.
 ///
-/// The worker is created and wrapped as a ucx-rs `StWorker`: UCX granted
-/// `ThreadMode::Single`, so the worker has NO internal locking and the
-/// binding adds none — [`Transport::with_worker`] is a plain reference
-/// handout, zero locks per call. Soundness rests entirely on the
-/// FUNNELED contract `shmem_init` provides: **every** interaction with
-/// this transport — posts, gets, quiet/quiet_pe, held-request
-/// `test`/`wait`/drop, `finalize`, and collectives progress — happens
-/// on the init thread. Other threads may exist and must not call the
-/// library. The worker is still `ThreadMode::Single` (slice 14 selects
-/// Serialized when asked). Concurrent access from another thread is
-/// undefined behavior. This is not SERIALIZED and not MULTIPLE. The
-/// #45-review invariant that held `PutmemRequest`/`GetmemRequest` may
-/// be tested/dropped from another thread (licensed by the
-/// `Serialized`-mode worker mutex) is SUPERSEDED: under Single mode
-/// there is no mutex, and cross-thread request access is UB.
+/// ## FUNNELED and SINGLE (`shmem_init`, `init_thread(SINGLE|FUNNELED)`)
 ///
-/// ## Under the opt-in `progress-thread` feature (#61)
+/// The worker is created `ThreadMode::Single` and wrapped as a ucx-rs
+/// `StWorker` ([`WorkerHandle::Single`]). UCX granted Single, so the
+/// worker has no internal locking and [`WorkerHandle::with`] adds none.
+/// Soundness is the FUNNELED contract: only the thread that called
+/// `init` or `init_thread` may call the library. Other threads may
+/// exist and must not enter it. A library call from another thread is
+/// undefined behavior. Held `PutmemRequest` / `GetmemRequest` stay
+/// `!Send`; testing or dropping one from another thread is undefined
+/// behavior. There is no worker mutex on this path.
 ///
-/// Everything above describes the default build. With `progress-thread`
-/// the worker is created `ThreadMode::Serialized` and stored as a
-/// `LockedWorker` (ucx-rs's `MtWorker` mutex): every `with` closure —
-/// i.e. every ucp call this backend makes — runs under that lock, and the
-/// crate's dedicated progress thread (`crate::progress`) takes the same
-/// lock for its periodic `ucp_worker_progress`. That is the cost the
-/// feature buys passive-target progress with (one mutex per operation),
-/// and why it is not the default. The application-facing contract is
-/// unchanged: one application thread per PE; this type stays
-/// `!Send + !Sync` under both builds.
+/// ## SERIALIZED (`init_thread(SERIALIZED)`, and `init_thread(MULTIPLE)` until slice 25)
+///
+/// The worker is created `ThreadMode::Serialized` and wrapped as
+/// [`locked::LockedWorker`]. Any thread may call the library, but not
+/// concurrently (`threads_intro.tex`: the program ensures the interfaces
+/// are not invoked concurrently; `init` and `finalize` stay on the same
+/// thread). Every `with` closure holds the worker mutex for the whole
+/// closure, including `quiet`'s flush. That hold is conformant at
+/// SERIALIZED and is not dropped here. MULTIPLE is not advertised: a
+/// blocking call holding the mutex would stop other threads, which
+/// SERIALIZED allows and MULTIPLE does not. If UCX grants only Single,
+/// this init provides FUNNELED and publishes `StWorker` instead of
+/// claiming a level the grant does not support. A non-MT UCX build
+/// grants Serialized when asked; it grants Single when asked for Multi,
+/// so this slice never requests Multi.
+///
+/// The transport stays `!Send + !Sync` on both paths. SERIALIZED's
+/// second thread enters through the C API's snapshot pointer, not by
+/// moving this value. A Rust `PutmemRequest` is still `!Send`: this
+/// slice does not revive cross-thread request testing.
+///
+/// ## `progress-thread`
+///
+/// The worker is Serialized internally so the progress thread can share
+/// it under the same mutex. The advertised level is not raised:
+/// `shmem_init` and `init_thread(SINGLE|FUNNELED)` stay at the level
+/// they requested. `init_thread(SERIALIZED)` and `init_thread(MULTIPLE)`
+/// provide SERIALIZED, because that is what was asked and the grant
+/// supports it. If UCX does not grant Serialized, init fails: the
+/// progress thread cannot share a Single worker.
 ///
 /// ## Field drop order is load-bearing
 ///
-/// Fields drop in declaration order: the `worker` (an `StWorker`, so only if
-/// it holds the LAST `Arc` clone) drops before the `context`. Teardown
-/// therefore runs `ucp_worker_destroy` before `ucp_cleanup` — the order UCX
-/// requires — and only after [`crate::init::finalize`] has verified through
-/// the `OutstandingRequests` ledger that no request still holds a worker
-/// clone. Do not reorder these fields.
-///
-/// This type is `!Send + !Sync` (see the impl-site comment below): a
-/// transport embeds a master-thread-only `StWorker`, and safe code must
-/// not be able to move it to another thread.
+/// Fields drop in declaration order: the `worker` drops before the
+/// `context`. Teardown therefore runs `ucp_worker_destroy` before
+/// `ucp_cleanup` — the order UCX requires — and only after
+/// [`crate::init::finalize`] has verified through the
+/// `OutstandingRequests` ledger that no request still holds a worker
+/// clone. Do not reorder these fields. The last worker clone must be
+/// dropped on a thread that may call the library (the init thread at
+/// FUNNELED; any thread, not concurrently, at SERIALIZED).
 ///
 /// ```compile_fail
 /// use openshmem::transport::ucx::UcxTransport;
@@ -183,6 +266,13 @@ mod locked {
 #[derive(Debug)]
 pub struct UcxTransport {
     worker: WorkerHandle,
+    /// The highest level this worker's grant can honestly support.
+    ///
+    /// `Funneled` for a Single worker (it also covers SINGLE).
+    /// `Serialized` for a Serialized or Multi grant. Never `Multiple`.
+    /// `shmem_init` does not load this; [`Self::provided_thread_level`]
+    /// is an init-time query.
+    worker_ceiling: crate::thread::ThreadLevel,
     #[allow(dead_code)]
     context: Context,
     packed_address: Vec<u8>,
@@ -192,30 +282,29 @@ pub struct UcxTransport {
     outstanding: Arc<OutstandingRequests>,
     /// Non-blocking-implicit requests released to UCX while still in
     /// flight since the last completion point (see [`Self::post_nbi`]
-    /// and [`crate::transport::NBI_OUTSTANDING_BOUND`]). A plain `Cell`:
-    /// touched only on the PE's owning thread (the single-thread contract;
-    /// the `progress-thread` feature's thread never reads it).
+    /// and [`crate::transport::NBI_OUTSTANDING_BOUND`]). A `Cell`:
+    /// the FUNNELED path touches it only on the init thread. At
+    /// SERIALIZED the program's non-concurrent calls are the
+    /// happens-before; the progress thread never reads it. Not an
+    /// atomic: the FUNNELED path must not gain one.
     nbi_released: Cell<usize>,
 }
 
 // Deliberately NO `unsafe impl Send`/`Sync` here. This type is PUBLIC with
-// a safe constructor and safe `&self` methods, and its `StWorker` field is
-// master-thread-only (Single mode: create, use, and drop on the worker's
-// creating thread). An `unsafe impl Send` would let safe code move a
-// transport to another thread and drop it there — a Single violation all
-// by itself — and an `unsafe impl Sync` would license concurrent calls to
-// safe `&self` methods from two threads. That is exactly the hole the
-// ucx-rs #235 review closed on `StWorker`; a public wrapper must not
-// re-open it one type up. The transport stays `!Send + !Sync`.
+// a safe constructor and safe `&self` methods. The Single-mode worker is
+// master-thread-only. An `unsafe impl Send` would let safe code move a
+// transport to another thread and drop it there, and an `unsafe impl Sync`
+// would license concurrent `&self` calls. That is the hole the ucx-rs
+// #235 review closed on `StWorker`; a public wrapper must not re-open it.
+// SERIALIZED does not change this: a second thread enters through the C
+// API's snapshot pointer under the program's non-concurrency promise, not
+// by moving this value in safe Rust. The transport stays `!Send + !Sync`.
 //
 // Nothing actually needs these impls: `HotContext`'s snapshot and the
-// `STATE` static publish through `AtomicPtr`/`OnceLock` whose own
-// bounds do not consult this type's fields (the `ShmemState: Send`
-// assertion in `crate::init` is unconditional), and every use happens
-// on the PE's init thread under the crate's SHMEM_THREAD_FUNNELED
-// contract (only that thread may call the library; the worker is still
-// ThreadMode::Single). Held nb requests (`PutmemRequest`/`GetmemRequest`) embed
-// the `StWorker` clone directly and correctly stay `!Send`.
+// `STATE` static publish through `AtomicPtr`/`OnceLock` whose bounds do
+// not consult this type's fields (the `ShmemState: Send` assertion in
+// `crate::init` is unconditional). Held nb requests embed the worker
+// clone and stay `!Send` on both arms.
 
 // Sealing: the UCX arm of the compile-time transport option. Closing the
 // impl set keeps the trait's surface an internal contract (see the
@@ -247,6 +336,15 @@ impl UcxTransport {
     #[cfg(feature = "progress-thread")]
     pub(crate) fn progress_handle(&self) -> ucx_sys::worker::MtWorker {
         self.worker.progress_handle()
+    }
+
+    /// True when the published handle is the lock-free `StWorker`.
+    ///
+    /// `shmem_init` and `init_thread(SINGLE|FUNNELED)` must see this when
+    /// `progress-thread` is off. A unit test asserts it. Not a hot-path call.
+    #[cfg(test)]
+    pub(crate) fn uses_st_worker(&self) -> bool {
+        self.worker.is_single()
     }
 
     /// What `init` hands the progress thread: always the worker clone
@@ -297,15 +395,16 @@ impl UcxTransport {
     }
 
     /// Post an ownership-transferring UCX operation and drive it to
-    /// completion on the owning thread.
+    /// completion inside one `with` closure.
     ///
     /// Current ucx-rs has no single-request wait: an operation hands back a
     /// [`Completion`] whose pending arm owns the data, and the caller
     /// progresses the worker and polls `try_complete`. The closure receives
-    /// the [`ucx_sys::worker::Worker`] directly (no lock is taken — the
-    /// single-thread contract on [`UcxTransport`] is what makes the whole
-    /// drive loop sound), so posting and completion happen inside one
-    /// `with_worker` closure. The loop is unbounded, like the previous
+    /// the [`ucx_sys::worker::Worker`] directly: on the Single arm no lock
+    /// is taken (FUNNELED: only the init thread calls), on the Serialized
+    /// arm the `LockedWorker` mutex is held for the whole drive loop. So
+    /// posting and completion happen inside one `with_worker` closure. The
+    /// loop is unbounded, like the previous
     /// `wait_request` retry wrapper: RMA completion is guaranteed once the
     /// peer endpoint is healthy.
     ///
@@ -366,9 +465,12 @@ impl UcxTransport {
             let bytes = unsafe { std::slice::from_raw_parts(source, len) };
             self.post_nbi(
                 || flush_worker(worker),
-                // SAFETY: the owning thread runs this closure (single-thread
-                // contract); the buffer outlives the operation (above); the
-                // endpoint and rkey belong to this worker.
+                // SAFETY: this closure runs inside `worker.with`: on the
+                // Single arm only the init thread enters (FUNNELED, no
+                // lock); on the Serialized arm the `LockedWorker` mutex is
+                // held for the closure. Either way no other thread drives
+                // this worker meanwhile. The buffer outlives the operation
+                // (above); the endpoint and rkey belong to this worker.
                 || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) },
             )
         })
@@ -544,6 +646,98 @@ fn complete_fetch<T: ucx_sys::rma::AmoWord>(
     }
 }
 
+/// Create the context and the worker for `requested`.
+///
+/// The granted mode is queried, not trusted. A FUNNELED/SINGLE request
+/// that is granted anything but Single fails: that would put a lock on
+/// the path that must stay lock-free. A SERIALIZED/MULTIPLE request that
+/// is granted only Single publishes `StWorker` and a FUNNELED ceiling,
+/// so init can report the honest lower level instead of failing. The
+/// `progress-thread` feature still fails in that case: its thread cannot
+/// share a Single worker.
+fn open_transport(
+    estimated_num_eps: usize,
+    requested: crate::thread::ThreadLevel,
+) -> Result<UcxTransport> {
+    let features =
+        context::Flags::Tag | context::Flags::Rma | context::Flags::Amo32 | context::Flags::Amo64;
+    let mut params_builder = context::ParamsBuilder::new();
+    params_builder
+        .features(features)
+        .mt_workers_shared(1)
+        .estimated_num_eps(estimated_num_eps);
+    let params = params_builder.build();
+    let config = context::Config::read("", "").map_err(|error| match error {
+        context::ConfigError::Ucs(status) => Error::from(status),
+        context::ConfigError::Nul(_) => Error::Internal("invalid UCX configuration string"),
+    })?;
+    let mut context = Context::new(&config, &params).map_err(Error::from)?;
+    drop(config);
+
+    let worker_params = ucx_sys::worker::ParamsBuilder::new()
+        .thread_mode(ucx_mode_for(requested))
+        .build();
+    let worker = context.worker_create(&worker_params).map_err(Error::from)?;
+    let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
+    let granted = worker
+        .query(ucx_sys::worker::WorkerAttrFields::THREAD_MODE)
+        .map_err(Error::from)?
+        .thread_mode
+        .ok_or(Error::Internal(
+            "UCX worker query omitted the granted thread mode",
+        ))?;
+    let (handle, ceiling) = wrap_granted_worker(worker, requested, granted)?;
+    Ok(UcxTransport {
+        context,
+        worker: handle,
+        worker_ceiling: ceiling,
+        capabilities: TransportCapabilities {
+            rma: true,
+            loopback: !packed_address.is_empty(),
+        },
+        packed_address,
+        outstanding: Arc::new(OutstandingRequests::default()),
+        nbi_released: Cell::new(0),
+    })
+}
+
+/// Wrap `worker` in the handle the grant actually supports.
+fn wrap_granted_worker(
+    worker: ucx_sys::worker::Worker,
+    requested: crate::thread::ThreadLevel,
+    granted: ucx_sys::ThreadMode,
+) -> Result<(WorkerHandle, crate::thread::ThreadLevel)> {
+    let want_serialized = wants_serialized_worker(requested);
+    match granted {
+        ucx_sys::ThreadMode::Single => {
+            if cfg!(feature = "progress-thread") {
+                return Err(Error::Internal(
+                    "progress-thread requires a UCX worker granted ThreadMode::Serialized; this build granted Single",
+                ));
+            }
+            // A SERIALIZED request granted only Single is not a failure.
+            // The ceiling stays FUNNELED and the handle stays lock-free.
+            let handle = WorkerHandle::Single(StWorker::new(worker).map_err(Error::from)?);
+            Ok((handle, crate::thread::ThreadLevel::Funneled))
+        }
+        ucx_sys::ThreadMode::Serialized | ucx_sys::ThreadMode::Multi => {
+            if !want_serialized {
+                return Err(Error::Internal(
+                    "UCX granted a threaded worker for a SINGLE or FUNNELED request; refusing to put a lock on that path",
+                ));
+            }
+            let handle =
+                WorkerHandle::Serialized(locked::LockedWorker::new(worker).map_err(Error::from)?);
+            // Multi is stronger than Serialized. This slice still does not
+            // advertise MULTIPLE (slice 25). The ceiling stops at Serialized.
+            Ok((handle, crate::thread::ThreadLevel::Serialized))
+        }
+        ucx_sys::ThreadMode::Unknown | _ => Err(Error::Internal(
+            "UCX worker query returned an unknown thread mode",
+        )),
+    }
+}
+
 impl Transport for UcxTransport {
     type Heap = UcxHeap;
     type Data = UcxData;
@@ -555,11 +749,8 @@ impl Transport for UcxTransport {
     /// Create a context requesting tag matching, RMA, and 32- and 64-bit
     /// AMO support (`Tag | Rma | Amo32 | Amo64`).
     ///
-    /// Context creation is the capability gate: UCX returns an error when no
-    /// usable transport satisfies the requested feature set. The worker is
-    /// created `ThreadMode::Single` and wrapped in ucx-rs's `StWorker` (a
-    /// lock-free handle that verifies the granted mode); all access is then
-    /// governed by the single-thread contract on [`UcxTransport`].
+    /// The worker mode follows `requested` (and the `progress-thread`
+    /// feature). See [`UcxTransport`].
     ///
     /// `Amo64` and `Amo32` are required for the `atomic_*`/`atomic_fetch`
     /// surface at its two widths: UCX 1.20 rejects a `ucp_atomic_*` call
@@ -569,45 +760,23 @@ impl Transport for UcxTransport {
     /// width's typed AMOs fail at runtime even on AMO-capable transports
     /// (`ib`/`rc`, `rc_verbs`).
     fn new(estimated_num_eps: usize) -> Result<Self> {
-        let features = context::Flags::Tag
-            | context::Flags::Rma
-            | context::Flags::Amo32
-            | context::Flags::Amo64;
-        let mut params_builder = context::ParamsBuilder::new();
-        params_builder
-            .features(features)
-            .mt_workers_shared(1)
-            .estimated_num_eps(estimated_num_eps);
-        let params = params_builder.build();
-        let config = context::Config::read("", "").map_err(|error| match error {
-            context::ConfigError::Ucs(status) => Error::from(status),
-            context::ConfigError::Nul(_) => Error::Internal("invalid UCX configuration string"),
-        })?;
-        let mut context = Context::new(&config, &params).map_err(Error::from)?;
-        drop(config);
+        open_transport(estimated_num_eps, crate::thread::ThreadLevel::Funneled)
+    }
 
-        // ThreadMode::Single: UCX grants it (the context-level
-        // `mt_workers_shared(1)` scaling matches), the worker runs with no
-        // internal locking, and StWorker::new verifies the GRANTED mode —
-        // if UCX ever hands back anything else, construction fails here
-        // instead of the hot path racing a lock that no longer exists.
-        let worker_params = ucx_sys::worker::ParamsBuilder::new()
-            .thread_mode(WORKER_THREAD_MODE)
-            .build();
-        let worker = context.worker_create(&worker_params).map_err(Error::from)?;
-        let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
-        let worker = WorkerHandle::new(worker).map_err(Error::from)?;
-        Ok(Self {
-            context,
-            worker,
-            capabilities: TransportCapabilities {
-                rma: true,
-                loopback: !packed_address.is_empty(),
-            },
-            packed_address,
-            outstanding: Arc::new(OutstandingRequests::default()),
-            nbi_released: Cell::new(0),
-        })
+    fn new_with_thread_level(
+        estimated_num_eps: usize,
+        requested: crate::thread::ThreadLevel,
+    ) -> Result<Self> {
+        open_transport(estimated_num_eps, requested)
+    }
+
+    fn provided_thread_level(
+        &self,
+        requested: crate::thread::ThreadLevel,
+    ) -> crate::thread::ThreadLevel {
+        // The shared decision: never raise SINGLE or FUNNELED, never
+        // return MULTIPLE. The ceiling is this worker's grant.
+        requested.granted(self.worker_ceiling)
     }
 
     /// The packed worker address for the bootstrap exchange; the blob
@@ -678,15 +847,14 @@ impl Transport for UcxTransport {
         Arc::clone(&self.outstanding)
     }
 
-    /// Run `operation` against the underlying worker — **no lock**.
+    /// Run `operation` against the underlying worker.
     ///
-    /// This is a plain reference handout through the `StWorker`: the hot
-    /// path takes zero locks per call. Sound under the single-thread
-    /// contract documented on [`UcxTransport`] (the caller — this crate's
-    /// API surface — is externally serialized per PE); calling it from any
-    /// thread other than the PE's owning thread is undefined behavior.
-    /// (Under the opt-in `progress-thread` feature this takes the
-    /// `LockedWorker` mutex instead — see [`UcxTransport`].)
+    /// On [`WorkerHandle::Single`] this is a plain reference handout: the
+    /// FUNNELED hot path takes zero locks. On [`WorkerHandle::Serialized`]
+    /// the closure, including `quiet`'s flush, holds the worker mutex for
+    /// the whole call. The no-ctx path does not load the thread level;
+    /// the variant was chosen at init. Calling the Single handle from a
+    /// thread other than the init thread is undefined behavior.
     fn with_worker<F, T>(&self, operation: F) -> T
     where
         F: FnOnce(&ucx_sys::worker::Worker) -> T,
@@ -741,20 +909,23 @@ impl Transport for UcxTransport {
         }
         let params = RequestParamBuilder::new().build();
         let (address, rkey) = Self::remote(peer, target)?;
-        // Post on the owning thread and keep only the RAW request handle.
+        // Post inside `with` and keep only the RAW request handle.
         // ucx-rs's `OwningRequest` stores the `&Worker` reborrow of the
         // `with_worker` closure, so it cannot leave this closure soundly
         // (its own compile_fail doctest pins exactly that escape); a
         // request that must survive between polls holds the plain handle
         // instead, and every later touch (poll, progress, cancel, free)
-        // runs inside `with_worker` again on the same owning thread — see
-        // `UcxPutOp`. The closure's `_worker` binding exists for the
-        // single-thread contract, not to be used.
+        // runs inside `with` again on the thread that holds the `!Send`
+        // `UcxPutOp` — see `UcxPutOp`. The closure's `_worker` binding is
+        // the proof that the worker is held, not something to use.
         let request = self.worker.with(|_worker| {
-            // SAFETY: this closure runs on the PE's owning thread
-            // (single-thread contract); `data` is owned below at a stable
-            // heap address for as long as the request may be in flight, and
-            // the endpoint/rkey belong to this worker.
+            // SAFETY: this closure runs inside `worker.with`: the Single
+            // arm is entered only by the init thread (FUNNELED, no lock),
+            // the Serialized arm holds the `LockedWorker` mutex for the
+            // closure, so no other thread drives this worker meanwhile.
+            // `data` is owned below at a stable heap address for as long
+            // as the request may be in flight, and the endpoint/rkey
+            // belong to this worker.
             unsafe { post_raw_put(&peer.endpoint, &data, address, rkey, &params) }
         })?;
         Ok(UcxPutOp {
@@ -780,11 +951,13 @@ impl Transport for UcxTransport {
         let params = RequestParamBuilder::new().build();
         let (address, rkey) = Self::remote(peer, target)?;
         let mut bytes = vec![0_u8; len];
-        // As `put_nb`: post on the owning thread, keep only the raw handle.
+        // As `put_nb`: post inside `with`, keep only the raw handle.
         let request = self.worker.with(|_worker| {
-            // SAFETY: as the put path — the owning thread runs this closure,
-            // `bytes` is owned below at a stable heap address for the life
-            // of the request, and the endpoint/rkey belong to this worker.
+            // SAFETY: as the put path — the worker is held for this
+            // closure (Single arm: init thread only; Serialized arm: the
+            // `LockedWorker` mutex), `bytes` is owned below at a stable
+            // heap address for the life of the request, and the
+            // endpoint/rkey belong to this worker.
             unsafe { post_raw_get(&peer.endpoint, &mut bytes, address, rkey, &params) }
         })?;
         Ok(UcxGetOp {
@@ -1051,14 +1224,43 @@ impl Transport for UcxTransport {
                     .map_err(Error::from)?;
                 complete_fetch(worker, completion)
             }
-            // Slice 08a (#135) replaces each of these four arms with
-            // ucx-rs `amo_fand32/64` / `amo_for32/64`. They are explicit
-            // so a wildcard cannot hide a missing 08a, and they do not
-            // call `amo_fxor*`. Ok from this path is a bug.
-            (FetchAmoOp::And, AmoWidth::W32)
-            | (FetchAmoOp::And, AmoWidth::W64)
-            | (FetchAmoOp::Or, AmoWidth::W32)
-            | (FetchAmoOp::Or, AmoWidth::W64) => Err(Error::FetchBitwiseUnwired),
+            // Explicit arms, not a wildcard and not `amo_fxor*`.
+            // `amo_fand*` / `amo_for*` are the same owned-fetch path as
+            // `amo_fxor*` with `AtomicOp::And` / `Or` (ucx-rs #240).
+            // `UCX_ATOMIC_MODE` does not change the opcode. On a host
+            // with no device-atomic iface, `device` selects the AM
+            // emulation lane `amo_am(sysv/memory)` (measured; the default
+            // and `cpu` modes use the UCT lane `amo(sysv/memory
+            // posix/memory)`). `tcp` has no UCT atomics; UCP emulates the
+            // fetch over AM (`amo_am(tcp/...)`).
+            (FetchAmoOp::And, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fand32(worker, operand as u32, addr, rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::And, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_fand64(worker, operand, addr, rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
+            (FetchAmoOp::Or, AmoWidth::W32) => {
+                let completion = peer
+                    .endpoint
+                    .amo_for32(worker, operand as u32, addr, rkey)
+                    .map_err(Error::from)?;
+                Ok(complete_fetch(worker, completion)? as u64)
+            }
+            (FetchAmoOp::Or, AmoWidth::W64) => {
+                let completion = peer
+                    .endpoint
+                    .amo_for64(worker, operand, addr, rkey)
+                    .map_err(Error::from)?;
+                complete_fetch(worker, completion)
+            }
         })
     }
 
@@ -1458,10 +1660,11 @@ impl PutOpHandle for UcxPutOp {
         let Some(request) = self.request.take() else {
             return Ok(true);
         };
-        // SAFETY of the handle touch: this closure runs on the PE's owning
-        // thread (the single-thread contract — no lock exists or is
-        // needed); the request was posted on this worker, whose
-        // allocation this request co-owns.
+        // SAFETY of the handle touch: this closure is `WorkerHandle::with`.
+        // The Single arm holds no lock (FUNNELED: init thread only). The
+        // Serialized arm already holds the worker mutex for the closure.
+        // The request was posted on this worker, whose allocation this
+        // request co-owns.
         let (still, outcome) = self.worker.with(|worker| {
             // Progress guarantee: every poll advances the worker first, so a
             // poll loop can never starve the transport (SOS complete_op
@@ -1474,9 +1677,9 @@ impl PutOpHandle for UcxPutOp {
     }
 
     /// Fail-safe for an in-flight put: run ucx-rs's `OwningRequest::drop`
-    /// semantics (cancel, bounded progress, leak on timeout) on the owning
-    /// thread — no lock exists to hold (the single-thread contract is what
-    /// makes the cancel/progress loop sound). This is the path a panic
+    /// semantics (cancel, bounded progress, leak on timeout) inside
+    /// `WorkerHandle::with`. The Single arm holds no lock. The Serialized
+    /// arm holds the worker mutex for the whole closure. This is the path a panic
     /// during `wait` unwinds into.
     fn abandon(&mut self) {
         let Some(request) = self.request.take() else {
@@ -1530,9 +1733,9 @@ impl crate::transport::GetOpHandle for UcxGetOp {
             // buffer is handed back exactly once (this `take`).
             return Ok(self.buffer.take());
         };
-        // SAFETY of the handle touch: as in `UcxPutOp::poll` — the
-        // closure runs on the PE's owning thread (no lock exists; the
-        // single-thread contract is the safety story) and the worker
+        // SAFETY of the handle touch: as in `UcxPutOp::poll`. The closure
+        // is `WorkerHandle::with` (no lock on the Single arm; the mutex is
+        // already held on the Serialized arm) and the worker
         // outlives this request.
         let (still, outcome) = self.worker.with(|worker| {
             // Progress guarantee: every poll advances the worker first.
@@ -1603,8 +1806,9 @@ fn flush_worker(worker: &ucx_sys::worker::Worker) -> Result<()> {
     }
 }
 
-/// Flush one endpoint to remote completion on the caller's owning
-/// thread (no lock exists under the Single-mode worker; the flush is
+/// Flush one endpoint to remote completion. Called from inside
+/// `WorkerHandle::with`: no extra lock on the Single arm; the Serialized
+/// arm already holds the worker mutex for the whole flush. The flush is
 /// what `quiet_ep` completes posted AMOs with — the flush contract
 /// covers all outstanding operations at origin and target).
 ///
@@ -1630,9 +1834,9 @@ fn flush_endpoint(endpoint: &ep::Ep, worker: &ucx_sys::worker::Worker) -> Result
 /// Post a non-blocking put that reports completion through a **raw request
 /// handle** rather than ucx-rs's owned request type.
 ///
-/// The caller must be on the PE's owning thread (post from inside a
-/// `with_worker` closure — under the Single-mode worker there is no lock;
-/// the single-thread contract is the safety story). The returned handle is
+/// The caller posts from inside a `with_worker` closure. The Single arm
+/// holds no lock. The Serialized arm holds the worker mutex for the
+/// closure. The returned handle is
 /// `None` when UCX completed the operation inline.
 ///
 /// This uses ucx-rs's deprecated raw-pointer entry point deliberately: the
@@ -1679,8 +1883,8 @@ pub(crate) unsafe fn post_raw_put(
 /// Post a non-blocking get that reports completion through a **raw request
 /// handle**; see [`post_raw_put`] for why, and for the safety contract
 /// (`buffer` must stay at a stable address and remain owned by the caller
-/// until completion). The caller must be on the PE's owning thread (the
-/// single-thread contract — no lock exists).
+/// until completion). Called from inside `WorkerHandle::with` (no lock on
+/// the Single arm; the mutex is already held on the Serialized arm).
 #[allow(deprecated)]
 pub(crate) unsafe fn post_raw_get(
     endpoint: &ep::Ep,
@@ -1707,9 +1911,9 @@ pub(crate) unsafe fn post_raw_get(
     })
 }
 
-/// Poll a raw request handle once; the caller must be on the PE's owning
-/// thread — the single-thread contract is the safety story (there is no
-/// lock; this is only called inside `with_worker`).
+/// Poll a raw request handle once. Called from inside `with_worker`: the
+/// Single arm holds no lock; the Serialized arm already holds the worker
+/// mutex.
 ///
 /// On completion (success or error) UCX is done with the request's buffer,
 /// so the request handle is freed and `None` is handed back with the
@@ -1746,21 +1950,94 @@ mod tests {
         assert!(!transport.packed_address().expect("blob").is_empty());
     }
 
-    /// The transport must run its worker in `ThreadMode::Single` after init
-    /// (`Serialized` under the opt-in `progress-thread` feature, whose
-    /// `LockedWorker` mutex replaces the single-thread contract for the
-    /// worker) — queried through the handle, which also verified it at
-    /// construction): the entire zero-lock hot path — `with_worker` as a
-    /// plain reference handout, no binding mutex, no UCX internal mutex —
-    /// is only sound under the granted Single mode plus the crate's
-    /// single-thread contract. If UCX ever hands back a different mode,
-    /// this fails next to `UcxTransport::new`'s own `StWorker::new`
-    /// refusal instead of the hot path silently racing a lock that no
-    /// longer exists.
+    /// The default constructor (`shmem_init`'s level, FUNNELED) publishes
+    /// `StWorker` and a granted `ThreadMode::Single` when `progress-thread`
+    /// is off. With that feature the worker is Serialized internally and
+    /// the advertised level for a FUNNELED request stays FUNNELED.
+    ///
+    /// A SERIALIZED request publishes `LockedWorker` and provides
+    /// SERIALIZED, including when the request was MULTIPLE (not advertised).
+    /// A SINGLE request stays on `StWorker` unless `progress-thread` is on,
+    /// and still provides SINGLE.
     #[test]
-    fn transport_runs_the_worker_in_single_thread_mode() {
+    fn default_worker_is_stworker_and_serialized_follows_the_request() {
+        use crate::thread::ThreadLevel;
         let transport = UcxTransport::new(1).expect("UCX RMA context and worker");
-        let mode = transport
+        let mode = granted_mode(&transport);
+        #[cfg(not(feature = "progress-thread"))]
+        {
+            assert!(
+                transport.uses_st_worker(),
+                "shmem_init must publish StWorker, not LockedWorker"
+            );
+            assert_eq!(mode, ucx_sys::ThreadMode::Single);
+            assert_eq!(
+                transport.provided_thread_level(ThreadLevel::Funneled),
+                ThreadLevel::Funneled
+            );
+        }
+        #[cfg(feature = "progress-thread")]
+        {
+            assert!(
+                !transport.uses_st_worker(),
+                "progress-thread keeps a Serialized worker internally"
+            );
+            assert_eq!(mode, ucx_sys::ThreadMode::Serialized);
+            // The feature must not raise the advertised level.
+            assert_eq!(
+                transport.provided_thread_level(ThreadLevel::Funneled),
+                ThreadLevel::Funneled
+            );
+            assert_eq!(
+                transport.provided_thread_level(ThreadLevel::Single),
+                ThreadLevel::Single
+            );
+        }
+
+        let serialized = UcxTransport::new_with_thread_level(1, ThreadLevel::Serialized)
+            .expect("serialized worker");
+        assert!(
+            !serialized.uses_st_worker(),
+            "init_thread(SERIALIZED) must publish LockedWorker"
+        );
+        assert_eq!(granted_mode(&serialized), ucx_sys::ThreadMode::Serialized);
+        assert_eq!(
+            serialized.provided_thread_level(ThreadLevel::Serialized),
+            ThreadLevel::Serialized
+        );
+        // MULTIPLE is not advertised. The same Serialized worker is the
+        // honest lower level until slice 25.
+        let multiple = UcxTransport::new_with_thread_level(1, ThreadLevel::Multiple)
+            .expect("multiple request");
+        assert!(!multiple.uses_st_worker());
+        assert_eq!(
+            multiple.provided_thread_level(ThreadLevel::Multiple),
+            ThreadLevel::Serialized
+        );
+        assert_ne!(
+            multiple.provided_thread_level(ThreadLevel::Multiple),
+            ThreadLevel::Multiple
+        );
+
+        #[cfg(not(feature = "progress-thread"))]
+        {
+            let single =
+                UcxTransport::new_with_thread_level(1, ThreadLevel::Single).expect("single worker");
+            assert!(single.uses_st_worker());
+            assert_eq!(granted_mode(&single), ucx_sys::ThreadMode::Single);
+            assert_eq!(
+                single.provided_thread_level(ThreadLevel::Single),
+                ThreadLevel::Single
+            );
+            let funneled = UcxTransport::new_with_thread_level(1, ThreadLevel::Funneled)
+                .expect("funneled worker");
+            assert!(funneled.uses_st_worker());
+            assert_eq!(granted_mode(&funneled), ucx_sys::ThreadMode::Single);
+        }
+    }
+
+    fn granted_mode(transport: &UcxTransport) -> ucx_sys::ThreadMode {
+        transport
             .with_worker(|worker| {
                 worker
                     .query(ucx_sys::worker::WorkerAttrFields::THREAD_MODE)
@@ -1768,10 +2045,7 @@ mod tests {
             })
             .expect("thread-mode query")
             .thread_mode
-            .expect("THREAD_MODE was requested in the query mask");
-        // Single by default; Serialized under `progress-thread` (#61), where
-        // `LockedWorker`'s mutex is what serializes the two threads.
-        assert_eq!(mode, WORKER_THREAD_MODE);
+            .expect("THREAD_MODE was requested in the query mask")
     }
 
     /// Test scaffolding: a fully-addressed loopback peer — the endpoint

@@ -15,14 +15,21 @@
 #     exited improperly / endpoint close drain timed out) — the
 #     openshmem-dvm-gates criterion.
 #   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
-#     multiple, bad), at every np. CI only links tests-c; this is the DVM run.
+#     multiple, bad), at every np. serialized/multiple expect SERIALIZED on
+#     both transports: UCX (#141, Serialized worker) and libfabric (#142,
+#     FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). CI only links tests-c;
+#     this is the DVM run.
+#   * tests-c/init_serialized.c (#141, #142), every build: init_thread
+#     (SERIALIZED) provides SERIALIZED, and a second thread's put + quiet +
+#     get complete and deliver while the first is outside the library.
+#   * tests-c/lf_thread_level.c (#142), libfabric build only: the level rows
+#     plus the grant debug line (tcp;ofi_rxm took the SAFE path).
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 #   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
 #     this slice exports, one OK line per PE.
-#   * tests-c/atomic_bitwise.c (#134) at every np: non-fetch and/or/xor
-#     plus fetch_xor on every bitwise type (argv "post"). argv "fetch"
-#     (fetch_and/or/xor) is libfabric-only; UCX fetch-and/or fatals until
-#     slice 08a (#135). Set OPENSHMEM_RS_BITWISE_FETCH=1 to run that mode.
+#   * tests-c/atomic_bitwise.c (#134, UCX fetch wired in #135) at every
+#     np: non-fetch and/or/xor plus fetch_xor (argv "post"), and
+#     fetch_and/or/xor (argv "fetch"). Both modes run on UCX by default.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -74,35 +81,33 @@ for np in "${nps[@]}"; do
     done
 done
 
-# query_thread.c (#140, libfabric expectation #142): one process per mode
-# (PMIx cannot re-init). Each PE prints "query_thread <mode> provided=<level>"
-# and exits 0. The bad mode's follow-up is init_thread(SINGLE), so a secret
-# FUNNELED init fails inside the binary (rc != 0), not only in this grep.
-# serialized/multiple: UCX still provides FUNNELED (slice 14). libfabric
-# provides SERIALIZED when the linked lib is libfabric (tcp;ofi_rxm grants
-# FI_THREAD_SAFE, which this slice accepts). The number is argv[2].
+# query_thread.c (#140, levels updated by #141 and #142): one process per
+# mode (PMIx cannot re-init). Each PE prints "query_thread <mode>
+# provided=<level>" and exits 0. The bad mode's follow-up is
+# init_thread(SINGLE), so a secret FUNNELED init fails inside the binary
+# (rc != 0), not only in this grep. Both transports provide SERIALIZED for
+# serialized/multiple (one provided-level path, Transport::provided_thread_level).
+# The linked library is still detected: the libfabric-only rows below need it.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
     "$here/tests-c/query_thread.c"; then
     echo "BUILD FAIL query_thread"
     exit 1
 fi
-qt_lib=$(ldd "$out/query_thread" | sed -n 's/.*libopenshmem\.so => \([^ ]*\).*/\1/p')
-qt_lf=0
-qt_serialized=1
-qt_multiple=1
-if [ -n "$qt_lib" ] && ldd "$qt_lib" | grep -q 'libfabric\.so'; then
-    qt_lf=1
-    qt_serialized=2
-    qt_multiple=2
+osh_lib=$(ldd "$out/query_thread" | sed -n 's/.*libopenshmem\.so[^ ]* => \([^ ]*\).*/\1/p' | head -1)
+osh_lf=0
+if [ -n "$osh_lib" ] && ldd "$osh_lib" | grep -q 'libfabric\.so'; then
+    osh_lf=1
 fi
+ser_expect=2
 qt_modes=(init single funneled serialized multiple bad)
 for np in "${nps[@]}"; do
     for mode in "${qt_modes[@]}"; do
         name="query_thread/$mode"
         log="$out/query_thread.$mode.np$np.log"
         extra=()
-        if [ "$mode" = serialized ]; then extra=("$qt_serialized"); fi
-        if [ "$mode" = multiple ]; then extra=("$qt_multiple"); fi
+        if [ "$mode" = serialized ] || [ "$mode" = multiple ]; then
+            extra=("$ser_expect")
+        fi
         timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" "${extra[@]}" \
             > "$log" 2>&1 < /dev/null
         rc=$?
@@ -118,13 +123,37 @@ for np in "${nps[@]}"; do
     done
 done
 
+# init_serialized.c (#141, #142): every build. The second thread's put +
+# quiet + get must complete and the predecessor's put must land.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+    -o "$out/init_serialized" "$here/tests-c/init_serialized.c"; then
+    echo "BUILD FAIL init_serialized"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    name="init_serialized"
+    log="$out/init_serialized.np$np.log"
+    timeout 120 "$here/bin/oshrun" -np "$np" "$out/init_serialized" \
+        > "$log" 2>&1 < /dev/null
+    rc=$?
+    noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+    got=$(grep -c "init_serialized ok pe=" "$log")
+    verdict=PASS
+    if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+        verdict=FAIL
+        fail=1
+    fi
+    printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+        "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+done
+
 # lf_thread_level.c (#142): libfabric only. init_thread(SERIALIZED) provides
 # SERIALIZED. SMA_DEBUG prints the grant. tcp;ofi_rxm raises a DOMAIN request
 # to FI_THREAD_SAFE; the row says so. A DOMAIN-only provider (sockets, shm,
 # udp;ofi_rxd grant DOMAIN when asked) is not this DVM provider — the unit
 # test's fake grant covers that branch, and a sockets child covers the real
 # grant when that provider opens.
-if [ "$qt_lf" -eq 1 ]; then
+if [ "$osh_lf" -eq 1 ]; then
     if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/lf_thread_level" \
         "$here/tests-c/lf_thread_level.c"; then
         echo "BUILD FAIL lf_thread_level"
@@ -306,10 +335,7 @@ if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/atomic_bitwis
     echo "BUILD FAIL atomic_bitwise"
     exit 1
 fi
-modes=(post)
-if [ "${OPENSHMEM_RS_BITWISE_FETCH:-}" = 1 ]; then
-    modes+=(fetch)
-fi
+modes=(post fetch)
 for np in "${nps[@]}"; do
     for mode in "${modes[@]}"; do
         name="atomic_bitwise/$mode"

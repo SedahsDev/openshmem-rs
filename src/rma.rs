@@ -11,10 +11,8 @@
 //! The typed atomic API follows the AMO surface the backends expose:
 //! 32-bit and 64-bit integer families (`u32`/`i32` and `u64`/`i64`)
 //! support add, xor, and, or, swap, and compare-and-swap. Fetch add,
-//! xor, and, or, swap, and compare-and-swap are also provided. On UCX,
-//! fetching and/or return [`Error::FetchBitwiseUnwired`] until slice
-//! 08a (#135) wires ucx-rs `amo_fand*` / `amo_for*`; that arm is not a
-//! xor. Signed values preserve their two's-complement bit pattern when
+//! xor, and, or, swap, and compare-and-swap are also provided.
+//! Signed values preserve their two's-complement bit pattern when
 //! converted to the unsigned backend operation.
 //!
 //! Neither backend exposes 8/16-bit or floating-point AMOs, nor
@@ -102,8 +100,10 @@
 //! other (see "One atomic domain" above): with UCX 1.20 on a single
 //! host, `UCX_PROTO_INFO=y` shows them on the `self` transport's 4- and
 //! 8-byte atomic lane (`self/memory`; Ubuntu 24.04's UCX 1.16 picks the
-//! same lane), and intra-node peers' AMOs as software emulation over
-//! `sysv/memory` — CPU atomics inside UCX in both cases; the libfabric
+//! same lane), and intra-node peers' AMOs on the `sysv`/`posix` UCT
+//! atomic lane (`amo(sysv/memory posix/memory)`, measured with
+//! `UCX_LOG_LEVEL=info` on UCX 1.20.1) — CPU atomics inside UCX in both
+//! cases; the libfabric
 //! loopback runs them through the provider. Atomic operations on
 //! `ib`/`rc`-class transports require an AMO-capable transport.
 //! Cross-PE atomic tests are DVM-gated.
@@ -555,9 +555,12 @@ mod tests {
     /// the transport. On Beast's default UCX 1.20 every one of these AMOs
     /// already executes as a CPU atomic on PE 0's memory
     /// (`UCX_PROTO_INFO=y`: the self endpoint's atomics take the `self`
-    /// transport's `self/memory` lane, the intra-node peers' are software
-    /// emulation over `sysv/memory`, whose target-side handler applies
-    /// `ucs_atomic_*` — ucx `src/ucp/rma/amo_sw.c`), so a CPU-atomic owner
+    /// transport's `self/memory` lane, the intra-node peers' take the
+    /// `amo(sysv/memory posix/memory)` UCT lane, whose mm transports apply
+    /// CPU atomics to the mapped peer segment; under
+    /// `UCX_ATOMIC_MODE=device` they move to `amo_am(sysv/memory)`, whose
+    /// target-side handler applies `ucs_atomic_*` — ucx
+    /// `src/ucp/rma/amo_sw.c`), so a CPU-atomic owner
     /// fast path would sit in the SAME atomic domain and still pass here;
     /// that bypass is what the `amo_guard` source lint forbids. A domain
     /// split is only observable with NIC atomics (`UCX_ATOMIC_MODE=device`
@@ -1103,11 +1106,15 @@ fn in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> bool
 /// duration; libfabric posts `fi_write` and waits the per-op
 /// completion).
 ///
-/// Lock cost: zero. This no-ctx path does not load the thread level,
-/// does not take a lock, and does not look up the context registry.
-/// One `Acquire` load of the hot snapshot, then the existing transport
-/// call. `shmem_init` (FUNNELED) must not grow a lock, an atomic RMW,
-/// or a thread here.
+/// Lock cost: zero on the path `shmem_init` publishes. This function
+/// does not load the thread level, does not take a lock, and does not
+/// look up the context registry. One `Acquire` load of the hot snapshot,
+/// then the existing transport call. That call is lock-free when the
+/// published worker is `StWorker`. A Serialized worker, published only
+/// by `init_thread(SERIALIZED)` / `init_thread(MULTIPLE)` or by the
+/// `progress-thread` feature, takes the worker mutex inside the
+/// transport; this function does not. `shmem_init` (FUNNELED) must not
+/// grow a lock, an atomic RMW, or a thread here.
 pub fn putmem(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<()> {
     // No-ctx hot path (D1): do not load the thread level, do not take a
     // lock, do not consult the context registry. One snapshot load.
@@ -1184,18 +1191,18 @@ impl Drop for LedgerSlot {
 ///   released in `Drop` so [`crate::init::finalize`] can prove no
 ///   request outlives the backend resources it was posted on.
 ///
-/// ## Single-thread contract (BREAKING — supersedes the #45 review)
+/// ## Single-thread contract on the FUNNELED worker
 ///
-/// The handle is only ever touched **on the PE's one owning thread**:
-/// the backends run under UCX `ThreadMode::Single` with no mutex
-/// anywhere (or libfabric's master-thread-only handles), so testing or
-/// dropping this request from another thread is **undefined behavior**.
-/// The pre-Single review invariant that a held request could be
-/// tested/dropped from any thread (sound only because the
-/// `Serialized`-mode worker mutex serialized every touch) no longer
-/// holds and is explicitly superseded by this note: post, poll,
-/// complete and drop the request on the thread that created it. Poll
-/// with [`Self::test`] or drive to completion with [`Self::wait`].
+/// On the FUNNELED / SINGLE path the handle is only ever touched **on
+/// the PE's init thread**: that worker is UCX `ThreadMode::Single` with
+/// no mutex, so testing or dropping this request from another thread is
+/// **undefined behavior**. The pre-Single review invariant that a held
+/// request could be tested or dropped from any thread no longer holds
+/// on that path. At SERIALIZED the worker mutex would cover a worker
+/// touch, but this handle stays `!Send` and must still be polled on the
+/// thread that holds it. This slice does not revive cross-thread
+/// request testing. Poll with [`Self::test`] or drive to completion
+/// with [`Self::wait`].
 ///
 /// ## Progress guarantee
 ///
@@ -1279,7 +1286,7 @@ impl Drop for PutmemRequest {
 /// back. Poll-only consumers can use [`Self::test`] and retrieve the
 /// data with [`Self::wait`] (which returns immediately once complete).
 ///
-/// Same single-thread contract, progress-guarantee, and drop-in-flight
+/// Same FUNNELED-worker contract, progress-guarantee, and drop-in-flight
 /// fail-safe as [`PutmemRequest`] (which this type shares): the handle
 /// is only ever touched on the PE's one owning thread — cross-thread
 /// `test`/`wait`/drop is undefined behavior.
@@ -1837,12 +1844,12 @@ atomic_fetch!(
 atomic_fetch!(
     atomic_fand,
     And,
-    "Atomically and `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value. On UCX this returns [`Error::FetchBitwiseUnwired`] until slice 08a (#135); that is not a xor."
+    "Atomically and `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value."
 );
 atomic_fetch!(
     atomic_for,
     Or,
-    "Atomically or `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value. On UCX this returns [`Error::FetchBitwiseUnwired`] until slice 08a (#135); that is not a xor."
+    "Atomically or `operand` into the 32/64-bit target at `pe`:`target`, returning the pre-operation value."
 );
 
 /// Atomically replace the 32/64-bit target at `pe`:`target` with
@@ -1885,10 +1892,10 @@ pub fn atomic_fcswap<T: AtomicValue>(
 /// one non-blocking `ucp_worker_progress` round after `ucp_worker_fence`;
 /// libfabric's drain-count wait drains the CQ before its first check.
 ///
-/// Snapshot read + the backend fence call. In the default build no lock
-/// is taken anywhere (the single-thread contract replaces the old
-/// worker mutex); with the `progress-thread` feature the backend's
-/// worker touch takes the `MtWorker` mutex.
+/// Snapshot read + the backend fence call. On the path `shmem_init`
+/// publishes, no lock is taken. At SERIALIZED, and with the
+/// `progress-thread` feature, the backend's worker touch takes the
+/// worker mutex.
 pub fn fence() -> Result<()> {
     crate::init::with_hot(|hot| hot.transport.fence())
 }
@@ -1910,13 +1917,14 @@ pub fn fence() -> Result<()> {
 /// reusing data that was the source of a put. The endpoint list is
 /// resolved from the snapshot's dense peer table.
 ///
-/// Lock cost: zero in the default build — one lock-free snapshot read;
-/// the no-ctx path does not load the thread level (FUNNELED, stored off
-/// this path) and does not consult the context registry. The backend's
-/// own wait drives its progress mechanism. With the
-/// `progress-thread` feature the backend's flush holds the `MtWorker`
-/// mutex for the whole wait. That feature does not change the level
-/// `shmem_init` advertises (still FUNNELED).
+/// Lock cost: zero on the path `shmem_init` publishes — one lock-free
+/// snapshot read; this function does not load the thread level and does
+/// not consult the context registry. The backend's own wait drives its
+/// progress mechanism. At UCX SERIALIZED, and with the `progress-thread`
+/// feature on UCX, the backend's flush holds the worker mutex for the
+/// whole wait. That hold is conformant at SERIALIZED and is not dropped.
+/// libfabric takes no crate lock at any level. The feature does not
+/// change the level `shmem_init` advertises (still FUNNELED).
 ///
 /// Test builds count entries on a thread-local cell (`quiet_calls`).
 /// That cell is not in the release binary: no atomic, no branch, no
@@ -1966,7 +1974,10 @@ pub(crate) fn quiet_calls() -> u64 {
 /// strictly stricter than the scoped contract, and the
 /// documented limitation of that young path (see the backend's docs).
 ///
-/// Lock cost: as [`quiet`] — one snapshot read, zero locks.
+/// Lock cost: as [`quiet`] — one snapshot read and zero locks on the
+/// path `shmem_init` publishes; on the UCX SERIALIZED path, and with the
+/// `progress-thread` feature, the endpoint flush holds the worker mutex
+/// for the wait. libfabric takes no crate lock at any level.
 pub fn quiet_pe(pe: usize) -> Result<()> {
     crate::init::with_hot(|hot| {
         let pe = u32::try_from(pe).map_err(|_| Error::Usage("PE number is out of range"))?;
@@ -2076,8 +2087,10 @@ mod pod_tests {
         let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
         assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
 
-        // 32-bit alternating pattern, bit 31 set. A 64-bit op would
-        // spill into the next word; the get is 4 bytes.
+        // 32-bit alternating pattern, bit 31 set. These asserts check
+        // the 32-bit word's values only: nothing here reads the bytes
+        // past `off32 + 4`, so a 64-bit spill is not caught by this test
+        // (the C test's tail bytes in tests-c/atomic_bitwise.c do that).
         let pre32 = 0xA5A5_A5A5u32;
         let opnd32 = 0x0F0F_0F0Fu32;
         crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
@@ -2098,42 +2111,93 @@ mod pod_tests {
         crate::init::finalize().expect("finalize");
     }
 
-    /// UCX: fetching and/or is the named error, not Ok and not a xor.
-    /// Ignored until slice 08a (#135) wires `amo_fand*` / `amo_for*` and
-    /// removes this ignore. A run that returns Ok for fetch-and fails.
+    /// UCX: `fetch_and` / `fetch_or` return the pre-op value and leave
+    /// the post-op value. Patterns distinguish and, or, and xor (an arm
+    /// wired to the other opcode fails). Non-fetch `or` is visible after
+    /// quiet. Values after the fetching call prove the in-call completion
+    /// contract, not which UCX lane ran. On Beast's default TLS the peer
+    /// lane is `amo(sysv/memory posix/memory)`, a UCT atomic lane (the
+    /// mm transports advertise `atomic_fand` / `atomic_for`; measured with
+    /// `UCX_LOG_LEVEL=info`, UCX 1.20.1). `UCX_ATOMIC_MODE=device` with no
+    /// device-atomic iface selects `amo_am(sysv/memory)` instead: the
+    /// active-message emulation lane, whose target-side handler applies
+    /// `ucs_atomic_*` (`src/ucp/rma/amo_sw.c`). `UCX_TLS=tcp,self` has no
+    /// UCT atomics; UCP emulates the fetch over `tcp` active messages
+    /// (`amo_am`). That is not a native tcp atomic.
+    ///
+    /// The 08a feature-ignore is gone. This test stays `#[ignore]`d for
+    /// the same reason as the other DVM tests: `cargo test` has no PMIx
+    /// server, and `--ignored` is how `prterun` selects it. Removing the
+    /// attribute would make that launch match nothing.
     #[cfg(feature = "ucx")]
     #[test]
-    #[ignore = "slice 08a (#135): UCX fetching and/or returns FetchBitwiseUnwired until amo_fand/amo_for are wired. A run that returns Ok for fetch-and is a failure."]
-    fn dvm_ucx_fetch_and_or_unwired() {
+    #[ignore = "requires a PMIx DVM with at least 2 AMO-capable PEs"]
+    fn dvm_ucx_fetch_and_or() {
         crate::init::init().expect("PMIx init");
         let pe = crate::init::my_pe().expect("rank") as usize;
-        let ptr = crate::symheap::malloc(8).expect("symmetric slot");
-        let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
-            .expect("offset");
-        let local = crate::symheap::malloc_local_ptr(ptr).expect("local") as *mut u64;
-        let planted = 0xF0F0_F0F0_F0F0_F0F0u64;
-        unsafe { std::ptr::write_volatile(local, planted) };
-        let err = crate::rma::atomic_fand::<u64>(pe, offset, 0xFF00_FF00_FF00_FF00)
-            .expect_err("fetch-and must not return Ok");
-        assert!(
-            matches!(err, Error::FetchBitwiseUnwired),
-            "fetch-and must return FetchBitwiseUnwired, not {err:?}; Ok is a failure (not a silent xor)"
-        );
-        assert_eq!(
-            unsafe { std::ptr::read_volatile(local) },
-            planted,
-            "the error arm must not modify the target"
-        );
-        let err =
-            crate::rma::atomic_for::<u64>(pe, offset, 1).expect_err("fetch-or must not return Ok");
-        assert!(
-            matches!(err, Error::FetchBitwiseUnwired),
-            "fetch-or: {err:?}"
-        );
-        // xor stays wired. A wildcard that mapped and onto xor would
-        // have returned Ok above.
-        let old = crate::rma::atomic_fxor::<u64>(pe, offset, 0).expect("xor fetch stays wired");
-        assert_eq!(old, planted);
+        let n = crate::init::n_pes().expect("size");
+        assert!(n >= 2, "need np >= 2");
+        let peer = (pe + 1) % n;
+        let ptr = crate::symheap::malloc(16).expect("symmetric slot");
+        let base = crate::symheap::heap_base().unwrap();
+        let off64 = crate::symheap::SymPtr::offset_from(ptr, base).expect("64-bit offset");
+        let off32 = off64 + 8;
+        crate::barrier::barrier_all().expect("slots exist on every PE");
+
+        let pre = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let opnd = 0xFF00_FF00_FF00_FF00u64;
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        let old = crate::rma::atomic_fand::<u64>(peer, off64, opnd).expect("fetch and");
+        assert_eq!(old, pre, "fetch-and pre-op");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read and")[0];
+        assert_eq!(post, pre & opnd, "fetch-and post-op");
+        assert_ne!(post, pre ^ opnd, "fetch-and must not be a xor");
+        assert_ne!(post, pre | opnd, "fetch-and must not be an or");
+
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        let old = crate::rma::atomic_for::<u64>(peer, off64, opnd).expect("fetch or");
+        assert_eq!(old, pre, "fetch-or pre-op");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read or")[0];
+        assert_eq!(post, pre | opnd, "fetch-or post-op");
+        assert_ne!(post, pre ^ opnd, "fetch-or must not be a xor");
+        assert_ne!(post, pre & opnd, "fetch-or must not be an and");
+
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        let old = crate::rma::atomic_fxor::<u64>(peer, off64, opnd).expect("fetch xor");
+        assert_eq!(old, pre, "fetch-xor pre-op");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
+        assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
+
+        // 32-bit alternating pattern, bit 31 set. These asserts check
+        // the 32-bit word's values only: nothing here reads the bytes
+        // past `off32 + 4`, so a 64-bit spill is not caught by this test
+        // (the C test's tail bytes in tests-c/atomic_bitwise.c do that).
+        let pre32 = 0xA5A5_A5A5u32;
+        let opnd32 = 0x0F0F_0F0Fu32;
+        crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
+        let old = crate::rma::atomic_fand::<u32>(peer, off32, opnd32).expect("fetch and32");
+        assert_eq!(old, pre32, "fetch-and32 pre-op");
+        let post32 = crate::rma::get::<u32>(peer, off32, 1).expect("read and32")[0];
+        assert_eq!(post32, pre32 & opnd32, "fetch-and32 post-op");
+        assert_ne!(post32, pre32 ^ opnd32, "fetch-and32 must not be a xor");
+
+        crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
+        let old = crate::rma::atomic_for::<u32>(peer, off32, opnd32).expect("fetch or32");
+        assert_eq!(old, pre32, "fetch-or32 pre-op");
+        let post32 = crate::rma::get::<u32>(peer, off32, 1).expect("read or32")[0];
+        assert_eq!(post32, pre32 | opnd32, "fetch-or32 post-op");
+        assert_ne!(post32, pre32 ^ opnd32, "fetch-or32 must not be a xor");
+
+        // Non-fetch or completes at quiet (SHMEM lower bound). On sm a
+        // post often lands in-call, so this does not prove quiet caused
+        // the store.
+        crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
+        crate::rma::atomic_or_post::<u64>(peer, off64, opnd).expect("post or");
+        crate::rma::quiet().expect("quiet");
+        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read posted or")[0];
+        assert_eq!(post, pre | opnd, "non-fetch or visible at quiet");
+
+        crate::barrier::barrier_all().expect("drain before finalize");
         crate::init::finalize().expect("finalize");
     }
 }

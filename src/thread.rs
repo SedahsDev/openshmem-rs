@@ -6,13 +6,17 @@
 //! [`PROVIDED`], written once at init and read only by
 //! [`crate::init::query_thread`].
 //!
-//! `init_thread(SERIALIZED)` on libfabric provides
-//! [`ThreadLevel::Serialized`] when the domain grant is
-//! `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (slice 15). On UCX it still
-//! provides [`ThreadLevel::Funneled`] until slice 14
-//! ([`ThreadLevel::provide`]; `WORKER_THREAD_MODE` is that slice's).
-//! [`ThreadLevel::Multiple`] is never advertised here: libfabric reports
-//! the SERIALIZED answer above, UCX reports FUNNELED, until slice 26.
+//! `init_thread(SERIALIZED)` provides [`ThreadLevel::Serialized`] when
+//! the transport's grant supports it: on UCX a Serialized (or Multi)
+//! worker, on libfabric a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`
+//! domain. Otherwise it provides [`ThreadLevel::Funneled`] and init
+//! still succeeds. [`ThreadLevel::Multiple`] is not provided: a
+//! MULTIPLE request gets that same SERIALIZED-or-FUNNELED answer until
+//! slices 25/26. Each backend reduces its grant to a ceiling, and one
+//! function, [`ThreadLevel::granted`], turns request plus ceiling into
+//! the provided level for both. The worker mode and the threading hint
+//! are chosen in `src/transport/{ucx,libfabric}.rs`, not here. The
+//! no-ctx path does not load the level.
 //!
 //! The context registry holds exactly one context, the default, whose
 //! resources are the process transport already owned by `ShmemState`.
@@ -42,11 +46,12 @@ pub enum ThreadLevel {
     /// `init_thread` may call the library. Provided by `shmem_init` and
     /// by `init_thread(FUNNELED)`.
     Funneled = 1,
-    /// Any thread may call, but not concurrently. Libfabric provides this
-    /// when the domain grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`.
-    /// UCX still does not (slice 14): the worker is `ThreadMode::Single`.
+    /// Any thread may call, but not concurrently. Provided by
+    /// `init_thread(SERIALIZED)` when the transport grant supports it
+    /// (UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
+    /// `FI_THREAD_SAFE` domain). Not by `shmem_init`.
     Serialized = 2,
-    /// Concurrent calls. Not provided. Slice 26 wires it.
+    /// Concurrent calls. Not provided (slices 25/26).
     Multiple = 3,
 }
 
@@ -76,19 +81,29 @@ impl ThreadLevel {
         }
     }
 
-    /// The level a backend that did not answer the grant provides.
+    /// The level provided for this request when the transport's grant
+    /// supports at most `ceiling`.
     ///
-    /// `SINGLE` and `FUNNELED` are provided as requested. `SERIALIZED`
-    /// and `MULTIPLE` fall to `FUNNELED`: the UCX worker is still
-    /// `ThreadMode::Single` (slice 14 raises that). The libfabric
-    /// backend does not use this; it reports its domain grant through
-    /// [`set_construction_provided`]. The call still succeeds either
-    /// way: the spec's return code is 0, and the caller reads
-    /// `*provided`.
-    pub const fn provide(self) -> Self {
+    /// The one provided-level decision, shared by both backends'
+    /// `Transport::provided_thread_level`. Each backend reduces its
+    /// grant to `ceiling`: [`Self::Serialized`] when the grant serializes
+    /// non-concurrent calls from any thread (UCX Serialized or Multi
+    /// worker; libfabric `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`), else
+    /// [`Self::Funneled`].
+    ///
+    /// `SINGLE` and `FUNNELED` are provided as requested; the grant never
+    /// raises them (`shmem_init` stays FUNNELED, D1). `SERIALIZED` and
+    /// `MULTIPLE` provide `SERIALIZED` when `ceiling` reaches it, else
+    /// `FUNNELED`. Never `MULTIPLE`, whatever `ceiling` says (slices
+    /// 25/26). Init does not fail on a low ceiling.
+    pub(crate) const fn granted(self, ceiling: Self) -> Self {
         match self {
             Self::Single => Self::Single,
-            Self::Funneled | Self::Serialized | Self::Multiple => Self::Funneled,
+            Self::Funneled => Self::Funneled,
+            Self::Serialized | Self::Multiple => match ceiling {
+                Self::Serialized | Self::Multiple => Self::Serialized,
+                Self::Single | Self::Funneled => Self::Funneled,
+            },
         }
     }
 }
@@ -123,55 +138,6 @@ pub(crate) fn load_provided() -> Result<ThreadLevel> {
             "initialized without a provided thread level",
         )),
     }
-}
-
-/// The level [`crate::init`] asked the backend to build for.
-///
-/// Written by [`arm_construction`] on the init thread, under the
-/// lifecycle mutex, before `Backend::new`. The libfabric backend reads
-/// it while negotiating `fi_getinfo`. The no-ctx path does not load it.
-static CONSTRUCTION_REQUEST: AtomicI32 = AtomicI32::new(UNSET);
-
-/// The level the backend actually supports for that request.
-///
-/// The libfabric backend stores it after the grant check. UCX does not
-/// (slice 14), so [`take_construction_provided`] returns `None` and init
-/// uses [`ThreadLevel::provide`].
-static CONSTRUCTION_PROVIDED: AtomicI32 = AtomicI32::new(UNSET);
-
-/// Record `requested` for the backend `new` is about to run, and clear
-/// any provided level a previous attempt stored.
-pub(crate) fn arm_construction(requested: ThreadLevel) {
-    CONSTRUCTION_REQUEST.store(requested.as_raw(), Ordering::Relaxed);
-    CONSTRUCTION_PROVIDED.store(UNSET, Ordering::Relaxed);
-}
-
-/// The request [`arm_construction`] stored, if one is armed.
-///
-/// The libfabric backend reads this. Unused on the UCX build until
-/// slice 14 (that slice's worker-mode switch).
-#[cfg_attr(not(feature = "libfabric"), allow(dead_code))]
-pub(crate) fn construction_request() -> Option<ThreadLevel> {
-    ThreadLevel::from_raw(CONSTRUCTION_REQUEST.load(Ordering::Relaxed))
-}
-
-/// The backend's answer. Called from libfabric `Backend::new` on the
-/// init thread. Unused on the UCX build until slice 14.
-#[cfg_attr(not(feature = "libfabric"), allow(dead_code))]
-pub(crate) fn set_construction_provided(level: ThreadLevel) {
-    CONSTRUCTION_PROVIDED.store(level.as_raw(), Ordering::Relaxed);
-}
-
-/// Take the backend's answer and disarm. `None` when the backend did
-/// not store one (the UCX build, until slice 14).
-pub(crate) fn take_construction_provided() -> Option<ThreadLevel> {
-    // Load then store, not `swap`: amo_guard rejects an atomic RMW
-    // outside its allowlist, and this is a process-private init
-    // handshake, not symmetric memory.
-    let raw = CONSTRUCTION_PROVIDED.load(Ordering::Relaxed);
-    CONSTRUCTION_PROVIDED.store(UNSET, Ordering::Relaxed);
-    CONSTRUCTION_REQUEST.store(UNSET, Ordering::Relaxed);
-    ThreadLevel::from_raw(raw)
 }
 
 /// Opaque handle. Index 0, generation 1 is the default context.
@@ -261,29 +227,28 @@ mod tests {
     }
 
     #[test]
-    fn serialized_and_multiple_provide_funneled() {
-        // UCX fallback: this function does not see a libfabric grant.
-        // A mutant that returns the requested level fails here. The
-        // libfabric grant check is `provided_thread_level` in
-        // transport/libfabric.rs.
-        assert_eq!(ThreadLevel::Single.provide(), ThreadLevel::Single);
-        assert_eq!(ThreadLevel::Funneled.provide(), ThreadLevel::Funneled);
-        assert_eq!(ThreadLevel::Serialized.provide(), ThreadLevel::Funneled);
-        assert_eq!(ThreadLevel::Multiple.provide(), ThreadLevel::Funneled);
+    fn granted_follows_the_ceiling_and_never_multiple() {
+        // The one decision both backends call. A mutant that returns the
+        // request fails the FUNNELED-ceiling rows; one that raises
+        // FUNNELED on a SERIALIZED ceiling fails the D1 rows. The backend
+        // ceilings are `default_worker_is_stworker_and_serialized_follows_the_request`
+        // (UCX) and `thread_ceiling_is_serialized_for_domain_or_safe_only`
+        // (libfabric).
+        use ThreadLevel::{Funneled, Multiple, Serialized, Single};
+        for ceiling in [Single, Funneled, Serialized, Multiple] {
+            assert_eq!(Single.granted(ceiling), Single, "{ceiling:?}");
+            assert_eq!(Funneled.granted(ceiling), Funneled, "{ceiling:?}");
+            assert_ne!(Multiple.granted(ceiling), Multiple, "{ceiling:?}");
+        }
+        for ceiling in [Single, Funneled] {
+            assert_eq!(Serialized.granted(ceiling), Funneled, "{ceiling:?}");
+            assert_eq!(Multiple.granted(ceiling), Funneled, "{ceiling:?}");
+        }
+        for ceiling in [Serialized, Multiple] {
+            assert_eq!(Serialized.granted(ceiling), Serialized, "{ceiling:?}");
+            assert_eq!(Multiple.granted(ceiling), Serialized, "{ceiling:?}");
+        }
         assert_eq!(CtxRegistry::LEN, 1);
-    }
-
-    #[test]
-    fn construction_channel_is_armed_then_taken() {
-        arm_construction(ThreadLevel::Serialized);
-        assert_eq!(construction_request(), Some(ThreadLevel::Serialized));
-        assert_eq!(take_construction_provided(), None);
-        assert_eq!(construction_request(), None);
-        arm_construction(ThreadLevel::Multiple);
-        set_construction_provided(ThreadLevel::Serialized);
-        assert_eq!(take_construction_provided(), Some(ThreadLevel::Serialized));
-        assert_eq!(construction_request(), None);
-        assert_eq!(take_construction_provided(), None);
     }
 
     #[test]

@@ -211,8 +211,14 @@ document. Each is specified in full in
 - **Threading.** 1.3 defines no thread-support requirement, and this 1.3
   claim does not cover one (slice 22 rewrites the claim). The library
   exports `shmem_init_thread` and `shmem_query_thread`; `shmem_init`
-  provides FUNNELED. Other threads may exist; only the init thread may
-  call the library. The opt-in progress thread is internal.
+  provides FUNNELED (only the init thread calls the library; that path's
+  UCX worker is `ThreadMode::Single`). `init_thread(SERIALIZED)` and
+  `init_thread(MULTIPLE)` provide SERIALIZED when the transport's grant
+  supports it — UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN`
+  or `FI_THREAD_SAFE` domain (`tcp;ofi_rxm` grants SAFE) — and FUNNELED
+  otherwise, without failing init. At SERIALIZED another thread may call,
+  not concurrently. MULTIPLE is not advertised. The opt-in progress
+  thread is internal and does not raise the advertised level.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its
   include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation attribute macro
@@ -267,10 +273,13 @@ one of the 226, and it is declared in `shmem.h`.)
   and not part of this 1.3 claim.
 - the non-ctx bitwise AMOs, `shmem_TYPENAME_atomic_{and,or,xor}` and
   `shmem_TYPENAME_atomic_fetch_{and,or,xor}` over Table bitamotypes, are
-  exported (#134). They are 1.4 and not part of this 1.3 claim. On UCX,
-  `fetch_and` and `fetch_or` terminate the job with
-  `FetchBitwiseUnwired` until #135; that is not a xor. Context forms are
-  not exported.
+  exported (#134). UCX `fetch_and` / `fetch_or` call ucx-rs `amo_fand*` /
+  `amo_for*` (#135); they no longer terminate the job. They are 1.4 and
+  not part of this 1.3 claim. The tcp iface has no atomic operations;
+  under `UCX_TLS=tcp,self` UCP completes these fetches by software
+  emulation over active messages. `UCX_ATOMIC_MODE` (`cpu`, `device`,
+  `guess`) does not add atomics to a transport that has none. Context
+  forms are not exported.
 - teams, `shmem_team_*` (1.5); put-with-signal, `shmem_put_signal*` (1.5);
   and the pointwise `shmem_test_{all,any,some}[_vector]` and
   `shmem_wait_until_{all,any,some}[_vector]` routines (1.5)
@@ -278,7 +287,8 @@ one of the 226, and it is declared in `shmem.h`.)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
 one job-wide team and no communication contexts. `init` provides FUNNELED;
-`init_thread` and `query_thread` report that level. It makes no claim
+`init_thread` and `query_thread` follow the **Threading** bullet above
+(SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked
 separately (#32).
 

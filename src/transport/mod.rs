@@ -52,25 +52,37 @@
 //!
 //! ## Threading contract (the consumer's)
 //!
-//! `shmem_init` provides FUNNELED. Other threads may exist, but on that
-//! path every library call happens on the init thread. The UCX worker is
-//! still `ThreadMode::Single` (slice 14 selects Serialized when asked).
-//! Libfabric `init_thread(SERIALIZED)` provides SERIALIZED when the
-//! domain grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`; the caller
-//! serializes every call, so the trait still adds no lock. The concrete
-//! types stay `!Send`/`!Sync` (see `ucx::UcxTransport` and
-//! `libfabric::FiTransport`). This is not MULTIPLE.
+//! `shmem_init` provides FUNNELED: other threads may exist, but all
+//! library interaction happens on the init thread, and the UCX worker
+//! on that path is `ThreadMode::Single` behind `StWorker` (no lock).
+//! `init_thread(SERIALIZED)` provides SERIALIZED when the backend's
+//! grant supports it, through one path for both backends:
+//! [`Transport::new_with_thread_level`] builds for the request,
+//! [`Transport::provided_thread_level`] reports what the grant allows
+//! (via [`crate::thread::ThreadLevel::granted`]). UCX then publishes a
+//! Serialized worker behind the `LockedWorker` mutex; libfabric opens a
+//! `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain and takes no crate
+//! lock. Another thread may call when the first is outside the library,
+//! not concurrently. A lower grant is reported as FUNNELED. MULTIPLE is
+//! not advertised. The `progress-thread` feature keeps the UCX worker
+//! Serialized and the libfabric domain `FI_THREAD_SAFE` internally and
+//! does not raise the advertised level. The trait itself adds no
+//! synchronization. The no-ctx path does not load the thread level.
+//! The concrete types carry the `!Send`/`!Sync` pins.
 //!
 //! ## Worker/progress mapping
 //!
 //! [`Transport::with_worker`] hands a closure the backend's progress
 //! handle ([`Transport::Worker`], which implements [`WorkerProgress`]).
-//! UCX's handle is the real `ThreadMode::Single` worker (progress =
-//! `ucp_worker_progress`). libfabric has **no worker object** — its
+//! UCX's handle is the real worker (progress = `ucp_worker_progress`):
+//! `ThreadMode::Single` on the FUNNELED path, `ThreadMode::Serialized`
+//! when that level was requested or `progress-thread` is on. libfabric
+//! has **no worker object** — its
 //! handle is a thin progress surface over the endpoint's bound
 //! completion queue (progress = one `FI_PROGRESS_MANUAL` CQ drain),
-//! handed out directly under the same master-thread-only contract; no
-//! UCX worker concept is faked.
+//! handed out directly with no crate lock (the calling thread is the
+//! init thread at FUNNELED, or the one thread inside the library at
+//! SERIALIZED); no UCX worker concept is faked.
 
 mod private {
     /// Sealing marker: closes the [`Transport`](super::Transport) impl set
@@ -136,12 +148,12 @@ pub(crate) enum FetchAmoOp {
     Xor,
     Swap,
     /// `target &= operand`, return the pre-operation value (SHMEM
-    /// `fetch_and`). On UCX this variant is accepted by the enum and
-    /// rejected by an explicit arm ([`crate::error::Error::FetchBitwiseUnwired`])
-    /// until slice 08a (#135); it is not implemented as a xor.
+    /// `fetch_and`). UCX calls `amo_fand32` / `amo_fand64` (explicit
+    /// arms, not `amo_fxor*`). libfabric calls `FI_BAND`.
     And,
     /// `target |= operand`, return the pre-operation value (SHMEM
-    /// `fetch_or`). Same UCX rule as [`FetchAmoOp::And`].
+    /// `fetch_or`). UCX calls `amo_for32` / `amo_for64`. libfabric
+    /// calls `FI_BOR`.
     Or,
 }
 
@@ -233,8 +245,12 @@ pub(crate) trait PutOpHandle {
     /// without a round. `Ok(true)` once the put has completed; polling after
     /// completion keeps returning `Ok(true)`.
     ///
-    /// Must be called on the PE's owning thread (the single-thread
-    /// contract; the backends take no locks).
+    /// The handle is `!Send`: it is polled on the thread that posted it.
+    /// On the FUNNELED path that is the init thread and the backends
+    /// take no lock (UCX `StWorker`; libfabric's provider grant). On
+    /// the UCX SERIALIZED path the poll's progress round holds the
+    /// worker mutex; on libfabric SERIALIZED the program's
+    /// non-concurrent calls serialize it (`FI_THREAD_DOMAIN`/`SAFE`).
     fn poll(&mut self) -> Result<bool>;
     /// Drop-time fail-safe for a possibly in-flight put, consuming the
     /// live handle per the backend's discipline (UCX cancels and
@@ -291,10 +307,44 @@ pub(crate) trait Transport: private::Sealed {
     /// Startup hook: create the backend's context/resources.
     ///
     /// `estimated_num_eps` is a sizing hint for the number of peer
-    /// connections this PE will create.
+    /// connections this PE will create. This is the FUNNELED shorthand:
+    /// it does not ask for a Serialized worker or a threading hint.
+    /// `init` and `init_thread` call [`Self::new_with_thread_level`]
+    /// instead, so outside unit tests nothing calls this (hence the
+    /// `dead_code` allow); it stays for the many single-PE tests that
+    /// need a FUNNELED transport.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(estimated_num_eps: usize) -> Result<Self>
     where
         Self: Sized;
+
+    /// Create the backend for `requested`.
+    ///
+    /// Required, so no backend can silently ignore the request. UCX
+    /// selects the worker mode from `requested` and the `progress-thread`
+    /// feature. libfabric selects the `fi_getinfo` threading hint
+    /// (`FI_THREAD_DOMAIN` for SERIALIZED/MULTIPLE, `FI_THREAD_SAFE`
+    /// under `progress-thread`, none otherwise). A grant lower than the
+    /// request is not an error here; [`Self::provided_thread_level`]
+    /// reports it.
+    fn new_with_thread_level(
+        estimated_num_eps: usize,
+        requested: crate::thread::ThreadLevel,
+    ) -> Result<Self>
+    where
+        Self: Sized;
+
+    /// The level this backend actually provides for `requested`.
+    ///
+    /// Required. Both backends reduce their grant to a ceiling (UCX:
+    /// the granted worker mode; libfabric: the granted domain threading
+    /// model) and return [`crate::thread::ThreadLevel::granted`] of it,
+    /// so the SINGLE/FUNNELED/never-MULTIPLE rules live in one place.
+    /// Not a hot-path call.
+    fn provided_thread_level(
+        &self,
+        requested: crate::thread::ThreadLevel,
+    ) -> crate::thread::ThreadLevel;
 
     /// The backend-owned address blob for the bootstrap exchange,
     /// **including the heap's remote-access record** (libfabric packs
@@ -352,17 +402,16 @@ pub(crate) trait Transport: private::Sealed {
     /// the resources it was posted on.
     fn outstanding_requests(&self) -> Arc<OutstandingRequests>;
 
-    /// Run `operation` against the backend's progress handle — **no
-    /// lock**.
+    /// Run `operation` against the backend's progress handle.
     ///
-    /// Sound only under the crate's FUNNELED contract (only the init
-    /// thread may call the library; the worker is still
-    /// `ThreadMode::Single` — see the module docs): calling it from any
-    /// other thread is undefined behavior. The concrete type documents
-    /// what its handle is (UCX: a lock-free `StWorker` around a
-    /// `ThreadMode::Single` worker; libfabric: the endpoint's CQ progress
-    /// surface — there is no worker object to hand out). The no-ctx path
-    /// does not load the thread level.
+    /// On the UCX FUNNELED path this is a lock-free `StWorker` handout.
+    /// On the UCX SERIALIZED path, and under `progress-thread`, it holds
+    /// the worker mutex for the whole closure (including a flush). The
+    /// no-ctx path does not load the thread level to choose: the handle
+    /// published at init already did. libfabric has no worker object;
+    /// its handle is the endpoint's CQ progress surface. Calling the
+    /// FUNNELED handle from a thread other than the init thread is
+    /// undefined behavior.
     // Dead in the non-test libfabric build, as `WorkerProgress`
     // above (the ucx-only collectives progress loop is the consumer).
     #[allow(dead_code)]

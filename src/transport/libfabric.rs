@@ -179,9 +179,14 @@
 //! provider must support it, and `tcp;ofi_rxm` 1.22.0 returns it for a
 //! DOMAIN hint). If neither is granted, the provided level is FUNNELED
 //! and init still succeeds. `init_thread(MULTIPLE)` uses that same
-//! grant and provides SERIALIZED, never MULTIPLE (slice 26). No
-//! `Cell`/`RefCell` is replaced: SERIALIZED has no concurrent caller,
-//! and the progress thread still only calls `fi_cntr_read`.
+//! grant and provides SERIALIZED, never MULTIPLE (slice 26). The grant
+//! is reduced to a ceiling ([`thread_ceiling`]) and the level comes from
+//! the same [`crate::thread::ThreadLevel::granted`] decision UCX uses,
+//! through [`Transport::provided_thread_level`]. No `Cell`/`RefCell` is
+//! replaced: at SERIALIZED one application thread at a time is inside
+//! the library, and the program's own serialization (the lock or join
+//! that orders its calls) gives the happens-before between them. The
+//! progress thread still only calls `fi_cntr_read`.
 //!
 //! **No crate lock in the `progress-thread` build.** Unlike UCX (where the
 //! progress thread and the application share a `Serialized` worker behind
@@ -191,8 +196,9 @@
 //! thread's posts and CQ reads itself, because the granted threading is
 //! `FI_THREAD_SAFE` (fi_domain(3): any resource through any interface,
 //! without restriction). The inbox, ledger and dirty set stay
-//! single-thread `Cell`/`RefCell` state, so the hot path keeps zero crate
-//! locks in both builds.
+//! `Cell`/`RefCell` state that only the application thread inside the
+//! library touches (the init thread at FUNNELED; one thread at a time at
+//! SERIALIZED), so the hot path keeps zero crate locks in both builds.
 
 use std::cell::{Cell, RefCell};
 use std::os::raw::c_void;
@@ -529,32 +535,33 @@ fn default_provider_hint() -> Option<&'static str> {
     }
 }
 
-/// The OpenSHMEM level a libfabric grant supports for `requested`.
+/// The highest OpenSHMEM level a libfabric domain grant supports.
 ///
-/// `SINGLE` and `FUNNELED` are provided as requested. The grant is not
-/// consulted: `shmem_init` stays FUNNELED even when the provider returns
-/// `FI_THREAD_SAFE` (decision D1). `SERIALIZED` and `MULTIPLE` provide
-/// `SERIALIZED` when the grant is `FI_THREAD_DOMAIN` (fi_domain(3): the
-/// application serializes every object on the domain) or `FI_THREAD_SAFE`
-/// (stronger; the provider serializes). Anything else — `FID`,
-/// `ENDPOINT`, `COMPLETION`, `UNSPEC`, `Other` — provides `FUNNELED`.
-/// The caller does not fail init for that. Never `MULTIPLE` (slice 26).
-pub(crate) fn provided_thread_level(
-    requested: crate::thread::ThreadLevel,
-    granted: Threading,
-) -> crate::thread::ThreadLevel {
-    use crate::thread::ThreadLevel::{Funneled, Multiple, Serialized, Single};
-    match requested {
-        Single => Single,
-        Funneled => Funneled,
-        Serialized | Multiple => match granted {
-            Threading::Domain | Threading::Safe => Serialized,
-            Threading::Unspec
-            | Threading::Fid
-            | Threading::Completion
-            | Threading::Endpoint
-            | Threading::Other(_) => Funneled,
-        },
+/// [`crate::thread::ThreadLevel::Serialized`] when the grant is
+/// `FI_THREAD_DOMAIN` (fi_domain(3): the application serializes every
+/// object on the domain — exactly the SERIALIZED contract) or
+/// `FI_THREAD_SAFE` (stronger; the provider serializes). Anything else
+/// — `FID`, `ENDPOINT`, `COMPLETION`, `UNSPEC`, `Other` — is
+/// [`crate::thread::ThreadLevel::Funneled`]. That is conservative, not
+/// forced: `FID`, `ENDPOINT` and `COMPLETION` each ask the application to
+/// serialize a subset of the domain's objects, which a SERIALIZED program
+/// also does. Issue #142 accepts exactly DOMAIN or SAFE, and no test here
+/// can open a domain on those other models, so they are not widened.
+/// Never `MULTIPLE`, even for `FI_THREAD_SAFE`: the crate's
+/// `Cell`/`RefCell` hot state is not concurrent (slice 26).
+///
+/// The level itself is [`crate::thread::ThreadLevel::granted`] of this
+/// ceiling, the same decision UCX makes: `SINGLE`/`FUNNELED` are provided
+/// as requested even on a SAFE grant (D1), and a low ceiling does not
+/// fail init.
+pub(crate) fn thread_ceiling(granted: Threading) -> crate::thread::ThreadLevel {
+    match granted {
+        Threading::Domain | Threading::Safe => crate::thread::ThreadLevel::Serialized,
+        Threading::Unspec
+        | Threading::Fid
+        | Threading::Completion
+        | Threading::Endpoint
+        | Threading::Other(_) => crate::thread::ThreadLevel::Funneled,
     }
 }
 
@@ -713,9 +720,11 @@ struct OpCtx(
 /// The transport's shared progress state: the TX completion queue (the
 /// per-op correlation drain surface) and the inbox of completed
 /// contexts. Shared with the nb op handles through an `Arc` — the
-// handles keep this alive; the single-thread contract makes the
-/// `RefCell`/`Cell` interior mutability sound (no lock exists by
-/// design).
+/// handles keep this alive. The `RefCell`/`Cell` interior mutability is
+/// sound because only the application thread inside the library touches
+/// it: the init thread at FUNNELED, one thread at a time (ordered by the
+/// program's serialization) at SERIALIZED. MULTIPLE is not provided, and
+/// the progress thread never touches it. No lock exists by design.
 struct FiInner {
     /// The TX CQ transmit completions arrive on (tagged-format entries;
     /// data ops carry `op_context`, the correlation key).
@@ -855,8 +864,9 @@ pub struct FiPeerEndpoint {
 /// The `Mr` handle borrows the transport's domain at `'static` — sound
 /// because the domain is declared in [`FiTransport`] (which
 /// `ShmemState` declares the heap BEFORE, so the MR closes first) and
-/// no cross-thread access exists under the crate's single-thread
-/// contract.
+/// no concurrent access exists: the init thread at FUNNELED, one thread
+/// at a time at SERIALIZED (`FI_THREAD_DOMAIN`/`SAFE`), and the last
+/// drop is `finalize` on the init thread.
 pub struct FiHeap {
     /// Declared first: the registration closes before the owned region
     /// frees its pages. Never read directly — the field exists for its
@@ -934,11 +944,21 @@ impl HeapSegment for FiHeap {
 /// ## Threading
 ///
 /// This type is `!Send + !Sync` (see the compile_fail doctests): every
-/// libfabric-rs handle it embeds is master-thread-only by the
-/// binding's own pins, and the crate's `SHMEM_THREAD_FUNNELED` contract —
-/// only the init thread may call the library, the worker-equivalent
-/// handles stay master-thread-only — is the entire serialization story. Concurrent access from
-/// another thread is undefined behavior.
+/// libfabric-rs handle it embeds is pinned `!Send + !Sync` by the
+/// binding, because libfabric's `FI_THREAD_*` models are application
+/// contracts the binding cannot vouch for. This crate keeps that
+/// contract itself, and it depends on the provided level. At FUNNELED
+/// (`shmem_init`, `init_thread(SINGLE|FUNNELED)`) only the init thread
+/// calls the library. At SERIALIZED (`init_thread(SERIALIZED|MULTIPLE)`
+/// on a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` grant) another thread may
+/// reach this transport through the snapshot pointer while no other
+/// thread is inside the library. That is what `FI_THREAD_DOMAIN`
+/// requires (fi_domain(3): the application serializes access to every
+/// object of the domain), and the program's serialization orders the
+/// crate's `Cell`/`RefCell` state. The `!Send` pin still holds: nothing
+/// moves this value, and the last drop is `finalize` on the init thread.
+/// Concurrent access from two threads is undefined behavior; MULTIPLE is
+/// not provided.
 ///
 /// ```compile_fail
 /// use openshmem::transport::libfabric::FiTransport;
@@ -996,12 +1016,14 @@ pub struct FiTransport {
     provider: String,
     /// The remote-completion mode negotiated at init (module docs).
     quiet: QuietMode,
-    /// The OpenSHMEM level this grant supports. Written at init. The
-    /// no-ctx put/get path does not load it.
-    provided_level: crate::thread::ThreadLevel,
-    /// The threading value that decision read: the real domain grant, or
-    /// the `#[cfg(test)]` fake. Tests assert it. The debug line prints
-    /// the same local. Not a second lock.
+    /// The highest level this domain grant supports ([`thread_ceiling`]
+    /// of `level_grant`). Written at init and read only by
+    /// [`Transport::provided_thread_level`]. The no-ctx put/get path does
+    /// not load it.
+    thread_ceiling: crate::thread::ThreadLevel,
+    /// The threading value that ceiling was computed from: the real
+    /// domain grant, or the `#[cfg(test)]` fake. Tests assert it. The
+    /// debug line prints the same local. Not a second lock.
     #[cfg_attr(not(test), allow(dead_code))]
     level_grant: Threading,
     /// The `OPENSHMEM_RS_FI_PROGRESS=auto` state: requested and granted
@@ -1065,12 +1087,13 @@ struct HeapRecord {
 // SAFETY: deliberately NO `unsafe impl Send`/`Sync` here — none is
 // needed. The `STATE` static's bounds (`OnceLock<Mutex<Option<ShmemState>>>`)
 // do not consult this type's fields (`ShmemState: Send` in `crate::init`
-// is unconditional, like the UCX backend), and every use happens on the
-// PE's init thread under the SHMEM_THREAD_FUNNELED contract (only that
-// thread may call the library). An
-// `unsafe impl` would let safe code move master-thread-only libfabric
-// handles to another thread — the exact hole this crate pins shut on
-// `UcxTransport`, re-opened for no bound that exists.
+// is unconditional, like the UCX backend). Uses happen on the init thread
+// at FUNNELED, and at SERIALIZED on one thread at a time through the
+// snapshot pointer (see the `## Threading` section above); neither moves
+// the value. An `unsafe impl` would let safe code move or share these
+// `!Send + !Sync` libfabric-rs handles with no threading contract in
+// force — the exact hole this crate pins shut on `UcxTransport`,
+// re-opened for no bound that exists.
 
 // Sealing: the libfabric arm of the compile-time transport option.
 // Closing the impl set keeps the trait's surface an internal contract
@@ -1079,7 +1102,9 @@ impl crate::transport::private::Sealed for FiTransport {}
 
 /// The libfabric "worker": there is no worker object — this handle is
 /// the transport's shared progress state, handed to `with_worker`
-/// closures directly under the master-thread-only contract.
+/// closures directly with no crate lock (the calling thread is the one
+/// application thread inside the library: the init thread at FUNNELED,
+/// one thread at a time at SERIALIZED).
 #[derive(Clone)]
 pub struct FiWorker {
     shared: Arc<FiInner>,
@@ -1190,8 +1215,9 @@ impl FiTransport {
         // docs state).
         // The extended borrows can therefore never outlive their
         // referents, exactly the justification the domain transmute
-        // above carries; all uses are on the PE's single owning thread
-        // under the SHMEM_THREAD_FUNNELED contract.
+        // above carries. The lifetimes are what this transmute extends;
+        // threading is unchanged by it (no concurrent use at FUNNELED or
+        // SERIALIZED, see the struct's `## Threading`).
         let ep: Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static> =
             unsafe { std::mem::transmute(ep) };
         let name = ep.getname().map_err(Error::from)?;
@@ -1200,10 +1226,10 @@ impl FiTransport {
         }
         let _ = estimated_num_eps; // the AV sizes itself under FI_AV_MAP
 
-        // The shared progress state is master-thread-only by the
-        // single-thread contract (see the module docs): the `Arc`
-        // exists for co-ownership with the nb op handles on this PE's
-        // ONE thread, never for cross-thread sharing — the same
+        // The shared progress state is touched only by the application
+        // thread inside the library (see the module docs): the `Arc`
+        // exists for co-ownership with the nb op handles (which are
+        // `!Send`), never for concurrent sharing — the same
         // `arc_with_non_send_sync` justification `crate::init` carries.
         #[allow(clippy::arc_with_non_send_sync)]
         let shared = Arc::new(FiInner {
@@ -1238,12 +1264,13 @@ impl FiTransport {
                 real_grant
             }
         };
-        let provided_level = provided_thread_level(config.requested, level_grant);
+        let thread_ceiling = thread_ceiling(level_grant);
         crate::env::debug(format_args!(
             "init: libfabric thread request {}, grant {level_grant:?} (domain {real_grant:?}), \
-             provided {}",
+             ceiling {}, provided {}",
             config.requested.as_str(),
-            provided_level.as_str(),
+            thread_ceiling.as_str(),
+            config.requested.granted(thread_ceiling).as_str(),
         ));
         Ok(Self {
             ep,
@@ -1255,7 +1282,7 @@ impl FiTransport {
             name,
             provider,
             quiet,
-            provided_level,
+            thread_ceiling,
             level_grant,
             auto_progress: Cell::new(if auto_requested {
                 AutoProgress::Pending
@@ -1502,7 +1529,9 @@ impl FiTransport {
                     let sink = unsafe {
                         std::slice::from_raw_parts_mut(sink_base.add(2 * n).cast::<u8>(), 8)
                     };
-                    // SAFETY: the owning thread posts; `sink` as above;
+                    // SAFETY: the one application thread inside the
+                    // library posts (no concurrent endpoint use at
+                    // FUNNELED or SERIALIZED); `sink` as above;
                     // heap offset 0 (8 bytes) lies inside the peer's
                     // registered heap (at least one allocation unit) under
                     // the job-wide key.
@@ -1705,13 +1734,31 @@ impl Transport for FiTransport {
     /// Bring up the endpoint stack with the environment's configuration
     /// ([`FiConfig::from_env`]; see [`FiTransport::with_config`]).
     fn new(estimated_num_eps: usize) -> Result<Self> {
+        Self::with_config(estimated_num_eps, FiConfig::from_env()?)
+    }
+
+    /// As [`Self::new`], with [`FiConfig::requested`] set: SERIALIZED and
+    /// MULTIPLE hint `FI_THREAD_DOMAIN` ([`threading_hint`]; the
+    /// `progress-thread` build's SAFE hint wins). A refused DOMAIN hint is
+    /// retried unhinted and does not fail init.
+    fn new_with_thread_level(
+        estimated_num_eps: usize,
+        requested: crate::thread::ThreadLevel,
+    ) -> Result<Self> {
         let mut config = FiConfig::from_env()?;
-        if let Some(requested) = crate::thread::construction_request() {
-            config.requested = requested;
-        }
-        let transport = Self::with_config(estimated_num_eps, config)?;
-        crate::thread::set_construction_provided(transport.provided_level);
-        Ok(transport)
+        config.requested = requested;
+        Self::with_config(estimated_num_eps, config)
+    }
+
+    /// [`crate::thread::ThreadLevel::granted`] of this domain's
+    /// [`thread_ceiling`]: SERIALIZED for a SERIALIZED or MULTIPLE request
+    /// on a `FI_THREAD_DOMAIN`/`FI_THREAD_SAFE` grant, FUNNELED for one on
+    /// any other grant, SINGLE/FUNNELED as requested. Never MULTIPLE.
+    fn provided_thread_level(
+        &self,
+        requested: crate::thread::ThreadLevel,
+    ) -> crate::thread::ThreadLevel {
+        requested.granted(self.thread_ceiling)
     }
 
     /// The self-contained bootstrap blob: `fi_getname` bytes plus the
@@ -1938,8 +1985,10 @@ impl Transport for FiTransport {
     /// Run `operation` against the progress handle — a direct call.
     /// libfabric has no worker; the handle is the transport's shared
     /// progress state and the closure runs inline on the calling
-    /// thread (sound only under the single-thread contract; see the
-    /// module docs).
+    /// thread with no crate lock (sound because only one application
+    /// thread is inside the library at a time — the init thread at
+    /// FUNNELED, one at a time at SERIALIZED on a DOMAIN/SAFE grant; see
+    /// the module docs).
     fn with_worker<F, T>(&self, operation: F) -> T
     where
         F: FnOnce(&Self::Worker) -> T,
@@ -1958,8 +2007,9 @@ impl Transport for FiTransport {
         }
         let (key, remote) = Self::remote(peer, target)?;
         let ctx = Self::new_ctx();
-        // SAFETY: the PE's owning thread runs this post (the
-        // single-thread contract); `data` is a live readable borrow
+        // SAFETY: the one application thread inside the library runs
+        // this post (no concurrent endpoint use at FUNNELED or
+        // SERIALIZED); `data` is a live readable borrow
         // that stays valid and untouched until the completion below
         // is claimed (the wait consumes it). `remote`/`key` name a
         // range of a peer registration, not this process's memory:
@@ -2099,7 +2149,8 @@ impl Transport for FiTransport {
         // which waits this write's CQ entry out (the provider may read the
         // buffer until then). The slice is only the post's view.
         let data = unsafe { std::slice::from_raw_parts(source, len) };
-        // SAFETY: the owning thread posts (single-thread contract); the
+        // SAFETY: the one application thread inside the library posts
+        // (no concurrent endpoint use at FUNNELED or SERIALIZED); the
         // buffer outlives the op (above); `remote`/`key` address the
         // peer's registered region, bounds-checked by the caller.
         unsafe {
@@ -2195,8 +2246,9 @@ impl Transport for FiTransport {
         let outcome = match width {
             AmoWidth::W32 => {
                 let operands = [operand as u32];
-                // SAFETY: the owning thread posts (single-thread
-                // contract); `operands` is a live local read only by
+                // SAFETY: the one application thread inside the library
+                // posts (no concurrent endpoint use at FUNNELED or
+                // SERIALIZED); `operands` is a live local read only by
                 // the provider until the claimed completion below;
                 // `remote`/`key` address the peer's registered
                 // heap; the (datatype, op) pair is provider-probed
@@ -3240,13 +3292,18 @@ mod tests {
         );
     }
 
-    /// The level decision is the grant, not the request. A mutant that
+    /// The libfabric ceiling is the grant, not the request: DOMAIN or SAFE
+    /// reach SERIALIZED, everything else stays FUNNELED. Composed with the
+    /// shared [`crate::thread::ThreadLevel::granted`], a mutant that
     /// returns the requested level, or that treats only SAFE as
     /// SERIALIZED, fails here. MULTIPLE is never the answer.
     #[test]
-    fn provided_level_follows_domain_or_safe_and_never_multiple() {
+    fn thread_ceiling_is_serialized_for_domain_or_safe_only() {
         use crate::thread::ThreadLevel::{Funneled, Multiple, Serialized, Single};
-        let level = |requested, grant| provided_thread_level(requested, grant);
+        assert_eq!(thread_ceiling(Threading::Domain), Serialized);
+        assert_eq!(thread_ceiling(Threading::Safe), Serialized);
+        let level =
+            |requested: crate::thread::ThreadLevel, grant| requested.granted(thread_ceiling(grant));
         assert_eq!(level(Single, Threading::Safe), Single);
         assert_eq!(level(Funneled, Threading::Domain), Funneled);
         assert_eq!(level(Funneled, Threading::Safe), Funneled);
@@ -3262,6 +3319,7 @@ mod tests {
             Threading::Unspec,
             Threading::Other(9),
         ] {
+            assert_eq!(thread_ceiling(grant), Funneled, "{grant:?}");
             assert_eq!(level(Serialized, grant), Funneled, "{grant:?}");
             assert_eq!(level(Multiple, grant), Funneled, "{grant:?}");
         }
@@ -3313,7 +3371,8 @@ mod tests {
         assert_eq!(lb.transport.domain.threading(), Threading::Safe);
         assert_eq!(lb.transport.level_grant, Threading::Safe);
         assert_eq!(
-            lb.transport.provided_level,
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Serialized),
             crate::thread::ThreadLevel::Serialized
         );
     }
@@ -3328,7 +3387,8 @@ mod tests {
             .expect("a DOMAIN grant must not fail init");
         assert_eq!(lb.transport.level_grant, Threading::Domain);
         assert_eq!(
-            lb.transport.provided_level,
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Serialized),
             crate::thread::ThreadLevel::Serialized
         );
         if on_rxm(&lb.transport) {
@@ -3349,7 +3409,8 @@ mod tests {
             .expect("a non-DOMAIN non-SAFE grant must not fail init");
         assert_eq!(lb.transport.level_grant, Threading::Fid);
         assert_eq!(
-            lb.transport.provided_level,
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Serialized),
             crate::thread::ThreadLevel::Funneled
         );
     }
@@ -3362,13 +3423,14 @@ mod tests {
         cfg.requested = crate::thread::ThreadLevel::Multiple;
         let lb = loopback_with(cfg, 4096).expect("MULTIPLE must not fail init");
         assert_eq!(
-            lb.transport.provided_level,
+            lb.transport.thread_ceiling,
             crate::thread::ThreadLevel::Serialized
         );
-        assert_ne!(
-            lb.transport.provided_level,
-            crate::thread::ThreadLevel::Multiple
-        );
+        let provided = lb
+            .transport
+            .provided_thread_level(crate::thread::ThreadLevel::Multiple);
+        assert_eq!(provided, crate::thread::ThreadLevel::Serialized);
+        assert_ne!(provided, crate::thread::ThreadLevel::Multiple);
     }
 
     /// sockets grants FI_THREAD_DOMAIN for a DOMAIN hint (probed 1.22.0).
@@ -3394,8 +3456,9 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success()
-                && stdout.contains("sockets-domain: grant=Domain provided=SERIALIZED"),
-            "sockets DOMAIN child failed or did not run:\\n{stdout}\\n{stderr}"
+                && stdout.contains("sockets-domain: grant=Domain provided=SERIALIZED")
+                && stdout.contains("sockets-domain: trait new_with_thread_level grant="),
+            "sockets DOMAIN child failed or did not run:\n{stdout}\n{stderr}"
         );
     }
 
@@ -3416,7 +3479,8 @@ mod tests {
         assert_eq!(lb.transport.domain.threading(), Threading::Domain);
         assert_eq!(lb.transport.level_grant, Threading::Domain);
         assert_eq!(
-            lb.transport.provided_level,
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Serialized),
             crate::thread::ThreadLevel::Serialized
         );
         assert_eq!(
@@ -3424,6 +3488,41 @@ mod tests {
             Some("sockets")
         );
         println!("sockets-domain: grant=Domain provided=SERIALIZED");
+        // The trait constructor `init` calls: the request must reach the
+        // hint. A `new_with_thread_level` that dropped `requested` would
+        // open sockets unhinted (its widest model), not DOMAIN. Under
+        // `progress-thread` the SAFE hint wins (the progress handle needs
+        // it), so that build expects SAFE here.
+        let expect_trait_grant = if cfg!(feature = "progress-thread") {
+            Threading::Safe
+        } else {
+            Threading::Domain
+        };
+        let via_trait = <FiTransport as Transport>::new_with_thread_level(
+            1,
+            crate::thread::ThreadLevel::Serialized,
+        )
+        .expect("trait constructor at SERIALIZED");
+        assert_eq!(via_trait.domain.threading(), expect_trait_grant);
+        assert_eq!(
+            via_trait.provided_thread_level(crate::thread::ThreadLevel::Serialized),
+            crate::thread::ThreadLevel::Serialized
+        );
+        let unhinted = <FiTransport as Transport>::new(1).expect("FUNNELED constructor");
+        assert_ne!(
+            unhinted.domain.threading(),
+            Threading::Domain,
+            "sockets unhinted must not already be DOMAIN, or the trait check above has no teeth"
+        );
+        assert_eq!(
+            unhinted.provided_thread_level(crate::thread::ThreadLevel::Funneled),
+            crate::thread::ThreadLevel::Funneled
+        );
+        println!(
+            "sockets-domain: trait new_with_thread_level grant={:?}, new grant={:?}",
+            via_trait.domain.threading(),
+            unhinted.domain.threading()
+        );
     }
 
     /// FUNNELED keeps today's grant and does not upgrade when the
@@ -3436,8 +3535,14 @@ mod tests {
             return;
         }
         assert_eq!(lb.transport.domain.threading(), Threading::Safe);
+        // The ceiling allows SERIALIZED, and FUNNELED is still FUNNELED.
         assert_eq!(
-            lb.transport.provided_level,
+            lb.transport.thread_ceiling,
+            crate::thread::ThreadLevel::Serialized
+        );
+        assert_eq!(
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Funneled),
             crate::thread::ThreadLevel::Funneled
         );
         assert_eq!(

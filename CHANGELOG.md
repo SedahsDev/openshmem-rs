@@ -23,25 +23,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Libfabric thread level follows the request (#142, slice 15 of #126).**
-  `init_thread(SERIALIZED)` hints `FI_THREAD_DOMAIN` and provides
-  `SERIALIZED` when the grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`
-  (stronger; `tcp;ofi_rxm` 1.22.0 returns SAFE for a DOMAIN hint). If
-  neither is granted, the call provides `FUNNELED` and still succeeds.
-  `SINGLE` and `FUNNELED` keep today's grant. `shmem_init` stays
-  `FUNNELED`. `init_thread(MULTIPLE)` provides that SERIALIZED answer
-  when the grant allows, otherwise `FUNNELED`, never `MULTIPLE`. The
-  `progress-thread` feature still hints and requires `FI_THREAD_SAFE`
-  and still takes no crate lock. No `Cell`/`RefCell` is replaced.
-  Version macros stay 1/3.
+- **Libfabric thread level follows the request (#142, slice 15 of #126),
+  on the same provided-level path as UCX.** `init_thread(SERIALIZED)`
+  hints `FI_THREAD_DOMAIN` and provides `SERIALIZED` when the grant is
+  `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (stronger; `tcp;ofi_rxm` 1.22.0
+  returns SAFE for a DOMAIN hint with no data-progress hint). If neither
+  is granted, the call provides `FUNNELED` and still succeeds; a DOMAIN
+  hint no provider matches is retried unhinted. `SINGLE` and `FUNNELED`
+  keep today's grant. `shmem_init` stays `FUNNELED`.
+  `init_thread(MULTIPLE)` provides that SERIALIZED answer when the grant
+  allows, otherwise `FUNNELED`, never `MULTIPLE`. The `progress-thread`
+  feature still hints and requires `FI_THREAD_SAFE` and still takes no
+  crate lock. No `Cell`/`RefCell` is replaced. Both backends now
+  implement `Transport::new_with_thread_level` and
+  `provided_thread_level` (no default bodies), reduce their grant to a
+  ceiling, and share one decision, `ThreadLevel::granted`. The public
+  `ThreadLevel::provide` (the pre-transport FUNNELED floor) is removed.
+  `tests-c/init_serialized.c` now has its second thread put, quiet and
+  get, and runs on both transports. Version macros stay 1/3.
+- **UCX worker mode follows the requested thread level (#141, slice 14 of
+  #126).** `init_thread(SERIALIZED)` creates the UCX worker
+  `ThreadMode::Serialized`, wraps it in `LockedWorker`, and provides
+  SERIALIZED. `shmem_init` and `init_thread(SINGLE|FUNNELED)` keep
+  `ThreadMode::Single` and `StWorker` when `progress-thread` is off, so
+  that hot path takes no lock. `init_thread(MULTIPLE)` provides
+  SERIALIZED, not MULTIPLE. A grant of only Single is reported as
+  FUNNELED; init does not fail. The `progress-thread` feature still
+  creates a Serialized worker internally and does not raise the
+  advertised level. Quiet holds the worker mutex for the flush at
+  SERIALIZED. The default build does not switch to an `--enable-mt`
+  UCX: Serialized is granted without it; Multi is not.
+- **UCX fetching bitwise AND/OR (#135, slice 08a of #126).** `FetchAmoOp::And`
+  and `Or` on UCX call ucx-rs `Ep::amo_fand32/64` and `amo_for32/64`
+  (explicit arms, not a xor, not `ucp_atomic_op_t` from this crate).
+  `Error::FetchBitwiseUnwired` is removed. The UCX DVM test asserts the
+  pre-op return and the post-op word at np 2 and np 3.
 
 - **Fetching bitwise AMOs (#134, slice 08 of #126).** `FetchAmoOp::And`
   and `Or`. libfabric maps them to `fi_fetch_atomic` `FI_BAND` / `FI_BOR`
   (1.22.0 `tcp;ofi_rxm` accepts those on the 32/64-bit integer types;
   `FI_FLOAT` / `FI_DOUBLE` return `-FI_EOPNOTSUPP` and are not posted).
-  UCX returns `Error::FetchBitwiseUnwired` from an explicit arm until
-  slice 08a (#135) wires `amo_fand*` / `amo_for*`; that is not a xor and
-  not `Ok`. Non-ctx `shmem_TYPENAME_atomic_{and,or,xor}` and
+  UCX fetch-and/or is wired in #135. Non-ctx `shmem_TYPENAME_atomic_{and,or,xor}` and
   `fetch_{and,or,xor}` for the 7 bitwise types (v1.4 Table bitamotypes),
   42 symbols. Non-fetching ops are the post family (complete at quiet).
   No `shmem_ctx_*` (slice 20).

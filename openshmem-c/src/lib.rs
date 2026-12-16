@@ -33,15 +33,17 @@
 //!
 //! `shmem_init` provides `SHMEM_THREAD_FUNNELED` (decision D1): other
 //! threads may exist, but only the thread that called `shmem_init` or
-//! `shmem_init_thread(SHMEM_THREAD_FUNNELED|SHMEM_THREAD_SINGLE)` may
-//! call the library. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` returns
-//! 0 and provides `SHMEM_THREAD_SERIALIZED` on libfabric when the domain
-//! grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`, and
-//! `SHMEM_THREAD_FUNNELED` otherwise (including the UCX backend, until
-//! slice 14). `SHMEM_THREAD_MULTIPLE` provides that same level, never
-//! `SHMEM_THREAD_MULTIPLE`. The caller of a SERIALIZED library serializes
-//! every call. The no-ctx path does not take a lock.
+//! `shmem_init_thread(SHMEM_THREAD_SINGLE|SHMEM_THREAD_FUNNELED)` may call
+//! the library, and in the default build that path takes no lock. `shmem_init_thread(SHMEM_THREAD_SERIALIZED)`
+//! provides `SHMEM_THREAD_SERIALIZED` when the transport's grant supports
+//! it — UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
+//! `FI_THREAD_SAFE` domain (`tcp;ofi_rxm` grants SAFE) — and
+//! `SHMEM_THREAD_FUNNELED` otherwise, still returning 0. At SERIALIZED
+//! another thread may call while the first is outside the library, not
+//! concurrently. `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` returns 0 and
+//! provides that same level, never `SHMEM_THREAD_MULTIPLE`.
 //! `shmem_query_thread` reports exactly the level that was provided.
+//! The `progress-thread` feature does not raise the advertised level.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Once;
@@ -202,11 +204,12 @@ fn register_implicit_finalize() {
 ///
 /// Initializes like [`shmem_init`] and writes the level actually
 /// provided. 0 on success, including when the provided level is lower
-/// than requested. `SERIALIZED` provides `SERIALIZED` on libfabric when
-/// the domain grant is `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`, and
-/// `FUNNELED` otherwise (the UCX backend until slice 14, and a libfabric
-/// grant that is neither). `MULTIPLE` provides that same level, never
-/// `MULTIPLE`. Nonzero is a real
+/// than requested. `SINGLE` and `FUNNELED` are provided as requested.
+/// `SERIALIZED` provides `SERIALIZED` when the transport's grant supports
+/// it (UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
+/// `FI_THREAD_SAFE` domain) and `FUNNELED` otherwise. `MULTIPLE`
+/// provides that same level, never `MULTIPLE`. The `progress-thread`
+/// feature does not raise the level. Nonzero is a real
 /// init failure or a `requested`/`provided` the spec does not allow;
 /// the library is left uninitialized and `*provided` is not written.
 /// A second init is the current `AlreadyInitialized` no-op: return 0
