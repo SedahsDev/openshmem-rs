@@ -2347,7 +2347,122 @@ impl Transport for FiTransport {
         drop(peers);
         failures
     }
+
+    // Communication contexts: slice 17 of #126 implements these for
+    // libfabric (per-context endpoint, counter, posted count and dirty
+    // list on the shared domain). Until then `ctx_create` returns the
+    // named, recoverable `Error::CtxUnsupported` and no `FiCtx` value can
+    // exist, so every other method is statically unreachable: each one
+    // matches on the uninhabited type (no panic, no wildcard arm).
+
+    type Ctx = FiCtx;
+
+    fn ctx_create(
+        &self,
+        threading: crate::transport::CtxThreading,
+        peers: Arc<[crate::transport::PeerRecord]>,
+    ) -> Result<FiCtx> {
+        let _ = (threading, peers);
+        Err(Error::CtxUnsupported)
+    }
+
+    fn ctx_destroy(&self, ctx: FiCtx) -> Result<()> {
+        match ctx {}
+    }
+
+    fn ctx_put_blocking(&self, ctx: &FiCtx, _: u32, _: &[u8], _: SymAddr) -> Result<()> {
+        match *ctx {}
+    }
+
+    fn ctx_get_blocking(&self, ctx: &FiCtx, _: u32, _: &mut [u8], _: SymAddr) -> Result<()> {
+        match *ctx {}
+    }
+
+    unsafe fn ctx_put_nbi(
+        &self,
+        ctx: &FiCtx,
+        _: u32,
+        _: *const u8,
+        _: usize,
+        _: SymAddr,
+    ) -> Result<()> {
+        match *ctx {}
+    }
+
+    unsafe fn ctx_get_nbi(
+        &self,
+        ctx: &FiCtx,
+        _: u32,
+        _: *mut u8,
+        _: usize,
+        _: SymAddr,
+    ) -> Result<()> {
+        match *ctx {}
+    }
+
+    fn ctx_amo(
+        &self,
+        ctx: &FiCtx,
+        _: u32,
+        _: AmoOp,
+        _: AmoWidth,
+        _: u64,
+        _: SymAddr,
+    ) -> Result<()> {
+        match *ctx {}
+    }
+
+    fn ctx_amo_post(
+        &self,
+        ctx: &FiCtx,
+        _: u32,
+        _: AmoPostOp,
+        _: AmoWidth,
+        _: u64,
+        _: SymAddr,
+    ) -> Result<()> {
+        match *ctx {}
+    }
+
+    fn ctx_amo_fetch(
+        &self,
+        ctx: &FiCtx,
+        _: u32,
+        _: FetchAmoOp,
+        _: AmoWidth,
+        _: u64,
+        _: SymAddr,
+    ) -> Result<u64> {
+        match *ctx {}
+    }
+
+    fn ctx_amo_cswap(
+        &self,
+        ctx: &FiCtx,
+        _: u32,
+        _: AmoWidth,
+        _: u64,
+        _: u64,
+        _: SymAddr,
+    ) -> Result<u64> {
+        match *ctx {}
+    }
+
+    fn ctx_quiet(&self, ctx: &FiCtx) -> Result<()> {
+        match *ctx {}
+    }
+
+    fn ctx_fence(&self, ctx: &FiCtx) -> Result<()> {
+        match *ctx {}
+    }
 }
+
+/// libfabric's communication-context resources: none yet. Uninhabited
+/// until slice 17 of #126 gives it a per-context endpoint, counter, and
+/// dirty list; [`Transport::ctx_create`] returns
+/// [`Error::CtxUnsupported`] instead.
+#[derive(Debug)]
+pub enum FiCtx {}
 
 /// A posted non-blocking put handle: the correlation context and the
 /// owned source buffer.
@@ -3812,5 +3927,25 @@ mod tests {
             landed.is_some(),
             "the progress thread did not land the write within {AUTO_SELF_TEST_BUDGET:?}"
         );
+    }
+
+    /// Communication contexts are slice 17's: until then `ctx_create`
+    /// returns the named, recoverable `Error::CtxUnsupported` (not a
+    /// panic, not `Usage`), and the default context keeps working.
+    #[test]
+    fn ctx_create_is_unsupported_and_recoverable_until_slice_17() {
+        let lb = loopback(64 * 1024);
+        for threading in [
+            crate::transport::CtxThreading::Single,
+            crate::transport::CtxThreading::Serialized,
+        ] {
+            let error = lb
+                .transport
+                .ctx_create(threading, Arc::from(Vec::new()))
+                .expect_err("libfabric has no contexts yet");
+            assert_eq!(error, Error::CtxUnsupported);
+            assert!(!error.is_communication_failure());
+        }
+        lb.transport.quiet(&[&lb.peer]).expect("default quiet");
     }
 }

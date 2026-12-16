@@ -1,0 +1,1109 @@
+//! OpenSHMEM 1.4 communication contexts: options, handles, and the
+//! registry of non-default contexts (§shmem_ctx_create,
+//! §shmem_ctx_destroy; slice 16 of #126).
+//!
+//! ## The default context is not in here
+//!
+//! The default context is the process transport, peer table, and nbi
+//! count the hot snapshot already publishes ([`crate::init`]). A
+//! [`CtxHandle::DEFAULT`] passed to a context entry point routes to the
+//! no-ctx function (`crate::rma::putmem`, `quiet`, ...). The no-ctx entry
+//! points themselves do not load this module's registry, do not load the
+//! thread level, and take no lock (decision D1).
+//!
+//! ## Non-default contexts
+//!
+//! A context is a transport `Ctx` (UCX: its own worker on the process
+//! `ucp_context`, endpoints to each peer's default worker created on
+//! first touch; libfabric: `Error::CtxUnsupported` until slice 17), plus
+//! the options it was created with and its creator thread. The objects
+//! live in a fixed table of [`MAX_CONTEXTS`] slots. A handle is a slot
+//! index plus a generation, so a handle kept past its `ctx_destroy`
+//! (or past `finalize`) fails with [`Error::Usage`] instead of reaching
+//! a reused slot.
+//!
+//! - Create and destroy take the lifecycle `STATE` mutex only to claim
+//!   or release a slot. `ctx_destroy` releases the mutex before its
+//!   implicit quiet waits.
+//! - A data-plane call on a context is one `Acquire` load of its slot,
+//!   a generation compare, and (for a context whose worker is
+//!   single-threaded) a creator-thread compare. No lock.
+//! - `finalize` destroys every context still in the table, PRIVATE
+//!   leftovers included (§shmem_finalize makes those UB; they are
+//!   destroyed anyway so finalize leaks no worker).
+//!
+//! ## Options → thread mode
+//!
+//! | options | library level | worker |
+//! |---|---|---|
+//! | `PRIVATE` (with or without `SERIALIZED`) | any | Single, creator thread only |
+//! | `SERIALIZED` | any | Serialized |
+//! | none (shareable) | SINGLE / FUNNELED | Single (the init thread is the only caller) |
+//! | none (shareable) | SERIALIZED | Serialized |
+//!
+//! MULTIPLE is not provided by any init in this build, so no row maps to
+//! a Multi worker yet (slice 25). `NOSTORE` is recorded and changes
+//! nothing: neither transport puts a CPU store fence inside quiet or
+//! fence, so there is nothing for it to relax. An unknown option bit is
+//! a recoverable [`Error::Usage`]: a future spec bit must not be
+//! silently ignored.
+//!
+//! ## Soundness of the table
+//!
+//! The slots are `AtomicPtr`s, which are `Sync` whatever the transport
+//! `Ctx` inside is (UCX's is `!Send + !Sync`: a `OnceCell` endpoint table
+//! and, for Single contexts, a master-thread-only worker). The
+//! dereference is sound under the same consumer-boundary contract
+//! `ShmemState` asserts, made checkable where it can be:
+//!
+//! - a context with a Single worker is entered only from its creator
+//!   thread. [`with_ctx`] compares the calling thread with the
+//!   creator and returns [`Error::Usage`] otherwise, so safe Rust on
+//!   another thread cannot reach that worker;
+//! - a Serialized context may be entered from any thread, never two at
+//!   once (`SHMEM_CTX_SERIALIZED` and `SHMEM_THREAD_SERIALIZED` are the
+//!   program's promise of exactly that);
+//! - destroying a context while another thread is still inside a call
+//!   on it is the program's error (§shmem_ctx_destroy: "It is the user's
+//!   responsibility to ensure that the context is not used after it has
+//!   been destroyed"). Destroy frees the object; it is not leaked.
+//!
+//! The slice-13 placeholders in `src/thread.rs` (`CtxRegistry`, the
+//! default-only record `ShmemState::contexts` still holds, and the public
+//! `thread::ctx_create` that returns `Usage`) are left as they are: that
+//! file belongs to the thread-level rework (#169). They are removed once
+//! it lands; nothing here calls them.
+
+// The entry points are crate-internal until slice 18 adds the C shim;
+// in a non-test build only `finalize`'s teardown reaches this module, and
+// on libfabric no context can be created until slice 17 (its tests are
+// UCX-only).
+#![cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+use crate::error::{Error, Result};
+use crate::thread::ThreadLevel;
+use crate::transport::{Backend, CtxThreading, PeerRecord, TeardownFailure, Transport};
+
+/// `SHMEM_CTX_SERIALIZED` (`include/shmem.h`).
+pub(crate) const CTX_SERIALIZED: i64 = 1;
+/// `SHMEM_CTX_PRIVATE`.
+pub(crate) const CTX_PRIVATE: i64 = 2;
+/// `SHMEM_CTX_NOSTORE`.
+pub(crate) const CTX_NOSTORE: i64 = 4;
+const KNOWN_OPTIONS: i64 = CTX_SERIALIZED | CTX_PRIVATE | CTX_NOSTORE;
+
+/// How many non-default contexts may be live at once.
+///
+/// A create past it fails recoverably (§shmem_ctx_create: the call may be
+/// retried "after additional resources become available"). Each UCX
+/// context is a worker, which costs far more than a slot.
+pub(crate) const MAX_CONTEXTS: usize = 256;
+
+/// A communication-context handle: a slot index and a generation.
+///
+/// Index 0, generation 1 is the default context. A non-default handle
+/// names one `ctx_create` result; after `ctx_destroy` (or `finalize`)
+/// every entry point refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CtxHandle {
+    index: u32,
+    generation: u32,
+}
+
+impl CtxHandle {
+    /// The default context (`SHMEM_CTX_DEFAULT`).
+    pub const DEFAULT: Self = Self {
+        index: 0,
+        generation: 1,
+    };
+
+    /// Whether this is [`Self::DEFAULT`].
+    #[inline]
+    pub fn is_default(self) -> bool {
+        self == Self::DEFAULT
+    }
+}
+
+/// Parsed `shmem_ctx_create` options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CtxOptions(i64);
+
+impl CtxOptions {
+    /// Accept a bitwise OR of the three spec options; reject anything
+    /// else, recoverably.
+    pub(crate) fn parse(raw: i64) -> Result<Self> {
+        if raw & !KNOWN_OPTIONS != 0 {
+            return Err(Error::Usage(
+                "shmem_ctx_create: unknown option bits (known: SHMEM_CTX_SERIALIZED, \
+                 SHMEM_CTX_PRIVATE, SHMEM_CTX_NOSTORE); no context was created",
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    pub(crate) fn private(self) -> bool {
+        self.0 & CTX_PRIVATE != 0
+    }
+
+    pub(crate) fn serialized(self) -> bool {
+        self.0 & CTX_SERIALIZED != 0
+    }
+
+    /// Recorded only (see the module docs).
+    pub(crate) fn nostore(self) -> bool {
+        self.0 & CTX_NOSTORE != 0
+    }
+
+    /// The worker mode for these options at the provided `level`.
+    ///
+    /// PRIVATE wins over SERIALIZED (the stricter contract). A shareable
+    /// context follows the level: FUNNELED (and SINGLE) mean only the
+    /// init thread calls, so a lock-free worker is enough; SERIALIZED
+    /// means any thread, never two at once. MULTIPLE is never provided
+    /// here; if it were, Serialized is the honest mode until slice 25.
+    pub(crate) fn threading(self, level: ThreadLevel) -> CtxThreading {
+        if self.private() {
+            CtxThreading::Single
+        } else if self.serialized() {
+            CtxThreading::Serialized
+        } else {
+            match level {
+                ThreadLevel::Single | ThreadLevel::Funneled => CtxThreading::Single,
+                ThreadLevel::Serialized | ThreadLevel::Multiple => CtxThreading::Serialized,
+            }
+        }
+    }
+}
+
+/// One live non-default context.
+pub(crate) struct CtxObject {
+    generation: u32,
+    options: CtxOptions,
+    threading: CtxThreading,
+    creator: std::thread::ThreadId,
+    resources: <Backend as Transport>::Ctx,
+}
+
+impl CtxObject {
+    /// The transport resources the data-plane entry points pass down.
+    #[inline]
+    pub(crate) fn resources(&self) -> &<Backend as Transport>::Ctx {
+        &self.resources
+    }
+
+    /// The options this context was created with.
+    pub(crate) fn options(&self) -> CtxOptions {
+        self.options
+    }
+}
+
+/// Slot `i` holds the `Box::into_raw` of context `i`, or null. Slot 0 is
+/// the default context's index and is never filled.
+static SLOTS: [AtomicPtr<CtxObject>; MAX_CONTEXTS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_CONTEXTS];
+
+/// The next generation to hand out. Process-wide, so a handle from
+/// before a finalize/init cycle cannot match a context of the next one.
+/// Written only under the lifecycle mutex (load then store: `amo_guard`
+/// forbids an atomic RMW outside its allowlist, and the mutex already
+/// serializes writers).
+static NEXT_GENERATION: AtomicU32 = AtomicU32::new(2);
+
+fn next_generation() -> u32 {
+    let generation = NEXT_GENERATION.load(Ordering::Relaxed);
+    // 0 is never used and 1 is the default's; skip both on wrap.
+    let next = match generation.wrapping_add(1) {
+        0 | 1 => 2,
+        next => next,
+    };
+    NEXT_GENERATION.store(next, Ordering::Relaxed);
+    generation
+}
+
+thread_local! {
+    /// This thread's id, read once (the creator compare runs on every
+    /// call on a Single context; `std::thread::current()` clones an
+    /// `Arc`).
+    static THIS_THREAD: std::thread::ThreadId = std::thread::current().id();
+}
+
+fn this_thread() -> std::thread::ThreadId {
+    THIS_THREAD.with(|id| *id)
+}
+
+/// The per-init half of the registry: what `ctx_create` needs that the
+/// hot snapshot does not carry. Lives in `ShmemState`.
+pub(crate) struct CtxRegistry {
+    /// Every peer's bootstrap records, indexed by PE, shared by every
+    /// context this init creates (each connects lazily from them).
+    directory: Arc<[PeerRecord]>,
+}
+
+impl CtxRegistry {
+    pub(crate) fn new(directory: Vec<PeerRecord>) -> Self {
+        Self {
+            directory: directory.into(),
+        }
+    }
+
+    /// Destroy every context still in the table (finalize). Called with
+    /// the lifecycle mutex held, after the completion barrier and before
+    /// the default endpoints close: each destroy's implicit quiet needs
+    /// the peers' default workers, which still progress until the
+    /// teardown fence.
+    ///
+    /// A context created by another thread is destroyed on this one. For
+    /// a PRIVATE context that is the case §shmem_finalize leaves
+    /// undefined; it is done anyway so no worker outlives finalize. No
+    /// other thread may be inside the library during finalize.
+    pub(crate) fn destroy_all(&self, transport: &Backend) -> Vec<TeardownFailure> {
+        let mut failures = Vec::new();
+        for slot in SLOTS.iter().skip(1) {
+            let ptr = slot.load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            slot.store(std::ptr::null_mut(), Ordering::Release);
+            // SAFETY: a non-null slot holds the `Box::into_raw` pointer
+            // `ctx_create` stored, and only the lifecycle-mutex holder
+            // (this caller) takes it out; it was just cleared, so this is
+            // its one owner.
+            let object = unsafe { Box::from_raw(ptr) };
+            if let Err(error) = transport.ctx_destroy(object.resources) {
+                failures.push(TeardownFailure::after_exit_window(
+                    error.clone(),
+                    format!("openshmem: context destroy failed at finalize: {error}\n"),
+                ));
+            }
+        }
+        failures
+    }
+}
+
+/// Run `operation` on the live context `handle` names.
+///
+/// [`Error::Usage`] for the default handle (the callers route it to the
+/// no-ctx path first), an out-of-range index, a destroyed or stale
+/// handle, and a single-threaded context entered from a thread other
+/// than its creator.
+#[inline]
+pub(crate) fn with_ctx<T>(
+    handle: CtxHandle,
+    operation: impl FnOnce(&CtxObject) -> Result<T>,
+) -> Result<T> {
+    let object = live(handle)?;
+    operation(object)
+}
+
+/// Resolve `handle` to its live object (see [`with_ctx`]).
+fn live<'a>(handle: CtxHandle) -> Result<&'a CtxObject> {
+    if handle.is_default() {
+        return Err(Error::Internal(
+            "the default context has no registry object",
+        ));
+    }
+    let slot = SLOTS
+        .get(handle.index as usize)
+        .filter(|_| handle.index != 0)
+        .ok_or(Error::Usage("invalid communication-context handle"))?;
+    let ptr = slot.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return Err(Error::Usage(
+            "the communication context was destroyed (or never created)",
+        ));
+    }
+    // SAFETY: a non-null slot holds a `Box::into_raw` pointer that stays
+    // valid until `ctx_destroy` or `finalize` clears the slot and frees
+    // it. The Acquire load pairs with the Release store that published
+    // the fully built object. Freeing it while this reference is in use
+    // requires another thread to destroy the context during this call,
+    // which the program must not do (module docs, "Soundness").
+    let object = unsafe { &*ptr };
+    if object.generation != handle.generation {
+        return Err(Error::Usage(
+            "the communication context was destroyed (stale handle)",
+        ));
+    }
+    if object.threading == CtxThreading::Single && object.creator != this_thread() {
+        return Err(Error::Usage(
+            "this communication context may be used only by the thread that created it",
+        ));
+    }
+    Ok(object)
+}
+
+/// Create a communication context (§shmem_ctx_create).
+///
+/// The worker mode comes from `options` and the level init already
+/// provided ([`CtxOptions::threading`]). The level is read here, at
+/// create time; the no-ctx path never reads it.
+///
+/// # Errors
+///
+/// Every error is recoverable: nothing was created, the default context
+/// is untouched, and the call may be retried. [`Error::Usage`] for
+/// unknown option bits or a full table; [`Error::NotInitialized`]; a
+/// transport error if the context's worker cannot be created;
+/// [`Error::CtxUnsupported`] on a backend without contexts (libfabric
+/// until slice 17). Slice 18's C shim maps every one of them to a
+/// nonzero `shmem_ctx_create` return and must not take the fatal path.
+pub(crate) fn ctx_create(options: i64) -> Result<CtxHandle> {
+    let options = CtxOptions::parse(options)?;
+    if !crate::init::is_initialized() {
+        return Err(Error::NotInitialized);
+    }
+    let level = crate::thread::load_provided()?;
+    let threading = options.threading(level);
+    crate::init::with_state_mut(|state| {
+        let index = (1..MAX_CONTEXTS)
+            .find(|&index| SLOTS[index].load(Ordering::Acquire).is_null())
+            .ok_or(Error::Usage(
+                "shmem_ctx_create: every communication-context slot is in use",
+            ))?;
+        let resources = state
+            .transport
+            .ctx_create(threading, Arc::clone(&state.user_contexts.directory))?;
+        let generation = next_generation();
+        let object = Box::new(CtxObject {
+            generation,
+            options,
+            threading,
+            creator: this_thread(),
+            resources,
+        });
+        SLOTS[index].store(Box::into_raw(object), Ordering::Release);
+        Ok(CtxHandle {
+            index: index as u32,
+            generation,
+        })
+    })
+}
+
+/// Destroy a communication context (§shmem_ctx_destroy): take it out of
+/// the table, then an implicit quiet on it, then release its resources.
+///
+/// The lifecycle mutex is held only to take the slot; the quiet and the
+/// teardown run without it.
+///
+/// # Errors
+///
+/// [`Error::Usage`] for [`CtxHandle::DEFAULT`] ("It is invalid to pass
+/// `SHMEM_CTX_DEFAULT` to this routine"), a destroyed or stale handle,
+/// and a single-threaded context (PRIVATE, or shareable at FUNNELED)
+/// destroyed from a thread other than its creator ("A context with the
+/// `SHMEM_CTX_PRIVATE` option enabled must be destroyed by the thread
+/// that created it"). Nothing is changed on those paths. A failed quiet
+/// or close is returned after the context's resources were released.
+pub(crate) fn ctx_destroy(handle: CtxHandle) -> Result<()> {
+    if handle.is_default() {
+        return Err(Error::Usage(
+            "shmem_ctx_destroy: SHMEM_CTX_DEFAULT cannot be destroyed",
+        ));
+    }
+    let (object, transport) = crate::init::with_state_mut(|state| {
+        // The same checks every data-plane entry runs, under the mutex
+        // so two destroys of one handle cannot both take it.
+        live(handle)?;
+        let slot = &SLOTS[handle.index as usize];
+        let ptr = slot.load(Ordering::Acquire);
+        slot.store(std::ptr::null_mut(), Ordering::Release);
+        // SAFETY: `live` saw this slot non-null with this handle's
+        // generation, the mutex is held, and the slot was just cleared:
+        // this is the pointer's one owner.
+        let object = unsafe { Box::from_raw(ptr) };
+        #[allow(clippy::arc_with_non_send_sync)]
+        Ok((object, Arc::clone(&state.transport)))
+    })?;
+    // Mutex released: the implicit quiet may wait on peers.
+    transport.ctx_destroy(object.resources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_map_to_the_worker_mode_table() {
+        use CtxThreading::{Serialized, Single};
+        use ThreadLevel::{Funneled, Multiple, Serialized as LevelSer, Single as LevelSingle};
+        let cases = [
+            // (options, level, expected)
+            (0, LevelSingle, Single),
+            (0, Funneled, Single),
+            (0, LevelSer, Serialized),
+            (0, Multiple, Serialized),
+            (CTX_SERIALIZED, Funneled, Serialized),
+            (CTX_SERIALIZED, LevelSer, Serialized),
+            (CTX_PRIVATE, Funneled, Single),
+            (CTX_PRIVATE, LevelSer, Single),
+            (CTX_PRIVATE | CTX_SERIALIZED, LevelSer, Single),
+            (CTX_NOSTORE, Funneled, Single),
+            (CTX_NOSTORE, LevelSer, Serialized),
+            (CTX_NOSTORE | CTX_SERIALIZED, Funneled, Serialized),
+        ];
+        for (raw, level, expected) in cases {
+            let options = CtxOptions::parse(raw).expect("known bits");
+            assert_eq!(
+                options.threading(level),
+                expected,
+                "options {raw:#x} at {level:?}"
+            );
+            assert_eq!(options.nostore(), raw & CTX_NOSTORE != 0);
+        }
+    }
+
+    #[test]
+    fn unknown_option_bits_are_recoverable_usage_errors() {
+        for raw in [8, 16, 0x100, -1, i64::MIN, KNOWN_OPTIONS | 8] {
+            let error = CtxOptions::parse(raw).unwrap_err();
+            assert!(matches!(error, Error::Usage(_)), "{raw:#x}: {error:?}");
+            assert!(!error.is_communication_failure());
+            // ctx_create rejects them before touching the library.
+            assert!(matches!(ctx_create(raw), Err(Error::Usage(_))));
+        }
+        assert!(!crate::init::is_initialized());
+    }
+
+    #[test]
+    fn ctx_create_before_init_is_recoverable() {
+        for raw in [0, CTX_SERIALIZED, CTX_PRIVATE, CTX_NOSTORE, KNOWN_OPTIONS] {
+            assert!(matches!(ctx_create(raw), Err(Error::NotInitialized)));
+        }
+        assert!(!crate::init::is_initialized());
+    }
+
+    #[test]
+    fn default_handle_is_rejected_by_destroy_and_has_no_object() {
+        assert!(CtxHandle::DEFAULT.is_default());
+        assert!(matches!(
+            ctx_destroy(CtxHandle::DEFAULT),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            with_ctx(CtxHandle::DEFAULT, |_| Ok(())),
+            Err(Error::Internal(_))
+        ));
+        // Slot 0 with a non-default generation, out-of-range and empty
+        // slots are all refused without a dereference.
+        for handle in [
+            CtxHandle {
+                index: 0,
+                generation: 7,
+            },
+            CtxHandle {
+                index: MAX_CONTEXTS as u32,
+                generation: 2,
+            },
+            CtxHandle {
+                index: 1,
+                generation: 2,
+            },
+        ] {
+            assert!(matches!(with_ctx(handle, |_| Ok(())), Err(Error::Usage(_))));
+        }
+    }
+
+    #[test]
+    fn generations_skip_zero_and_the_default() {
+        NEXT_GENERATION.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(next_generation(), u32::MAX);
+        assert_eq!(next_generation(), 2);
+        assert!(next_generation() >= 3);
+    }
+
+    // ── DVM tests (UCX). Run ONE per prterun invocation, by full name. ──
+    #[cfg(feature = "ucx")]
+    mod dvm {
+        use super::*;
+
+        /// How long the stalled PE makes no library call.
+        const STALL: std::time::Duration = std::time::Duration::from_secs(3);
+        /// What a quiet that did NOT wait for the stalled PE must beat.
+        const FAST: std::time::Duration = std::time::Duration::from_secs(1);
+        /// How long the stalled PE keeps progressing after the barrier, so
+        /// the others can complete their default-context barrier signals
+        /// to it before it stalls.
+        const PROGRESS_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+        /// The scoping tests discriminate only where an outstanding put needs
+        /// the TARGET's progress to complete: UCX `tcp` (AM-emulated RMA,
+        /// flush waits for the target's acknowledgement). On shared memory a
+        /// put lands in-call and nothing stays outstanding, so the tests
+        /// would prove nothing there. Refuse instead of passing vacuously.
+        fn require_tcp_self() {
+            let tls = std::env::var("UCX_TLS").unwrap_or_default();
+            let only_tcp_self = !tls.is_empty()
+                && tls
+                    .split(',')
+                    .all(|item| matches!(item.trim(), "tcp" | "self"));
+            assert!(
+                only_tcp_self && tls.contains("tcp"),
+                "this test needs UCX_TLS=tcp,self (prterun -x UCX_TLS); saw {tls:?}"
+            );
+        }
+
+        fn heap_offset(ptr: crate::symheap::SymPtr) -> usize {
+            crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
+                .expect("heap offset")
+        }
+
+        fn local_u64(ptr: crate::symheap::SymPtr, index: usize) -> u64 {
+            let local = crate::symheap::malloc_local_ptr(ptr).expect("local pointer") as *const u64;
+            // SAFETY: `ptr` is a live symmetric allocation of at least
+            // `index + 1` words; volatile because peers write it remotely.
+            unsafe { std::ptr::read_volatile(local.add(index)) }
+        }
+
+        fn zero_words(ptr: crate::symheap::SymPtr, words: usize) {
+            let local = crate::symheap::malloc_local_ptr(ptr).expect("local pointer") as *mut u64;
+            for index in 0..words {
+                // SAFETY: as `local_u64`; no peer writes before the barrier
+                // that follows the zeroing.
+                unsafe { std::ptr::write_volatile(local.add(index), 0) };
+            }
+        }
+
+        /// Acceptance (#143): two contexts, a put on A, quiet on A, and B's
+        /// outstanding put is not waited on.
+        ///
+        /// UCX_TLS=tcp,self, np >= 2. PE0 creates A and B and connects both
+        /// first (warm-up puts plus quiets while every peer progresses in a
+        /// barrier). After the barrier the last PE (the stalled target)
+        /// makes no library call for [`STALL`], so its default worker does
+        /// not progress and nothing PE0 sends it can complete. PE0 posts an
+        /// nbi put to the stalled PE on B, a put to itself on A (a context
+        /// endpoint to PE0's own default worker, which completes only
+        /// because a context wait also progresses the default worker), and
+        /// times `quiet(A)`.
+        ///
+        /// Asserts:
+        /// - `quiet(A)` returns in under [`FAST`], and A's value is in PE0's
+        ///   heap after it;
+        /// - then `quiet(B)` takes at least [`FAST`] (without the
+        ///   `progress-thread` feature, whose thread progresses the stalled
+        ///   PE's default worker): B's put really was outstanding while
+        ///   `quiet(A)` ran. This is what makes the first assertion able to
+        ///   fail: a quiet that flushed every context's worker would wait out
+        ///   the stall (mutation-checked in the PR).
+        /// - the stalled PE sees B's value after the final barrier.
+        ///
+        /// Does not assert anything about libfabric (slice 17).
+        #[test]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self"]
+        fn dvm_ctx_quiet_does_not_wait_on_another_context() {
+            require_tcp_self();
+            crate::init::init().expect("init");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            assert!(n >= 2, "needs at least 2 PEs (saw {n})");
+            let stalled = n - 1;
+            let slots = crate::symheap::malloc(32).expect("symmetric words");
+            zero_words(slots, 4);
+            let base = heap_offset(slots);
+            let value_a: u64 = 0xA0A0_A0A0_0000_0001;
+            let value_b: u64 = 0xB0B0_B0B0_0000_0002;
+            crate::barrier::barrier_all().expect("barrier 0");
+
+            if me == 0 {
+                let a = ctx_create(0).expect("context A");
+                let b = ctx_create(0).expect("context B");
+                // Warm-up: connect both contexts while every peer is in the
+                // barrier below (progressing), so the timed section measures
+                // completion only, not wireup.
+                crate::rma::ctx_putmem(b, stalled, &1_u64.to_ne_bytes(), base + 16)
+                    .expect("warm B");
+                crate::rma::ctx_quiet(b).expect("warm quiet B");
+                crate::rma::ctx_putmem(a, 0, &1_u64.to_ne_bytes(), base + 24).expect("warm A");
+                crate::rma::ctx_quiet(a).expect("warm quiet A");
+                crate::barrier::barrier_all().expect("barrier 1");
+                // Let the stalled PE leave the barrier and stop progressing.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let source_b = value_b.to_ne_bytes();
+                // SAFETY: `source_b` lives until `quiet(B)` below.
+                unsafe { crate::rma::ctx_putmem_nbi(b, stalled, source_b.as_ptr(), 8, base + 8) }
+                    .expect("B's put to the stalled PE");
+                crate::rma::ctx_putmem(a, 0, &value_a.to_ne_bytes(), base).expect("A's put");
+                let started = std::time::Instant::now();
+                crate::rma::ctx_quiet(a).expect("quiet A");
+                let quiet_a = started.elapsed();
+                assert_eq!(local_u64(slots, 0), value_a, "A's put after quiet(A)");
+                let started = std::time::Instant::now();
+                crate::rma::ctx_quiet(b).expect("quiet B");
+                let quiet_b = started.elapsed();
+                eprintln!("ctx quiet scope: quiet(A) {quiet_a:?}, then quiet(B) {quiet_b:?}");
+                assert!(
+                    quiet_a < FAST,
+                    "quiet(A) took {quiet_a:?}: it waited on context B's put to the stalled PE"
+                );
+                #[cfg(not(feature = "progress-thread"))]
+                assert!(
+                    quiet_b >= FAST,
+                    "quiet(B) took only {quiet_b:?}: B's put was not outstanding, so this \
+                 run did not discriminate (is UCX_TLS tcp-only?)"
+                );
+                ctx_destroy(a).expect("destroy A");
+                ctx_destroy(b).expect("destroy B");
+                crate::barrier::barrier_all().expect("barrier 2");
+            } else if me == stalled {
+                crate::barrier::barrier_all().expect("barrier 1");
+                // No library call: this PE's default worker does not progress.
+                std::thread::sleep(STALL);
+                crate::barrier::barrier_all().expect("barrier 2");
+                assert_eq!(
+                    local_u64(slots, 1),
+                    value_b,
+                    "B's put landed after its quiet"
+                );
+            } else {
+                crate::barrier::barrier_all().expect("barrier 1");
+                crate::barrier::barrier_all().expect("barrier 2");
+            }
+            crate::init::finalize().expect("finalize");
+        }
+
+        /// Acceptance (#143): quiet on the default context does not flush a
+        /// non-default context's worker, and `shmem_barrier` (the active-set
+        /// barrier, which opens with the default `quiet`) does not either.
+        ///
+        /// UCX_TLS=tcp,self, np >= 2 (np >= 3 gives the active-set barrier a
+        /// second member). Same stall as above: PE0 posts an nbi put on
+        /// context B to the stalled last PE, then times `rma::quiet()` and
+        /// `barrier(0, 0, n - 1)` (every PE but the stalled one), then
+        /// `quiet(B)`. Asserts both default-context calls return in under
+        /// [`FAST`] and, without `progress-thread`, that `quiet(B)` then
+        /// takes at least [`FAST`] (B's put was outstanding throughout). A
+        /// default quiet that also flushed the contexts would wait out the
+        /// stall.
+        ///
+        /// Every PE first completes its own default-context traffic to the
+        /// stalled PE (the barrier's arrival signals) inside a
+        /// [`PROGRESS_WINDOW`] during which the stalled PE still
+        /// progresses: without that the default quiet would wait out the
+        /// stall on the default context's own signal, which is correct
+        /// behaviour and would make the test fail for the wrong reason.
+        ///
+        /// `barrier_all` is not timed here (the stalled PE is a member); it
+        /// calls the same `rma::quiet` that is.
+        #[test]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self"]
+        fn dvm_default_quiet_and_barrier_do_not_flush_a_context() {
+            require_tcp_self();
+            crate::init::init().expect("init");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            assert!(n >= 2, "needs at least 2 PEs (saw {n})");
+            let stalled = n - 1;
+            let slots = crate::symheap::malloc(32).expect("symmetric words");
+            zero_words(slots, 4);
+            let base = heap_offset(slots);
+            let value_b: u64 = 0xB0B0_B0B0_0000_0003;
+            crate::barrier::barrier_all().expect("barrier 0");
+
+            if me == 0 {
+                let b = ctx_create(0).expect("context B");
+                crate::rma::ctx_putmem(b, stalled, &1_u64.to_ne_bytes(), base + 16)
+                    .expect("warm B");
+                crate::rma::ctx_quiet(b).expect("warm quiet B");
+                crate::barrier::barrier_all().expect("barrier 1");
+                // The barrier leaves this PE's last arrival signal to the
+                // stalled PE unacknowledged on the DEFAULT context. Complete
+                // it while the stalled PE still progresses (its
+                // `PROGRESS_WINDOW`), so the timed default quiet below has
+                // nothing of its own outstanding there; then wait the
+                // window out.
+                crate::rma::quiet().expect("drain the barrier's signals");
+                std::thread::sleep(2 * PROGRESS_WINDOW);
+                let source_b = value_b.to_ne_bytes();
+                // SAFETY: `source_b` lives until `quiet(B)` below.
+                unsafe { crate::rma::ctx_putmem_nbi(b, stalled, source_b.as_ptr(), 8, base + 8) }
+                    .expect("B's put to the stalled PE");
+                let started = std::time::Instant::now();
+                crate::rma::quiet().expect("default quiet");
+                let default_quiet = started.elapsed();
+                let started = std::time::Instant::now();
+                crate::barrier::barrier(0, 0, n - 1).expect("active-set barrier");
+                let active_barrier = started.elapsed();
+                let started = std::time::Instant::now();
+                crate::rma::ctx_quiet(b).expect("quiet B");
+                let quiet_b = started.elapsed();
+                eprintln!(
+                    "default scope: quiet() {default_quiet:?}, barrier(0..{}) {active_barrier:?}, \
+                 then quiet(B) {quiet_b:?}",
+                    n - 1
+                );
+                assert!(
+                    default_quiet < FAST,
+                    "the default quiet took {default_quiet:?}: it waited on context B"
+                );
+                assert!(
+                    active_barrier < FAST,
+                    "the active-set barrier took {active_barrier:?}: its quiet waited on context B"
+                );
+                #[cfg(not(feature = "progress-thread"))]
+                assert!(
+                    quiet_b >= FAST,
+                    "quiet(B) took only {quiet_b:?}: B's put was not outstanding, so this \
+                 run did not discriminate (is UCX_TLS tcp-only?)"
+                );
+                ctx_destroy(b).expect("destroy B");
+                crate::barrier::barrier_all().expect("barrier 2");
+            } else if me == stalled {
+                crate::barrier::barrier_all().expect("barrier 1");
+                // Progress for the window (the other PEs drain their
+                // barrier signals to this PE), then stall. Progress only:
+                // a quiet here would send this PE's own flush traffic, and
+                // the replies would sit on the other PEs' default
+                // endpoints to this one through the stall.
+                let window_end = std::time::Instant::now() + PROGRESS_WINDOW;
+                crate::sync::progress_until(|| std::time::Instant::now() >= window_end)
+                    .expect("progress window");
+                std::thread::sleep(STALL);
+                crate::barrier::barrier_all().expect("barrier 2");
+                assert_eq!(
+                    local_u64(slots, 1),
+                    value_b,
+                    "B's put landed after its quiet"
+                );
+            } else {
+                crate::barrier::barrier_all().expect("barrier 1");
+                crate::rma::quiet().expect("drain the barrier's signals");
+                crate::barrier::barrier(0, 0, n - 1).expect("active-set barrier");
+                crate::barrier::barrier_all().expect("barrier 2");
+            }
+            crate::init::finalize().expect("finalize");
+        }
+
+        fn uses_st_worker(handle: CtxHandle) -> bool {
+            with_ctx(handle, |object| Ok(object.resources().uses_st_worker()))
+                .expect("live context")
+        }
+
+        /// Acceptance (#143): create/destroy rules and the data plane at
+        /// `shmem_init`'s level (FUNNELED). UCX (any `UCX_TLS`), np >= 1.
+        ///
+        /// - an unknown option bit returns `Err(Usage)` and `my_pe` still
+        ///   works; destroying the default context is `Err(Usage)`;
+        /// - the worker mode follows the options table (shareable, PRIVATE,
+        ///   PRIVATE|SERIALIZED, NOSTORE: `StWorker`; SERIALIZED: locked);
+        /// - a PRIVATE context used or destroyed from another thread is
+        ///   refused (and stays usable); destroyed from its creator, it is
+        ///   gone, and a second destroy of the stale handle is refused;
+        /// - put, get, nbi put/get, strict, posted and fetching AMOs and
+        ///   cswap on a context reach every PE with the right values;
+        /// - two contexts are left alive and `finalize` destroys them (every
+        ///   slot empty afterwards).
+        #[test]
+        #[ignore = "requires a PMIx DVM"]
+        fn dvm_ctx_create_destroy_and_data_plane() {
+            crate::init::init().expect("init");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+
+            for raw in [8_i64, 0x100, KNOWN_OPTIONS | 16, -1] {
+                assert!(
+                    matches!(ctx_create(raw), Err(Error::Usage(_))),
+                    "unknown option bits {raw:#x}"
+                );
+                assert_eq!(
+                    crate::init::my_pe().expect("my_pe after a failed create") as usize,
+                    me
+                );
+            }
+            assert!(matches!(
+                ctx_destroy(CtxHandle::DEFAULT),
+                Err(Error::Usage(_))
+            ));
+
+            let shareable = ctx_create(0).expect("shareable");
+            let serialized = ctx_create(CTX_SERIALIZED).expect("serialized");
+            let private = ctx_create(CTX_PRIVATE).expect("private");
+            let both = ctx_create(CTX_PRIVATE | CTX_SERIALIZED).expect("private|serialized");
+            let nostore = ctx_create(CTX_NOSTORE).expect("nostore");
+            assert!(!shareable.is_default());
+            assert!(uses_st_worker(shareable), "shareable at FUNNELED: StWorker");
+            assert!(!uses_st_worker(serialized), "SERIALIZED: locked worker");
+            assert!(uses_st_worker(private), "PRIVATE: StWorker");
+            assert!(uses_st_worker(both), "PRIVATE wins over SERIALIZED");
+            assert!(uses_st_worker(nostore), "NOSTORE does not change the mode");
+            assert!(
+                with_ctx(nostore, |object| Ok(object.options().nostore())).expect("nostore ctx")
+            );
+
+            // Another thread may neither use nor destroy a PRIVATE context.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert!(matches!(
+                            crate::rma::ctx_quiet(private),
+                            Err(Error::Usage(_))
+                        ));
+                        assert!(matches!(ctx_destroy(private), Err(Error::Usage(_))));
+                    })
+                    .join()
+                    .expect("other thread");
+            });
+            crate::rma::ctx_quiet(private).expect("still usable by its creator");
+            ctx_destroy(private).expect("destroy PRIVATE from its creator");
+            assert!(matches!(ctx_destroy(private), Err(Error::Usage(_))));
+            assert!(matches!(
+                crate::rma::ctx_quiet(private),
+                Err(Error::Usage(_))
+            ));
+            ctx_destroy(both).expect("destroy PRIVATE|SERIALIZED");
+
+            // Data plane: word `me` of every PE's `slots` gets this PE's
+            // tag through each context; `counter` collects AMOs.
+            let slots = crate::symheap::malloc(8 * n).expect("slots");
+            let counter = crate::symheap::malloc(16).expect("counter");
+            let swap_word = crate::symheap::malloc(8).expect("swap word");
+            zero_words(slots, n);
+            zero_words(counter, 2);
+            zero_words(swap_word, 1);
+            crate::barrier::barrier_all().expect("barrier 0");
+            let tag = |pe: usize| 0x5100_0000_0000_0000_u64 | ((me as u64) << 16) | pe as u64;
+            for pe in 0..n {
+                let at = heap_offset(slots) + 8 * me;
+                crate::rma::ctx_putmem(shareable, pe, &tag(pe).to_ne_bytes(), at).expect("ctx put");
+                crate::rma::ctx_quiet(shareable).expect("ctx quiet");
+                let mut back = [0_u8; 8];
+                crate::rma::ctx_getmem_into(serialized, pe, at, &mut back).expect("ctx get");
+                assert_eq!(
+                    u64::from_ne_bytes(back),
+                    tag(pe),
+                    "get after put+quiet, PE{pe}"
+                );
+                let source = tag(pe) ^ 0xFF;
+                let source_bytes = source.to_ne_bytes();
+                // SAFETY: `source_bytes` lives until the ctx quiet below.
+                unsafe { crate::rma::ctx_putmem_nbi(serialized, pe, source_bytes.as_ptr(), 8, at) }
+                    .expect("ctx nbi put");
+                crate::rma::ctx_fence(serialized).expect("ctx fence");
+                crate::rma::ctx_quiet(serialized).expect("ctx quiet");
+                let mut dest = [0_u8; 8];
+                // SAFETY: `dest` is untouched until the ctx quiet below.
+                unsafe { crate::rma::ctx_getmem_nbi(nostore, pe, at, dest.as_mut_ptr(), 8) }
+                    .expect("ctx nbi get");
+                crate::rma::ctx_quiet(nostore).expect("ctx quiet");
+                assert_eq!(u64::from_ne_bytes(dest), source, "nbi get, PE{pe}");
+                crate::rma::ctx_putmem(nostore, pe, &tag(pe).to_ne_bytes(), at).expect("final put");
+                crate::rma::ctx_quiet(nostore).expect("ctx quiet");
+
+                crate::rma::ctx_atomic::<u64>(
+                    shareable,
+                    crate::transport::AmoOp::Add,
+                    pe,
+                    heap_offset(counter),
+                    1,
+                )
+                .expect("ctx add");
+                crate::rma::ctx_atomic_post::<u64>(
+                    serialized,
+                    crate::transport::AmoPostOp::Add,
+                    pe,
+                    heap_offset(counter) + 8,
+                    1,
+                )
+                .expect("ctx posted add");
+                crate::rma::ctx_atomic_fetch::<u32>(
+                    nostore,
+                    crate::transport::FetchAmoOp::Add,
+                    pe,
+                    heap_offset(counter),
+                    0,
+                )
+                .expect("ctx 32-bit fetch");
+            }
+            crate::rma::ctx_quiet(serialized).expect("posted adds complete");
+            // A ring cswap: every PE replaces 0 on its successor with its tag
+            // (each word has exactly one writer, so the old value is 0).
+            let next = (me + 1) % n;
+            let old = crate::rma::ctx_atomic_fcswap::<u64>(
+                shareable,
+                next,
+                heap_offset(swap_word),
+                0,
+                tag(next),
+            )
+            .expect("ctx cswap");
+            assert_eq!(old, 0, "cswap on PE{next}");
+            // §shmem_barrier_all completes the DEFAULT context only ("Calls
+            // to shmem_ctx_quiet can be performed prior to calling the
+            // barrier routine to ensure completion of operations issued on
+            // additional contexts"): the strict adds on `shareable` are
+            // only locally complete until this quiet.
+            crate::rma::ctx_quiet(shareable).expect("strict adds complete");
+            crate::barrier::barrier_all().expect("barrier 1");
+            for writer in 0..n {
+                let want = 0x5100_0000_0000_0000_u64 | ((writer as u64) << 16) | me as u64;
+                assert_eq!(local_u64(slots, writer), want, "word from PE{writer}");
+            }
+            assert_eq!(local_u64(counter, 0), n as u64, "strict adds");
+            assert_eq!(local_u64(counter, 1), n as u64, "posted adds");
+            let prev = (me + n - 1) % n;
+            assert_eq!(
+                local_u64(swap_word, 0),
+                0x5100_0000_0000_0000_u64 | ((prev as u64) << 16) | me as u64,
+                "cswap from PE{prev}"
+            );
+
+            // `shareable` and `serialized` stay alive: finalize destroys them.
+            crate::init::finalize().expect("finalize");
+            assert!(
+                SLOTS
+                    .iter()
+                    .all(|slot| slot.load(Ordering::Acquire).is_null()),
+                "finalize destroyed every context"
+            );
+            assert!(matches!(
+                crate::rma::ctx_quiet(shareable),
+                Err(Error::NotInitialized)
+            ));
+        }
+
+        /// Regression (#143): a context's first touch of every peer, all PEs
+        /// at once, is a posted AMO, then a fence, with no barrier between.
+        /// Each first touch waits for wireup from the peer's DEFAULT worker.
+        /// A context fence that waited inside libucp (a strong
+        /// `ucp_worker_fence`'s inner `ucp_rma_wait`, which progresses only
+        /// the context worker) parks every PE where none progresses the
+        /// default worker the others need: that mutant hangs this test at
+        /// np 3 and 4. Asserts the adds all land (counter == n on every
+        /// PE). UCX_TLS=tcp,self, np >= 3.
+        ///
+        /// Does not show that `ucp_atomic_post` on a context deadlocks: a
+        /// mutant posting through it passed here and in the flood test
+        /// below. The request-based context post is by construction (every
+        /// context wait progresses the default worker), not test-proven.
+        #[test]
+        #[ignore = "requires a PMIx DVM with >= 3 PEs and UCX_TLS=tcp,self"]
+        fn dvm_ctx_first_touch_post_and_fence_do_not_deadlock() {
+            require_tcp_self();
+            crate::init::init().expect("init");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            let counter = crate::symheap::malloc(8).expect("counter");
+            zero_words(counter, 1);
+            let ctx = ctx_create(0).expect("context");
+            crate::barrier::barrier_all().expect("barrier 0");
+            for step in 1..=n {
+                let pe = (me + step) % n;
+                crate::rma::ctx_atomic_post::<u64>(
+                    ctx,
+                    crate::transport::AmoPostOp::Add,
+                    pe,
+                    heap_offset(counter),
+                    1,
+                )
+                .expect("first-touch posted add");
+            }
+            crate::rma::ctx_fence(ctx).expect("ctx fence");
+            crate::rma::ctx_quiet(ctx).expect("ctx quiet");
+            crate::barrier::barrier_all().expect("barrier 1");
+            assert_eq!(local_u64(counter, 0), n as u64, "every PE's add landed");
+            ctx_destroy(ctx).expect("destroy");
+            crate::init::finalize().expect("finalize");
+        }
+
+        /// Every PE floods its successor with 200 000 posted AMOs on a
+        /// context, all at once, then quiets; asserts every add lands
+        /// (the context's posted-AMO and quiet path under load).
+        ///
+        /// Does not discriminate how the post waits for local completion:
+        /// a mutant using `ucp_atomic_post` (inner wait on the context
+        /// worker only) passed at np 2-4.
+        #[test]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and UCX_TLS=tcp,self"]
+        fn dvm_ctx_posted_amo_flood_does_not_deadlock() {
+            const FLOOD: u64 = 200_000;
+            require_tcp_self();
+            crate::init::init().expect("init");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            let counter = crate::symheap::malloc(16).expect("counter");
+            zero_words(counter, 2);
+            let ctx = ctx_create(0).expect("context");
+            let next = (me + 1) % n;
+            // Connect first, so the flood measures steady-state posting.
+            crate::rma::ctx_putmem(ctx, next, &0_u64.to_ne_bytes(), heap_offset(counter) + 8)
+                .expect("warm put");
+            crate::rma::ctx_quiet(ctx).expect("warm quiet");
+            crate::barrier::barrier_all().expect("barrier 0");
+            for _ in 0..FLOOD {
+                crate::rma::ctx_atomic_post::<u64>(
+                    ctx,
+                    crate::transport::AmoPostOp::Add,
+                    next,
+                    heap_offset(counter),
+                    1,
+                )
+                .expect("posted add");
+            }
+            crate::rma::ctx_quiet(ctx).expect("ctx quiet");
+            crate::barrier::barrier_all().expect("barrier 1");
+            assert_eq!(
+                local_u64(counter, 0),
+                FLOOD,
+                "every add from the predecessor"
+            );
+            ctx_destroy(ctx).expect("destroy");
+            crate::init::finalize().expect("finalize");
+        }
+
+        /// Acceptance (#143): at library level SERIALIZED a shareable context
+        /// gets a Serialized (locked) worker and another thread may use it
+        /// while the first is outside the library; a PRIVATE context stays
+        /// `StWorker` and the other thread is refused. UCX, np >= 1.
+        #[test]
+        #[ignore = "requires a PMIx DVM"]
+        fn dvm_ctx_worker_mode_follows_serialized_level() {
+            let provided =
+                crate::init::init_thread(ThreadLevel::Serialized).expect("init_thread(SERIALIZED)");
+            assert_eq!(provided, ThreadLevel::Serialized, "UCX provides SERIALIZED");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            let shareable = ctx_create(0).expect("shareable");
+            let private = ctx_create(CTX_PRIVATE).expect("private");
+            assert!(
+                !uses_st_worker(shareable),
+                "shareable at SERIALIZED: locked"
+            );
+            assert!(uses_st_worker(private), "PRIVATE: StWorker");
+            let slots = crate::symheap::malloc(8 * n).expect("slots");
+            zero_words(slots, n);
+            crate::barrier::barrier_all().expect("barrier 0");
+            let at = heap_offset(slots) + 8 * me;
+            let value = 0x5E00_0000_0000_0000_u64 | me as u64;
+            // The main thread is outside the library (blocked in join).
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        for pe in 0..n {
+                            crate::rma::ctx_putmem(shareable, pe, &value.to_ne_bytes(), at)
+                                .expect("other thread's put on the shareable context");
+                        }
+                        crate::rma::ctx_quiet(shareable).expect("other thread's quiet");
+                        assert!(matches!(
+                            crate::rma::ctx_quiet(private),
+                            Err(Error::Usage(_))
+                        ));
+                    })
+                    .join()
+                    .expect("other thread");
+            });
+            crate::barrier::barrier_all().expect("barrier 1");
+            for writer in 0..n {
+                assert_eq!(
+                    local_u64(slots, writer),
+                    0x5E00_0000_0000_0000_u64 | writer as u64,
+                    "word from PE{writer}"
+                );
+            }
+            ctx_destroy(private).expect("destroy PRIVATE");
+            ctx_destroy(shareable).expect("destroy shareable");
+            crate::init::finalize().expect("finalize");
+        }
+    }
+}

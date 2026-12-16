@@ -226,6 +226,57 @@ pub(crate) struct PeerSegment<'a> {
     pub(crate) base: u64,
 }
 
+/// One peer's bootstrap records, kept after init so that a non-default
+/// communication context can connect to that peer on first touch.
+///
+/// These are the same bytes [`Transport::create_endpoint`] consumed for
+/// the default context: the peer's packed address blob (its **default**
+/// worker or endpoint), its heap descriptor and base, and its
+/// data-segment record when this PE may address it (same executable,
+/// nonzero size). A context's endpoint always targets the peer's
+/// default resources, which own the registrations: contexts are
+/// origin-side. No new exchange runs after init.
+// Read by the UCX context path only until slice 17 (libfabric contexts).
+#[cfg_attr(not(feature = "ucx"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct PeerRecord {
+    pub(crate) address: Vec<u8>,
+    pub(crate) heap_descriptor: Vec<u8>,
+    pub(crate) heap_base: u64,
+    /// `(descriptor, base)`; `None` when the job's data segment is empty
+    /// or the peer runs another executable.
+    pub(crate) data: Option<(Vec<u8>, u64)>,
+}
+
+impl PeerRecord {
+    /// The data-segment record in the shape `create_endpoint` takes.
+    // Read by the UCX context path only; libfabric's slice 17 will.
+    #[cfg_attr(not(feature = "ucx"), allow(dead_code))]
+    pub(crate) fn data_segment(&self) -> Option<PeerSegment<'_>> {
+        self.data.as_ref().map(|(descriptor, base)| PeerSegment {
+            descriptor,
+            base: *base,
+        })
+    }
+}
+
+/// How a non-default context's backend resources may be entered.
+///
+/// Chosen by `crate::ctx` from the context options and the thread level
+/// init already provided. Never `Multi` here: MULTIPLE is not provided
+/// (slice 25 adds that arm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtxThreading {
+    /// One thread enters: the creator for `SHMEM_CTX_PRIVATE`, the init
+    /// thread for a shareable context at SINGLE/FUNNELED. UCX:
+    /// `ThreadMode::Single` behind `StWorker`, no lock.
+    Single,
+    /// Any thread, never two at once: `SHMEM_CTX_SERIALIZED`, or a
+    /// shareable context when the library provides SERIALIZED. UCX:
+    /// `ThreadMode::Serialized` behind the worker mutex.
+    Serialized,
+}
+
 /// A posted, ownership-transferring non-blocking put (the handle behind
 /// `crate::rma::PutmemRequest`).
 ///
@@ -560,6 +611,149 @@ pub(crate) trait Transport: private::Sealed {
     /// `shmem_global_exit` whose event has not reached this PE yet.
     #[must_use = "the teardown failures must be reported"]
     fn close_peers(&self, peers: Vec<Self::Ep>) -> Vec<TeardownFailure>;
+
+    // ── Communication contexts (OpenSHMEM 1.4 §shmem_ctx_create) ──
+    //
+    // The default context is NOT represented here: it is the transport
+    // itself (the methods above), and the no-ctx entry points keep
+    // calling them. These methods are the non-default contexts' backend
+    // half. Slice 16 implements them for UCX; libfabric returns
+    // `Error::CtxUnsupported` from `ctx_create` until slice 17, which
+    // implements this same method set.
+    //
+    // Every `pe` argument has already been validated against the job and
+    // the address range against the region (`crate::rma`'s geometry
+    // check); the backend resolves (and on first touch creates) the
+    // context's own connection to that PE.
+
+    /// A non-default context's resources: its own completion domain
+    /// (UCX: a worker on the process context; libfabric: an endpoint,
+    /// counter, and dirty list on the shared domain). Dropping one
+    /// without [`Self::ctx_destroy`] is a leak path only for finalize's
+    /// error handling; `ctx_destroy` is the teardown.
+    type Ctx;
+
+    /// Create a context's resources with `threading`, connecting to
+    /// peers lazily from `peers` (indexed by PE number).
+    ///
+    /// Every failure is recoverable (§shmem_ctx_create: "An unsuccessful
+    /// context creation call is not treated as an error and the
+    /// OpenSHMEM library remains in a correct state"): nothing the
+    /// default context owns is touched, and the call may be retried.
+    fn ctx_create(&self, threading: CtxThreading, peers: Arc<[PeerRecord]>) -> Result<Self::Ctx>;
+
+    /// Destroy a context: an implicit quiet on it (§shmem_ctx_destroy),
+    /// then release its connections and its completion domain.
+    ///
+    /// The resources are released even when the quiet fails; the first
+    /// failure is returned.
+    fn ctx_destroy(&self, ctx: Self::Ctx) -> Result<()>;
+
+    /// [`Self::put_blocking`] on `ctx`'s connection to `pe`.
+    fn ctx_put_blocking(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        data: &[u8],
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// [`Self::get_blocking`] on `ctx`'s connection to `pe`.
+    fn ctx_get_blocking(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        buf: &mut [u8],
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// [`Self::put_nbi`] on `ctx`: complete at [`Self::ctx_quiet`] on the
+    /// same context (or at the context's own bound drain), never at the
+    /// default context's quiet.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::put_nbi`], with "the next completion point" meaning
+    /// the next `ctx_quiet(ctx)` or `ctx_destroy(ctx)`.
+    unsafe fn ctx_put_nbi(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        source: *const u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// [`Self::get_nbi`] on `ctx`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::get_nbi`], with the completion point as
+    /// [`Self::ctx_put_nbi`].
+    unsafe fn ctx_get_nbi(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        dest: *mut u8,
+        len: usize,
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// [`Self::amo`] on `ctx`.
+    fn ctx_amo(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        op: AmoOp,
+        width: AmoWidth,
+        operand: u64,
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// [`Self::amo_post`] on `ctx`: complete at `ctx_quiet(ctx)`.
+    fn ctx_amo_post(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        op: AmoPostOp,
+        width: AmoWidth,
+        operand: u64,
+        target: SymAddr,
+    ) -> Result<()>;
+
+    /// [`Self::amo_fetch`] on `ctx`.
+    fn ctx_amo_fetch(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        op: FetchAmoOp,
+        width: AmoWidth,
+        operand: u64,
+        target: SymAddr,
+    ) -> Result<u64>;
+
+    /// [`Self::amo_cswap`] on `ctx`.
+    fn ctx_amo_cswap(
+        &self,
+        ctx: &Self::Ctx,
+        pe: u32,
+        width: AmoWidth,
+        expected: u64,
+        replacement: u64,
+        target: SymAddr,
+    ) -> Result<u64>;
+
+    /// §shmem_ctx_quiet: complete every operation issued on `ctx`, and
+    /// only those. Must not wait on the default context's operations or
+    /// on another context's: a context quiet that waited on another
+    /// context's put to a slow PE would hang a program that has
+    /// finished with this one.
+    fn ctx_quiet(&self, ctx: &Self::Ctx) -> Result<()>;
+
+    /// §shmem_ctx_fence: order delivery of operations issued on `ctx`
+    /// to each PE. Not a completion operation. May be stronger than the
+    /// ordering contract (a completion wait implies order), never weaker.
+    fn ctx_fence(&self, ctx: &Self::Ctx) -> Result<()>;
 }
 
 /// One failure of [`Transport::close_peers`], handed back to `finalize`
