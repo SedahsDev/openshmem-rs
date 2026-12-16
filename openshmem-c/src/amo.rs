@@ -16,10 +16,9 @@
 //! bitamotypes, 7 types) get `and`, `or`, `xor` and the fetching pair
 //! `fetch_and`, `fetch_or`, `fetch_xor`. The 1.3 names above are not
 //! replaced: same symbols, same type set, same core call. Context forms
-//! are not exported here (slice 20). On UCX, `fetch_and` and `fetch_or`
-//! terminate the job with `FetchBitwiseUnwired` until slice 08a (#135);
-//! that is a named error, not a silent xor. `set` still folds onto a
-//! strict swap.
+//! are not exported here (slice 20). Fetching and/or are wired on UCX
+//! (`amo_fand*` / `amo_for*`) and on libfabric (`FI_BAND` / `FI_BOR`).
+//! `set` still folds onto a strict swap.
 //!
 //! The C11 type-generic forms (`shmem_add`, `shmem_fetch`, ...) are
 //! `_Generic` macros in the generated `shmem.h` that select these
@@ -757,9 +756,7 @@ extended_atomic_ns!(
 /// Generate the 1.4 bitwise names (§shmem_atomic_and, §shmem_atomic_or,
 /// §shmem_atomic_xor and the fetching forms) for one C type from Table
 /// bitamotypes. Non-fetching ops are the post family (complete at quiet
-/// or barrier). Fetching ops complete in the call. On UCX, `fetch_and`
-/// and `fetch_or` hit [`Error::FetchBitwiseUnwired`] and [`check`]
-/// terminates the job; that is not a xor.
+/// or barrier). Fetching ops complete in the call on both transports.
 macro_rules! bitwise_atomic {
     ($ctype:ty, $cname:literal, $and:ident, $or:ident, $xor:ident, $fand:ident, $for_:ident, $fxor:ident) => {
         #[doc = concat!("`void ", stringify!($and), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_and.")]
@@ -808,9 +805,8 @@ macro_rules! bitwise_atomic {
         #[doc = concat!("`", $cname, " ", stringify!($fand), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_fetch_and.")]
         ///
         /// Fetching bitwise AND (core `atomic_fand`). Returns the value
-        /// at `dest` on `pe` immediately before the operation. On UCX,
-        /// until slice 08a (#135), this terminates the job with
-        /// `FetchBitwiseUnwired` rather than returning a xor.
+        /// at `dest` on `pe` immediately before the operation. Wired on
+        /// UCX (`amo_fand*`) and libfabric (`FI_BAND`).
         #[unsafe(no_mangle)]
         pub extern "C" fn $fand(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {
             const ROUTINE: &str = stringify!($fand);
@@ -823,8 +819,7 @@ macro_rules! bitwise_atomic {
 
         #[doc = concat!("`", $cname, " ", stringify!($for_), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_fetch_or.")]
         ///
-        /// Fetching bitwise OR (core `atomic_for`). Same completion and
-        /// UCX rule as
+        /// Fetching bitwise OR (core `atomic_for`). Same completion as
         #[doc = concat!("[`", stringify!($fand), "`].")]
         #[unsafe(no_mangle)]
         pub extern "C" fn $for_(dest: *mut $ctype, value: $ctype, pe: c_int) -> $ctype {

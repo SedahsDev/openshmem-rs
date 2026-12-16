@@ -39,16 +39,6 @@ pub enum Error {
     AlreadyInitialized,
     /// A status that cannot represent an operation failure was returned as an error.
     Internal(&'static str),
-    /// Fetching bitwise AND or OR is not wired on this transport.
-    ///
-    /// The UCX arm of [`crate::transport::Transport::amo_fetch`] returns
-    /// this for [`crate::transport::FetchAmoOp::And`] and `Or` until slice
-    /// 08a (openshmem-rs#135) calls ucx-rs `amo_fand*` / `amo_for*`. It is
-    /// a named error, not a wildcard and not a silent xor: `Ok` from
-    /// fetch-and on that arm is a bug. Not a communication failure, so
-    /// the C shim reports it immediately instead of deferring it to a
-    /// global-exit window.
-    FetchBitwiseUnwired,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -75,8 +65,7 @@ impl Error {
             | Self::HeapExhausted
             | Self::NotInitialized
             | Self::AlreadyInitialized
-            | Self::Internal(_)
-            | Self::FetchBitwiseUnwired => false,
+            | Self::Internal(_) => false,
         }
     }
 }
@@ -138,10 +127,6 @@ impl fmt::Display for Error {
             Self::NotInitialized => write!(f, "openshmem not initialized"),
             Self::AlreadyInitialized => write!(f, "openshmem already initialized"),
             Self::Internal(message) => write!(f, "internal error: {message}"),
-            Self::FetchBitwiseUnwired => write!(
-                f,
-                "fetching bitwise and/or is not wired on UCX until slice 08a (openshmem-rs#135); not a xor"
-            ),
         }
     }
 }
@@ -174,14 +159,5 @@ mod tests {
         let error = Error::from(libfabric_rs::Error(-11));
         assert!(matches!(&error, Error::Libfabric(_)));
         assert!(error.to_string().contains("libfabric error"));
-    }
-
-    #[test]
-    fn fetch_bitwise_unwired_is_named_and_not_a_communication_failure() {
-        let error = Error::FetchBitwiseUnwired;
-        assert!(!error.is_communication_failure());
-        let text = error.to_string();
-        assert!(text.contains("08a"));
-        assert!(text.contains("not a xor"), "{text}");
     }
 }
