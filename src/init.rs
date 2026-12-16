@@ -16,11 +16,11 @@
 //!
 //! After [`init`] completes, the **default context's** resources are
 //! immutable until [`finalize`] begins: the peer set, transport, worker,
-//! UCC runtime (feature `collectives`), and heap. Other contexts will
-//! own theirs under the context registry (slices 16/17). This slice's
-//! registry holds exactly one context, the default, and its resources
-//! are that same transport — not a second worker, and not a second
-//! leaked allocation. Every post-init hot-path
+//! UCC runtime (feature `collectives`), and heap. Non-default
+//! communication contexts own theirs ([`crate::ctx`]): a context is
+//! created and destroyed after init, but never adds to or changes the
+//! default context's resources, and the no-ctx path never looks at
+//! them. Every post-init hot-path
 //! call (RMA, AMO, `quiet`, collectives, `my_pe`/`n_pes`, the read-only
 //! symheap helpers) therefore resolves through [`HotContext`] — a snapshot
 //! published once at the end of [`init`] and read through a single
@@ -131,6 +131,13 @@ pub(crate) struct ShmemState {
     /// does not join the `HotContext` leak. The no-ctx path does not
     /// look it up.
     contexts: crate::thread::CtxRegistry,
+    /// The non-default communication contexts' per-init record (the peer
+    /// directory they connect from). The contexts themselves live in
+    /// [`crate::ctx`]'s table; [`finalize`] destroys every one still
+    /// there. `contexts` above stays the default's record (its type lives
+    /// in `src/thread.rs`, outside this slice). The no-ctx path does not
+    /// look this up.
+    pub(crate) user_contexts: crate::ctx::CtxRegistry,
 }
 
 // SAFETY: the ONLY reason this impl exists is the process-global `STATE`
@@ -538,7 +545,11 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         }
     };
 
-    let crate::bootstrap::Bootstrap { peer_rkeys, peers } = bootstrap;
+    let crate::bootstrap::Bootstrap {
+        peer_rkeys,
+        peers,
+        directory,
+    } = bootstrap;
     crate::env::debug(format_args!(
         "init: bootstrap complete, {} peer endpoints",
         peers.len()
@@ -622,6 +633,8 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         1,
         "this slice's registry holds exactly one context"
     );
+    // Non-default contexts connect lazily from `directory`.
+    let user_contexts = crate::ctx::CtxRegistry::new(directory);
     *state = Some(ShmemState {
         #[cfg(feature = "progress-thread")]
         progress,
@@ -635,6 +648,7 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         exit_handler,
         peer_rkeys,
         contexts,
+        user_contexts,
     });
     #[cfg(feature = "collectives")]
     {
@@ -1796,8 +1810,24 @@ pub fn finalize() -> Result<()> {
     // hazard step 1 exists to prevent cannot occur. Steps 2-4 run
     // unchanged through the state's own handles.
     let mut shmem_state = shmem_state;
-    // Committed teardown starts here: stop and join the progress thread
-    // (#61) FIRST, so its worker clone is gone and no background
+    // Committed teardown starts with the non-default communication
+    // contexts (§shmem_finalize: "This routine destroys all shareable
+    // contexts"; PRIVATE leftovers too, so no worker outlives finalize).
+    // Each destroy quiets its context first. That quiet needs the
+    // peers' default workers, which are still progressing: every PE is
+    // past the completion barrier and will keep driving its default
+    // worker through its own context teardown, endpoint close and the
+    // teardown fence below. The progress thread, if any, still runs.
+    let context_failures = shmem_state
+        .user_contexts
+        .destroy_all(&shmem_state.transport);
+    report_teardown_failures(
+        &context_failures,
+        global_exit_window(),
+        &mut write_stderr_line,
+    );
+    // Then stop and join the progress thread
+    // (#61), so its worker clone is gone and no background
     // `ucp_worker_progress` runs while endpoints close and resources are
     // released. (The refusal path above leaves it running.)
     #[cfg(feature = "progress-thread")]
@@ -1911,11 +1941,15 @@ pub fn finalize() -> Result<()> {
         exit_handler,
         peer_rkeys,
         contexts,
+        user_contexts,
         ..
     } = shmem_state;
     // The registry is an Arc clone of the transport, not a leaked
     // allocation. Drop it here; the leaked snapshot keeps the transport.
     drop(contexts);
+    // Only the peer directory is left in it: every context was destroyed
+    // at the start of the committed teardown.
+    drop(user_contexts);
     drop(peer_rkeys);
     drop(peers);
     drop(heap);

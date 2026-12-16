@@ -23,6 +23,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **UCX communication contexts, Rust side (#143, slice 16 of #126).**
+  `crate::ctx` creates and destroys non-default contexts
+  (§shmem_ctx_create, §shmem_ctx_destroy); `crate::rma::ctx_*` issue
+  put/get/nbi/AMOs, quiet and fence on one. Each UCX context has its
+  own `ucp_worker` on the process `ucp_context` and connects lazily, on
+  first touch of a PE, to that PE's default worker from the peer
+  records kept from bootstrap (no exchange after init). Context quiet
+  flushes that context's endpoints only, and context fence is the same
+  flush, not `ucp_worker_fence`. Each context has its own nbi count.
+  Every wait on a context also progresses the default worker, because
+  traffic to this PE lands there. PRIVATE maps to a Single worker
+  usable only by its creator thread. SERIALIZED, or a shareable context
+  at SERIALIZED, maps to a Serialized worker. A shareable context at
+  FUNNELED maps to Single. Unknown option bits and a failed worker
+  create return a recoverable `Err`. Destroy quiets, then closes the
+  endpoints and drops the worker; destroying the default context is
+  refused. `finalize` destroys every remaining context.
+  `rma::quiet`/`fence` and the barriers still touch only the default
+  context, and the no-ctx path is unchanged. The transport trait gains
+  the context methods. libfabric's `ctx_create` returns
+  `Error::CtxUnsupported` until slice 17. There are no C symbols yet
+  (slice 18).
 - **Libfabric thread level follows the request (#142, slice 15 of #126),
   on the same provided-level path as UCX.** `init_thread(SERIALIZED)`
   hints `FI_THREAD_DOMAIN` and provides `SERIALIZED` when the grant is

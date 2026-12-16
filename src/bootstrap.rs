@@ -101,6 +101,11 @@ pub struct Bootstrap {
     /// records cannot have a second owner), shared for lock-free
     /// dense-peer reads.
     pub peers: BTreeMap<u32, std::sync::Arc<PeerConnection<crate::transport::Backend>>>,
+    /// Every PE's exchanged records, indexed by PE: what a non-default
+    /// communication context connects from on first touch (see
+    /// [`crate::transport::PeerRecord`]). Read from the same PMIx keys
+    /// as the default endpoints, once, here; no exchange runs later.
+    pub(crate) directory: Vec<crate::transport::PeerRecord>,
 }
 
 fn pmix_error(status: i32) -> Error {
@@ -197,6 +202,7 @@ pub fn handshake(
 
     let mut peer_rkeys = PeerRkeys::default();
     let mut peers = BTreeMap::new();
+    let mut directory = Vec::with_capacity(size);
     for pe in 0..size as u32 {
         let peer_proc = client.proc_with_nspace(pe).map_err(Error::from)?;
         let address = get_value(&peer_proc, WORKER_ADDR_GET_KEY, None)
@@ -264,6 +270,12 @@ pub fn handshake(
                 base: *base,
             }),
         )?;
+        directory.push(crate::transport::PeerRecord {
+            address,
+            heap_descriptor: rkey_bytes.clone(),
+            heap_base,
+            data: peer_data,
+        });
         peer_rkeys.insert(pe, heap_base, rkey_bytes);
         peers.insert(
             pe,
@@ -274,7 +286,11 @@ pub fn handshake(
             }),
         );
     }
-    Ok(Bootstrap { peer_rkeys, peers })
+    Ok(Bootstrap {
+        peer_rkeys,
+        peers,
+        directory,
+    })
 }
 
 #[cfg(test)]

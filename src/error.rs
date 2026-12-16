@@ -39,6 +39,13 @@ pub enum Error {
     AlreadyInitialized,
     /// A status that cannot represent an operation failure was returned as an error.
     Internal(&'static str),
+    /// This transport backend does not implement non-default
+    /// communication contexts yet (libfabric, until slice 17 of #126).
+    ///
+    /// Recoverable: `ctx_create` returns it with nothing created and the
+    /// library unchanged (§shmem_ctx_create: a failed create "is not
+    /// treated as an error"). The default context is unaffected.
+    CtxUnsupported,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -65,7 +72,8 @@ impl Error {
             | Self::HeapExhausted
             | Self::NotInitialized
             | Self::AlreadyInitialized
-            | Self::Internal(_) => false,
+            | Self::Internal(_)
+            | Self::CtxUnsupported => false,
         }
     }
 }
@@ -127,6 +135,10 @@ impl fmt::Display for Error {
             Self::NotInitialized => write!(f, "openshmem not initialized"),
             Self::AlreadyInitialized => write!(f, "openshmem already initialized"),
             Self::Internal(message) => write!(f, "internal error: {message}"),
+            Self::CtxUnsupported => write!(
+                f,
+                "communication contexts are not implemented on this transport backend"
+            ),
         }
     }
 }

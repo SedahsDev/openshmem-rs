@@ -1995,6 +1995,275 @@ pub fn quiet_all() -> Result<()> {
     quiet()
 }
 
+// ── Context-scoped entries (OpenSHMEM 1.4 contexts, slice 16 of #126) ──
+//
+// One internal entry per operation, with the context as a parameter.
+// `CtxHandle::DEFAULT` routes to the no-ctx function above, which is
+// unchanged: the no-ctx path still does not load the thread level, take
+// a lock, or look at the context table. A non-default handle runs the
+// same geometry check (`hot_peer_and_target`: the PE is in the job, the
+// range lies in the region, a data-segment address is reachable), then
+// resolves the context ([`crate::ctx::with_ctx`]: one `Acquire` load, no
+// lock) and calls the transport's `ctx_*` method on the context's own
+// connection to that PE. Crate-internal until slice 18 (C shim).
+
+/// [`putmem`] on `ctx`.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_putmem(
+    ctx: crate::ctx::CtxHandle,
+    dst_pe: usize,
+    bytes: &[u8],
+    dst: impl Into<SymAddr>,
+) -> Result<()> {
+    if ctx.is_default() {
+        return putmem(dst_pe, bytes, dst);
+    }
+    crate::init::with_hot(|hot| {
+        let (_, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
+        crate::ctx::with_ctx(ctx, |object| {
+            hot.transport
+                .ctx_put_blocking(object.resources(), dst_pe as u32, bytes, target)
+        })
+    })
+}
+
+/// [`getmem_into`] on `ctx`.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_getmem_into(
+    ctx: crate::ctx::CtxHandle,
+    src_pe: usize,
+    src: impl Into<SymAddr>,
+    dst: &mut [u8],
+) -> Result<()> {
+    if ctx.is_default() {
+        return getmem_into(src_pe, src, dst);
+    }
+    crate::init::with_hot(|hot| {
+        let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), dst.len())?;
+        crate::ctx::with_ctx(ctx, |object| {
+            hot.transport
+                .ctx_get_blocking(object.resources(), src_pe as u32, dst, target)
+        })
+    })
+}
+
+/// [`putmem_nbi`] on `ctx`: complete at [`ctx_quiet`] on the same
+/// context (a barrier or [`quiet`] does NOT complete it: they quiet the
+/// default context only).
+///
+/// # Safety
+///
+/// As [`putmem_nbi`], with the completion point being the next
+/// `ctx_quiet(ctx)` or `ctx_destroy(ctx)`.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) unsafe fn ctx_putmem_nbi(
+    ctx: crate::ctx::CtxHandle,
+    dst_pe: usize,
+    source: *const u8,
+    len: usize,
+    dst: impl Into<SymAddr>,
+) -> Result<()> {
+    if ctx.is_default() {
+        // SAFETY: forwarded caller contract.
+        return unsafe { putmem_nbi(dst_pe, source, len, dst) };
+    }
+    crate::init::with_hot(|hot| {
+        let (_, target) = hot_peer_and_target(hot, dst_pe, dst.into(), len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        crate::ctx::with_ctx(ctx, |object| {
+            // SAFETY: forwarded caller contract; `len > 0`.
+            unsafe {
+                hot.transport
+                    .ctx_put_nbi(object.resources(), dst_pe as u32, source, len, target)
+            }
+        })
+    })
+}
+
+/// [`getmem_nbi`] on `ctx` (completion point as [`ctx_putmem_nbi`]).
+///
+/// # Safety
+///
+/// As [`getmem_nbi`], with the completion point of [`ctx_putmem_nbi`].
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) unsafe fn ctx_getmem_nbi(
+    ctx: crate::ctx::CtxHandle,
+    src_pe: usize,
+    src: impl Into<SymAddr>,
+    dest: *mut u8,
+    len: usize,
+) -> Result<()> {
+    if ctx.is_default() {
+        // SAFETY: forwarded caller contract.
+        return unsafe { getmem_nbi(src_pe, src, dest, len) };
+    }
+    crate::init::with_hot(|hot| {
+        let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        crate::ctx::with_ctx(ctx, |object| {
+            // SAFETY: forwarded caller contract; `len > 0`.
+            unsafe {
+                hot.transport
+                    .ctx_get_nbi(object.resources(), src_pe as u32, dest, len, target)
+            }
+        })
+    })
+}
+
+/// A strict AMO (the `atomic_*` family) on `ctx`.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_atomic<T: AtomicValue>(
+    ctx: crate::ctx::CtxHandle,
+    op: AmoOp,
+    pe: usize,
+    target: impl Into<SymAddr>,
+    value: T,
+) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
+        if ctx.is_default() {
+            return hot
+                .transport
+                .amo(&peer.ep, op, width_of::<T>(), value.bits(), target);
+        }
+        crate::ctx::with_ctx(ctx, |object| {
+            hot.transport.ctx_amo(
+                object.resources(),
+                pe as u32,
+                op,
+                width_of::<T>(),
+                value.bits(),
+                target,
+            )
+        })
+    })
+}
+
+/// A posted AMO (the `atomic_*_post` family) on `ctx`: complete at
+/// [`ctx_quiet`] on the same context.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_atomic_post<T: AtomicValue>(
+    ctx: crate::ctx::CtxHandle,
+    op: AmoPostOp,
+    pe: usize,
+    target: impl Into<SymAddr>,
+    value: T,
+) -> Result<()> {
+    crate::init::with_hot(|hot| {
+        let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
+        if ctx.is_default() {
+            return hot
+                .transport
+                .amo_post(&peer.ep, op, width_of::<T>(), value.bits(), target);
+        }
+        crate::ctx::with_ctx(ctx, |object| {
+            hot.transport.ctx_amo_post(
+                object.resources(),
+                pe as u32,
+                op,
+                width_of::<T>(),
+                value.bits(),
+                target,
+            )
+        })
+    })
+}
+
+/// A fetching AMO on `ctx`; returns the pre-operation value.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_atomic_fetch<T: AtomicValue>(
+    ctx: crate::ctx::CtxHandle,
+    op: FetchAmoOp,
+    pe: usize,
+    target: impl Into<SymAddr>,
+    value: T,
+) -> Result<T> {
+    crate::init::with_hot(|hot| {
+        let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
+        let bits = if ctx.is_default() {
+            hot.transport
+                .amo_fetch(&peer.ep, op, width_of::<T>(), value.bits(), target)?
+        } else {
+            crate::ctx::with_ctx(ctx, |object| {
+                hot.transport.ctx_amo_fetch(
+                    object.resources(),
+                    pe as u32,
+                    op,
+                    width_of::<T>(),
+                    value.bits(),
+                    target,
+                )
+            })?
+        };
+        Ok(T::from_bits(bits))
+    })
+}
+
+/// A fetching compare-and-swap on `ctx`; returns the pre-operation value.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_atomic_fcswap<T: AtomicValue>(
+    ctx: crate::ctx::CtxHandle,
+    pe: usize,
+    target: impl Into<SymAddr>,
+    expected: T,
+    replacement: T,
+) -> Result<T> {
+    crate::init::with_hot(|hot| {
+        let (peer, target) = hot_peer_and_target(hot, pe, target.into(), T::SIZE)?;
+        let bits = if ctx.is_default() {
+            hot.transport.amo_cswap(
+                &peer.ep,
+                width_of::<T>(),
+                expected.bits(),
+                replacement.bits(),
+                target,
+            )?
+        } else {
+            crate::ctx::with_ctx(ctx, |object| {
+                hot.transport.ctx_amo_cswap(
+                    object.resources(),
+                    pe as u32,
+                    width_of::<T>(),
+                    expected.bits(),
+                    replacement.bits(),
+                    target,
+                )
+            })?
+        };
+        Ok(T::from_bits(bits))
+    })
+}
+
+/// §shmem_ctx_quiet: complete the operations issued on `ctx`, and only
+/// those. [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`quiet`]. A non-default context's quiet does not flush the default
+/// context or any other context.
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_quiet(ctx: crate::ctx::CtxHandle) -> Result<()> {
+    if ctx.is_default() {
+        return quiet();
+    }
+    crate::init::with_hot(|hot| {
+        crate::ctx::with_ctx(ctx, |object| hot.transport.ctx_quiet(object.resources()))
+    })
+}
+
+/// §shmem_ctx_fence: order delivery of the operations issued on `ctx`.
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is [`fence`].
+#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
+pub(crate) fn ctx_fence(ctx: crate::ctx::CtxHandle) -> Result<()> {
+    if ctx.is_default() {
+        return fence();
+    }
+    crate::init::with_hot(|hot| {
+        crate::ctx::with_ctx(ctx, |object| hot.transport.ctx_fence(object.resources()))
+    })
+}
+
 #[cfg(test)]
 mod pod_tests {
     use super::*;
