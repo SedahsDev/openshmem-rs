@@ -15,7 +15,12 @@
 #     exited improperly / endpoint close drain timed out) — the
 #     openshmem-dvm-gates criterion.
 #   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
-#     multiple, bad), at every np. CI only links tests-c; this is the DVM run.
+#     multiple, bad), at every np. serialized/multiple expect SERIALIZED when
+#     the linked library is UCX (#141) and FUNNELED on libfabric (slice 15).
+#     CI only links tests-c; this is the DVM run.
+#   * tests-c/init_serialized.c (#141), UCX build only: init_thread(SERIALIZED)
+#     provides SERIALIZED, and a second thread's shmem_my_pe returns while the
+#     first is outside the library. Skipped when the linked library is not UCX.
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 #   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
 #     this slice exports, one OK line per PE.
@@ -74,21 +79,32 @@ for np in "${nps[@]}"; do
     done
 done
 
-# query_thread.c (#140): one process per mode (PMIx cannot re-init). Each
-# PE prints "query_thread <mode> provided=<level>" and exits 0. The bad
-# mode's follow-up is init_thread(SINGLE), so a secret FUNNELED init fails
-# inside the binary (rc != 0), not only in this grep.
+# query_thread.c (#140, levels updated by #141): one process per mode (PMIx
+# cannot re-init). Each PE prints "query_thread <mode> provided=<level>" and
+# exits 0. The bad mode's follow-up is init_thread(SINGLE), so a secret
+# FUNNELED init fails inside the binary (rc != 0), not only in this grep.
+# UCX provides SERIALIZED for serialized/multiple; libfabric still provides
+# FUNNELED. Detect the linked library so one script stays green on both.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
     "$here/tests-c/query_thread.c"; then
     echo "BUILD FAIL query_thread"
     exit 1
+fi
+osh_lib=$(ldd "$out/query_thread" | sed -n 's/.*libopenshmem\.so[^ ]* => \([^ ]*\).*/\1/p' | head -1)
+ser_expect=1
+if [ -n "$osh_lib" ] && ldd "$osh_lib" | grep -q 'libucp\.so'; then
+    ser_expect=2
 fi
 qt_modes=(init single funneled serialized multiple bad)
 for np in "${nps[@]}"; do
     for mode in "${qt_modes[@]}"; do
         name="query_thread/$mode"
         log="$out/query_thread.$mode.np$np.log"
-        timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" \
+        extra=()
+        if [ "$mode" = serialized ] || [ "$mode" = multiple ]; then
+            extra=("$ser_expect")
+        fi
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" "${extra[@]}" \
             > "$log" 2>&1 < /dev/null
         rc=$?
         noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
@@ -102,6 +118,31 @@ for np in "${nps[@]}"; do
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
     done
 done
+
+# init_serialized.c (#141): UCX only. libfabric still provides FUNNELED.
+if [ "$ser_expect" = 2 ]; then
+    if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+        -o "$out/init_serialized" "$here/tests-c/init_serialized.c"; then
+        echo "BUILD FAIL init_serialized"
+        exit 1
+    fi
+    for np in "${nps[@]}"; do
+        name="init_serialized"
+        log="$out/init_serialized.np$np.log"
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/init_serialized" \
+            > "$log" 2>&1 < /dev/null
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+        got=$(grep -c "init_serialized ok pe=" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
+fi
 
 # sync.c (#138): happy path at every np, plus the usage fatals. Absence
 # of quiet is the Rust counter test, not a put-visibility row: on

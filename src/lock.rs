@@ -146,9 +146,9 @@
 //! accessed only by these routines (§shmem_lock notes). Releasing a lock
 //! this PE does not hold, or acquiring one it already holds, is undefined
 //! in the specification; a release of a lock nobody holds is reported as
-//! [`Error::Usage`], the other misuses may hang. Every call happens on the
-//! PE's init thread (the crate's SHMEM_THREAD_FUNNELED contract: only
-//! that thread may call the library).
+//! [`Error::Usage`], the other misuses may hang. On the FUNNELED path
+//! every call happens on the init thread. At SERIALIZED another thread
+//! may call when the first is outside the library, not concurrently.
 //!
 //! ## Errors: the lock survives only those raised before its first AMO
 //!

@@ -211,8 +211,13 @@ document. Each is specified in full in
 - **Threading.** 1.3 defines no thread-support requirement, and this 1.3
   claim does not cover one (slice 22 rewrites the claim). The library
   exports `shmem_init_thread` and `shmem_query_thread`; `shmem_init`
-  provides FUNNELED. Other threads may exist; only the init thread may
-  call the library. The opt-in progress thread is internal.
+  provides FUNNELED (only the init thread calls the library; that path's
+  UCX worker is `ThreadMode::Single`). On UCX, `init_thread(SERIALIZED)`
+  and `init_thread(MULTIPLE)` provide SERIALIZED when the worker grant is
+  Serialized: another thread may call, not concurrently. MULTIPLE is not
+  advertised. The libfabric build still provides FUNNELED for those
+  requests. The opt-in progress thread is internal and does not raise the
+  advertised level.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its
   include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation attribute macro

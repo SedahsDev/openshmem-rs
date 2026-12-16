@@ -69,30 +69,29 @@ pub struct PeerConnection<T: Transport> {
 // in the private `ShmemState` (and `Arc`-shared with the immutable
 // `HotContext` snapshot, which is why `Sync` is required below); every
 // access to those shared references — all RMA/AMO traffic, and the
-// eventual drop of these handles — runs on the PE's ONE owning thread
-// under the crate's FUNNELED contract (only the init thread may call
-// the library; the worker is still ThreadMode::Single — see
-// `crate::init`'s module docs. There is no worker mutex; the contract
-// is the entire serialization story). This is not SERIALIZED and not
-// MULTIPLE.
-// `ShmemState` declares peers before the heap and transport, so
-// endpoints are destroyed while their backend resources are still
-// alive. No handle is moved or accessed concurrently with another
-// thread while live. `Send` is required because the shared state may
-// move between the initializing and finalizing threads. There is no
-// safe alternative that preserves ownership of these opaque handles
-// and the OpenSHMEM process-global lifecycle.
+// eventual drop of these handles — runs under the crate's threading
+// contract. FUNNELED (`shmem_init`): only the init thread may call the
+// library, the worker is `ThreadMode::Single`, and there is no worker
+// mutex. SERIALIZED: another thread may call when the first is outside
+// the library, not concurrently; the UCX worker mutex covers the worker.
+// This is not MULTIPLE. `ShmemState` declares peers before the heap and
+// transport, so endpoints are destroyed while their backend resources
+// are still alive. No handle is moved or accessed concurrently with
+// another thread while live. `Send` is required because the shared state
+// may move between the initializing and finalizing threads (the spec
+// requires those two calls on the same thread). There is no safe
+// alternative that preserves ownership of these opaque handles and the
+// OpenSHMEM process-global lifecycle.
 unsafe impl<T: Transport> Send for PeerConnection<T> {}
 
 // SAFETY: sharing a `&PeerConnection` across threads is sound under the
-// same invariant that makes the `Send` impl above sound: the crate's
-// API is externally serialized on the init thread (SHMEM_THREAD_FUNNELED
-// — other threads may exist, but only that thread may call the library;
-// see the module docs in `crate::init`). The worker is still
-// ThreadMode::Single. Nothing dereferences the
-// shared references concurrently. `Sync` is needed because the
-// `HotContext` snapshot `Arc`-shares the peer table for lock-free
-// hot-path reads.
+// same invariant that makes the `Send` impl above sound. FUNNELED: only
+// the init thread calls the library, and the worker is `ThreadMode::Single`.
+// SERIALIZED: another thread may call when the first is outside, not
+// concurrently; the UCX worker mutex covers the worker. Nothing
+// dereferences the shared references concurrently. This is not MULTIPLE.
+// `Sync` is needed because the `HotContext` snapshot `Arc`-shares the
+// peer table for lock-free hot-path reads.
 unsafe impl<T: Transport> Sync for PeerConnection<T> {}
 
 pub struct Bootstrap {

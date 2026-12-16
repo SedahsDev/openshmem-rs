@@ -25,11 +25,13 @@
 //! symheap helpers) therefore resolves through [`HotContext`] — a snapshot
 //! published once at the end of [`init`] and read through a single
 //! `AtomicPtr` load — and takes **no lifecycle lock at all**. In the
-//! default build the worker runs `ThreadMode::Single` behind a lock-free
-//! `StWorker`, so a hot call takes **zero locks of any kind**. With the
-//! opt-in `progress-thread` feature (#61) the worker is instead
-//! `Serialized` behind ucx-rs's `MtWorker` mutex: every worker touch
-//! (RMA, AMO, `quiet`, `fence`) takes that one mutex — the cost that
+//! default build, [`init`] and [`init_thread`]`(SINGLE|FUNNELED)` run the
+//! worker `ThreadMode::Single` behind a lock-free `StWorker`, so that hot
+//! call takes **zero locks of any kind**. [`init_thread`]`(SERIALIZED)` in
+//! the same binary publishes `LockedWorker`: every worker touch takes that
+//! mutex, including `quiet`'s flush. With the opt-in `progress-thread`
+//! feature (#61) the worker is Serialized behind the same mutex on every
+//! init, and the advertised level is not raised. That is the cost that
 //! keeps the feature off by default.
 //!
 //! The `STATE` mutex below is lifecycle-only: [`init`], [`finalize`], and the
@@ -39,21 +41,24 @@
 //! the lifecycle mutex (#43): a collective wait now drives the worker
 //! through the snapshot's transport, and no hot-path code holds `STATE`.
 //!
-//! ## Threading contract (SHMEM_THREAD_FUNNELED — `shmem_init`)
+//! ## Threading contract
 //!
 //! [`init`] provides FUNNELED (decision D1): other threads may exist, but
 //! only the thread that called [`init`] or [`init_thread`] may call the
-//! library. The worker is still `ThreadMode::Single` (slice 14 selects
-//! Serialized when the caller asked for it), so there is no worker mutex
-//! to license a library call from another thread. Cross-thread request
-//! access, which the pre-Single (#45-review) invariant allowed, is
-//! undefined behavior (see `PutmemRequest`'s contract note). This is not
-//! SERIALIZED and not MULTIPLE: [`init_thread`] reports FUNNELED for
-//! those requests until slices 14/15 and 25/26. The level is an
+//! library. That path's UCX worker is `ThreadMode::Single` behind
+//! `StWorker`, so there is no worker mutex. Cross-thread request access
+//! is undefined behavior. [`init_thread`]`(SERIALIZED)` provides
+//! SERIALIZED when the UCX grant is Serialized (or Multi): the worker is
+//! `LockedWorker`, another thread may call while the first is outside
+//! the library, and calls must not overlap. `init` and `finalize` stay
+//! on the same thread. MULTIPLE is not provided: a SERIALIZED or
+//! MULTIPLE request that the grant cannot support is reported as
+//! FUNNELED. The `progress-thread` feature keeps the worker Serialized
+//! internally and does not raise the advertised level. The level is an
 //! `AtomicI32` the no-ctx path does not load. The snapshot's lock-free
-//! reads are safe under this contract because publication happens-before
-//! [`init`] returns, and the snapshot allocation is never freed (see
-//! [`finalize`]'s leak note).
+//! reads are safe because publication happens-before [`init`] returns,
+//! and the snapshot allocation is never freed (see [`finalize`]'s leak
+//! note).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -129,16 +134,16 @@ pub(crate) struct ShmemState {
 // peers inside are deliberately `!Send`/`!Sync` UCX-backed types), and it
 // is sound ONLY because `ShmemState` is `pub(crate)` — nothing public
 // returns it, and no safe path exists to move it to another thread. A
-// move would already violate the crate's SHMEM_THREAD_FUNNELED contract
-// (only the init thread may call the library; the worker is still
-// ThreadMode::Single, master-thread-only, including the last drop).
-// This impl is the consumer-boundary assertion for that contract;
-// it is NOT a license to touch the PE's state from another thread, and
-// there is deliberately no `Sync` impl — none of the statics in this
-// crate require it, and this slice does not add one. SERIALIZED and
-// MULTIPLE are not provided yet (slices 14/15/25/26). If a shareable
-// surface is added, this impl and the Single-mode request must be
-// re-audited.
+// move would already violate the crate's threading contract (FUNNELED:
+// only the init thread may call the library, and the default worker is
+// ThreadMode::Single, master-thread-only, including the last drop;
+// SERIALIZED: another thread may call only when the first is outside,
+// not concurrently, and the worker mutex covers the worker). This impl
+// is the consumer-boundary assertion for that contract; it is NOT a
+// license to touch the PE's state concurrently, and there is deliberately
+// no `Sync` impl — none of the statics in this crate require it. MULTIPLE
+// is not provided. If a shareable surface is added, this impl and the
+// worker-mode request must be re-audited.
 unsafe impl Send for ShmemState {}
 
 /// Everything the post-init API surface needs, immutable until `finalize`.
@@ -334,12 +339,14 @@ pub fn init() -> Result<()> {
 /// Initialize and report the thread level this build actually provides.
 ///
 /// [`crate::thread::ThreadLevel::Single`] and [`crate::thread::ThreadLevel::Funneled`] are provided as
-/// requested. [`crate::thread::ThreadLevel::Serialized`] and [`crate::thread::ThreadLevel::Multiple`]
-/// are not implemented in this slice (the worker mode is unchanged), so
-/// the honest lower level is [`crate::thread::ThreadLevel::Funneled`]. The call still
-/// succeeds: the spec's return code is 0, and the caller reads the
-/// provided level. A second call returns [`Error::AlreadyInitialized`]
-/// and does not change the level the first call provided.
+/// requested. [`crate::thread::ThreadLevel::Serialized`] is provided when the
+/// transport's grant supports it (UCX: a Serialized worker). A grant that
+/// does not is reported as [`crate::thread::ThreadLevel::Funneled`]; init
+/// still succeeds. [`crate::thread::ThreadLevel::Multiple`] is not provided:
+/// the same Serialized grant is reported, never MULTIPLE. The
+/// `progress-thread` feature does not raise the level. A second call
+/// returns [`Error::AlreadyInitialized`] and does not change the level
+/// the first call provided.
 ///
 /// # Errors
 ///
@@ -347,9 +354,11 @@ pub fn init() -> Result<()> {
 /// Any other error is a real init failure, the same class as [`init`];
 /// the library is left uninitialized.
 pub fn init_thread(requested: crate::thread::ThreadLevel) -> Result<crate::thread::ThreadLevel> {
-    let provided = requested.provide();
-    init_with_level(provided)?;
-    Ok(provided)
+    // Pass the request through. The transport grant, not `provide()`,
+    // decides the level: clamping first would build a Single worker and
+    // then have nothing left to raise.
+    init_with_level(requested)?;
+    query_thread()
 }
 
 /// The thread level the last successful init provided.
@@ -425,13 +434,17 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     };
     crate::env::debug(format_args!("init: PMIx connected, {size} PEs"));
     let estimated_num_eps = size.saturating_sub(1).max(1);
-    let transport = match Backend::new(estimated_num_eps) {
+    let transport = match Backend::new_with_thread_level(estimated_num_eps, level) {
         Ok(transport) => transport,
         Err(error) => {
             let _ = client.disconnect(None);
             return Err(error);
         }
     };
+    // The grant may be lower than `level`. Store that, not the request.
+    // `shmem_init` passes FUNNELED and gets FUNNELED. The no-ctx path
+    // does not load this.
+    let level = transport.provided_thread_level(level);
     // The heap registers the internal sync block (barrier counters, #75,
     // plus the collective framework's block, #80) past the user-visible
     // capacity, so the user still gets exactly the requested

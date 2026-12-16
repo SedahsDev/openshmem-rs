@@ -6,11 +6,14 @@
 //! [`PROVIDED`], written once at init and read only by
 //! [`crate::init::query_thread`].
 //!
-//! This slice does not provide [`ThreadLevel::Serialized`] or
-//! [`ThreadLevel::Multiple`]. `init_thread` returns success and reports
-//! the honest lower level it actually provides ([`ThreadLevel::Funneled`])
-//! until slices 14/15 (SERIALIZED) and 25/26 (MULTIPLE) raise it. The
-//! worker mode is unchanged (`WORKER_THREAD_MODE` is slice 14's).
+//! This slice provides [`ThreadLevel::Serialized`] on UCX when the
+//! worker grant is Serialized (or Multi). [`ThreadLevel::Multiple`] is
+//! still not provided: `init_thread` reports SERIALIZED for that
+//! request until slice 25. libfabric still reports FUNNELED for both
+//! until slice 15. `provide` is that pre-transport lower bound; the
+//! UCX grant raises it after the worker is created. The worker mode is
+//! chosen in `src/transport/ucx.rs`, not here. The no-ctx path does not
+//! load the level.
 //!
 //! The context registry holds exactly one context, the default, whose
 //! resources are the process transport already owned by `ShmemState`.
@@ -40,8 +43,9 @@ pub enum ThreadLevel {
     /// `init_thread` may call the library. Provided by `shmem_init` and
     /// by `init_thread(FUNNELED)`.
     Funneled = 1,
-    /// Any thread may call, but not concurrently. Not provided by this
-    /// slice: the worker is still `ThreadMode::Single`.
+    /// Any thread may call, but not concurrently. Provided by
+    /// `init_thread(SERIALIZED)` when the transport grant supports it
+    /// (UCX: a Serialized worker). Not by `shmem_init`.
     Serialized = 2,
     /// Concurrent calls. Not provided by this slice.
     Multiple = 3,
@@ -73,13 +77,15 @@ impl ThreadLevel {
         }
     }
 
-    /// The level this build actually provides for `requested`.
+    /// The level `provide` reports before the transport grant.
     ///
     /// `SINGLE` and `FUNNELED` are provided as requested. `SERIALIZED`
-    /// and `MULTIPLE` are not implemented here, so the honest lower
-    /// level is `FUNNELED` (the same worker `shmem_init` creates). The
-    /// call still succeeds: the spec's return code is 0, and the caller
-    /// reads `*provided`.
+    /// and `MULTIPLE` are FUNNELED here: this is the libfabric answer
+    /// until slice 15, and the floor UCX uses when the grant is only
+    /// Single. UCX raises a Serialized grant in
+    /// `UcxTransport::provided_thread_level`, not in this method. A
+    /// mutant that returns the requested level from `provide` would
+    /// advertise SERIALIZED on libfabric, which has not asked for it.
     pub const fn provide(self) -> Self {
         match self {
             Self::Single => Self::Single,
@@ -208,9 +214,10 @@ mod tests {
 
     #[test]
     fn serialized_and_multiple_provide_funneled() {
-        // Honest lower level: this slice does not change the worker.
-        // A mutant that returns the requested level fails here and in
-        // tests-c/query_thread.c.
+        // Floor, not the UCX grant. A mutant that returns Serialized
+        // here would advertise it on libfabric. The UCX raise is
+        // `default_worker_is_stworker_and_serialized_follows_the_request`
+        // and tests-c/init_serialized.c.
         assert_eq!(ThreadLevel::Single.provide(), ThreadLevel::Single);
         assert_eq!(ThreadLevel::Funneled.provide(), ThreadLevel::Funneled);
         assert_eq!(ThreadLevel::Serialized.provide(), ThreadLevel::Funneled);
