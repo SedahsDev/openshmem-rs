@@ -390,9 +390,10 @@ def check(inc, cc, cxx, quiet=False):
 
             if not quiet:
                 print("%-10s %s: %d prototypes (%d deprecated), %d macros added (%d constants, %d deprecated, "
-                      "%d generics, %d implementation) -> %s"
+                      "%d handles, %d generics, %d implementation) -> %s"
                       % (mode, " ".join(compiler + list(defines)), len(d.names), len(d.deprecated), len(added),
-                         len(added & constants), len(added & deprecated), len(added & generics),
+                         len(added & constants), len(added & deprecated), len(added & handles),
+                         len(added & generics),
                          len(added & (ALLOWLIST | C11_ALLOWLIST)), "FAIL" if p else "ok"))
             problems += ["%s: %s" % (mode, x) for x in p]
     finally:
