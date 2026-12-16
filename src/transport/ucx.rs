@@ -417,15 +417,16 @@ impl UcxTransport {
     }
 
     /// Post an ownership-transferring UCX operation and drive it to
-    /// completion on the owning thread.
+    /// completion inside one `with` closure.
     ///
     /// Current ucx-rs has no single-request wait: an operation hands back a
     /// [`Completion`] whose pending arm owns the data, and the caller
     /// progresses the worker and polls `try_complete`. The closure receives
-    /// the [`ucx_sys::worker::Worker`] directly (no lock is taken — the
-    /// single-thread contract on [`UcxTransport`] is what makes the whole
-    /// drive loop sound), so posting and completion happen inside one
-    /// `with_worker` closure. The loop is unbounded, like the previous
+    /// the [`ucx_sys::worker::Worker`] directly: on the Single arm no lock
+    /// is taken (FUNNELED: only the init thread calls), on the Serialized
+    /// arm the `LockedWorker` mutex is held for the whole drive loop. So
+    /// posting and completion happen inside one `with_worker` closure. The
+    /// loop is unbounded, like the previous
     /// `wait_request` retry wrapper: RMA completion is guaranteed once the
     /// peer endpoint is healthy.
     ///
@@ -470,9 +471,12 @@ impl UcxTransport {
             let bytes = unsafe { std::slice::from_raw_parts(source, len) };
             self.post_nbi(
                 || flush_worker(worker),
-                // SAFETY: the owning thread runs this closure (single-thread
-                // contract); the buffer outlives the operation (above); the
-                // endpoint and rkey belong to this worker.
+                // SAFETY: this closure runs inside `worker.with`: on the
+                // Single arm only the init thread enters (FUNNELED, no
+                // lock); on the Serialized arm the `LockedWorker` mutex is
+                // held for the closure. Either way no other thread drives
+                // this worker meanwhile. The buffer outlives the operation
+                // (above); the endpoint and rkey belong to this worker.
                 || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) },
             )
         })
@@ -892,19 +896,9 @@ impl Transport for UcxTransport {
         &self,
         requested: crate::thread::ThreadLevel,
     ) -> crate::thread::ThreadLevel {
-        use crate::thread::ThreadLevel;
-        // Never raise SINGLE or FUNNELED. Never return MULTIPLE.
-        match requested {
-            ThreadLevel::Single => ThreadLevel::Single,
-            ThreadLevel::Funneled => ThreadLevel::Funneled,
-            ThreadLevel::Serialized | ThreadLevel::Multiple => {
-                if self.worker_ceiling >= ThreadLevel::Serialized {
-                    ThreadLevel::Serialized
-                } else {
-                    ThreadLevel::Funneled
-                }
-            }
-        }
+        // The shared decision: never raise SINGLE or FUNNELED, never
+        // return MULTIPLE. The ceiling is this worker's grant.
+        requested.granted(self.worker_ceiling)
     }
 
     /// The packed worker address for the bootstrap exchange; the blob
@@ -1039,20 +1033,23 @@ impl Transport for UcxTransport {
         }
         let params = RequestParamBuilder::new().build();
         let (address, rkey) = Self::remote(peer, target)?;
-        // Post on the owning thread and keep only the RAW request handle.
+        // Post inside `with` and keep only the RAW request handle.
         // ucx-rs's `OwningRequest` stores the `&Worker` reborrow of the
         // `with_worker` closure, so it cannot leave this closure soundly
         // (its own compile_fail doctest pins exactly that escape); a
         // request that must survive between polls holds the plain handle
         // instead, and every later touch (poll, progress, cancel, free)
-        // runs inside `with_worker` again on the same owning thread — see
-        // `UcxPutOp`. The closure's `_worker` binding exists for the
-        // single-thread contract, not to be used.
+        // runs inside `with` again on the thread that holds the `!Send`
+        // `UcxPutOp` — see `UcxPutOp`. The closure's `_worker` binding is
+        // the proof that the worker is held, not something to use.
         let request = self.worker.with(|_worker| {
-            // SAFETY: this closure runs on the PE's owning thread
-            // (single-thread contract); `data` is owned below at a stable
-            // heap address for as long as the request may be in flight, and
-            // the endpoint/rkey belong to this worker.
+            // SAFETY: this closure runs inside `worker.with`: the Single
+            // arm is entered only by the init thread (FUNNELED, no lock),
+            // the Serialized arm holds the `LockedWorker` mutex for the
+            // closure, so no other thread drives this worker meanwhile.
+            // `data` is owned below at a stable heap address for as long
+            // as the request may be in flight, and the endpoint/rkey
+            // belong to this worker.
             unsafe { post_raw_put(&peer.endpoint, &data, address, rkey, &params) }
         })?;
         Ok(UcxPutOp {
@@ -1078,11 +1075,13 @@ impl Transport for UcxTransport {
         let params = RequestParamBuilder::new().build();
         let (address, rkey) = Self::remote(peer, target)?;
         let mut bytes = vec![0_u8; len];
-        // As `put_nb`: post on the owning thread, keep only the raw handle.
+        // As `put_nb`: post inside `with`, keep only the raw handle.
         let request = self.worker.with(|_worker| {
-            // SAFETY: as the put path — the owning thread runs this closure,
-            // `bytes` is owned below at a stable heap address for the life
-            // of the request, and the endpoint/rkey belong to this worker.
+            // SAFETY: as the put path — the worker is held for this
+            // closure (Single arm: init thread only; Serialized arm: the
+            // `LockedWorker` mutex), `bytes` is owned below at a stable
+            // heap address for the life of the request, and the
+            // endpoint/rkey belong to this worker.
             unsafe { post_raw_get(&peer.endpoint, &mut bytes, address, rkey, &params) }
         })?;
         Ok(UcxGetOp {
@@ -1958,9 +1957,11 @@ fn amo_fetch_on<R: Rounds>(
         // `amo_fand*` / `amo_for*` are the same owned-fetch path as
         // `amo_fxor*` with `AtomicOp::And` / `Or` (ucx-rs #240).
         // `UCX_ATOMIC_MODE` does not change the opcode. On a host
-        // with no device-atomic iface, `device` still uses CPU
-        // software emulation (measured: `sysv/memory`). `tcp` has no
-        // UCT atomics; UCP emulates the fetch over AM.
+        // with no device-atomic iface, `device` selects the AM
+        // emulation lane `amo_am(sysv/memory)` (measured; the default
+        // and `cpu` modes use the UCT lane `amo(sysv/memory
+        // posix/memory)`). `tcp` has no UCT atomics; UCP emulates the
+        // fetch over AM (`amo_am(tcp/...)`).
         (FetchAmoOp::And, AmoWidth::W32) => {
             let completion = peer
                 .endpoint

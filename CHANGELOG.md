@@ -45,6 +45,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the context methods. libfabric's `ctx_create` returns
   `Error::CtxUnsupported` until slice 17. There are no C symbols yet
   (slice 18).
+- **Libfabric thread level follows the request (#142, slice 15 of #126),
+  on the same provided-level path as UCX.** `init_thread(SERIALIZED)`
+  hints `FI_THREAD_DOMAIN` and provides `SERIALIZED` when the grant is
+  `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (stronger; `tcp;ofi_rxm` 1.22.0
+  returns SAFE for a DOMAIN hint with no data-progress hint). If neither
+  is granted, the call provides `FUNNELED` and still succeeds; a DOMAIN
+  hint no provider matches is retried unhinted. `SINGLE` and `FUNNELED`
+  keep today's grant. `shmem_init` stays `FUNNELED`.
+  `init_thread(MULTIPLE)` provides that SERIALIZED answer when the grant
+  allows, otherwise `FUNNELED`, never `MULTIPLE`. The `progress-thread`
+  feature still hints and requires `FI_THREAD_SAFE` and still takes no
+  crate lock. No `Cell`/`RefCell` is replaced. Both backends now
+  implement `Transport::new_with_thread_level` and
+  `provided_thread_level` (no default bodies), reduce their grant to a
+  ceiling, and share one decision, `ThreadLevel::granted`. The public
+  `ThreadLevel::provide` (the pre-transport FUNNELED floor) is removed.
+  `tests-c/init_serialized.c` now has its second thread put, quiet and
+  get, and runs on both transports. Version macros stay 1/3.
 - **UCX worker mode follows the requested thread level (#141, slice 14 of
   #126).** `init_thread(SERIALIZED)` creates the UCX worker
   `ThreadMode::Serialized`, wraps it in `LockedWorker`, and provides

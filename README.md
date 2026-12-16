@@ -5,8 +5,11 @@ An OpenSHMEM-style PGAS library for Rust, built on the SedahsDev `pmix-rs`,
 1.3 C library (`openshmem-c`, see below).
 
 The Rust API is OpenSHMEM-*style*: one job-wide team and no communication
-contexts. `init` provides FUNNELED; `init_thread` and `query_thread` report
-that level (`SERIALIZED` and `MULTIPLE` are not provided yet). It makes no
+contexts. `init` provides FUNNELED. `init_thread(SERIALIZED)` provides
+SERIALIZED when the transport's grant supports it (UCX: a Serialized worker;
+libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain) and FUNNELED
+otherwise; `MULTIPLE` is never provided (see the threading bullet in
+`docs/CONFORMANCE.md`). `query_thread` reports the level provided. It makes no
 claim of conformance to any OpenSHMEM version. The conformance claim belongs
 to the C library, and it is for OpenSHMEM **1.3**. Teams, contexts, and the
 other 1.4+ features are not provided (see

@@ -55,14 +55,20 @@
 //! `shmem_init` provides FUNNELED: other threads may exist, but all
 //! library interaction happens on the init thread, and the UCX worker
 //! on that path is `ThreadMode::Single` behind `StWorker` (no lock).
-//! `init_thread(SERIALIZED)` on UCX publishes a Serialized worker and
-//! the UCX `LockedWorker` mutex; another thread may
-//! call when the first is outside the library, not concurrently.
-//! MULTIPLE is not advertised. The `progress-thread` feature keeps the
-//! UCX worker Serialized internally and does not raise the advertised
-//! level. libfabric's grant is unchanged until slice 15. The trait
-//! itself adds no synchronization. The no-ctx path does not load the
-//! thread level. The concrete types carry the `!Send`/`!Sync` pins.
+//! `init_thread(SERIALIZED)` provides SERIALIZED when the backend's
+//! grant supports it, through one path for both backends:
+//! [`Transport::new_with_thread_level`] builds for the request,
+//! [`Transport::provided_thread_level`] reports what the grant allows
+//! (via [`crate::thread::ThreadLevel::granted`]). UCX then publishes a
+//! Serialized worker behind the `LockedWorker` mutex; libfabric opens a
+//! `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain and takes no crate
+//! lock. Another thread may call when the first is outside the library,
+//! not concurrently. A lower grant is reported as FUNNELED. MULTIPLE is
+//! not advertised. The `progress-thread` feature keeps the UCX worker
+//! Serialized and the libfabric domain `FI_THREAD_SAFE` internally and
+//! does not raise the advertised level. The trait itself adds no
+//! synchronization. The no-ctx path does not load the thread level.
+//! The concrete types carry the `!Send`/`!Sync` pins.
 //!
 //! ## Worker/progress mapping
 //!
@@ -74,8 +80,9 @@
 //! has **no worker object** — its
 //! handle is a thin progress surface over the endpoint's bound
 //! completion queue (progress = one `FI_PROGRESS_MANUAL` CQ drain),
-//! handed out directly under the same master-thread-only contract; no
-//! UCX worker concept is faked.
+//! handed out directly with no crate lock (the calling thread is the
+//! init thread at FUNNELED, or the one thread inside the library at
+//! SERIALIZED); no UCX worker concept is faked.
 
 mod private {
     /// Sealing marker: closes the [`Transport`](super::Transport) impl set
@@ -289,8 +296,12 @@ pub(crate) trait PutOpHandle {
     /// without a round. `Ok(true)` once the put has completed; polling after
     /// completion keeps returning `Ok(true)`.
     ///
-    /// Must be called on the PE's owning thread (the single-thread
-    /// contract; the backends take no locks).
+    /// The handle is `!Send`: it is polled on the thread that posted it.
+    /// On the FUNNELED path that is the init thread and the backends
+    /// take no lock (UCX `StWorker`; libfabric's provider grant). On
+    /// the UCX SERIALIZED path the poll's progress round holds the
+    /// worker mutex; on libfabric SERIALIZED the program's
+    /// non-concurrent calls serialize it (`FI_THREAD_DOMAIN`/`SAFE`).
     fn poll(&mut self) -> Result<bool>;
     /// Drop-time fail-safe for a possibly in-flight put, consuming the
     /// live handle per the backend's discipline (UCX cancels and
@@ -347,40 +358,44 @@ pub(crate) trait Transport: private::Sealed {
     /// Startup hook: create the backend's context/resources.
     ///
     /// `estimated_num_eps` is a sizing hint for the number of peer
-    /// connections this PE will create. This is the FUNNELED constructor:
-    /// it does not ask for a Serialized worker. [`Self::new_with_thread_level`]
-    /// is what `init_thread` calls.
+    /// connections this PE will create. This is the FUNNELED shorthand:
+    /// it does not ask for a Serialized worker or a threading hint.
+    /// `init` and `init_thread` call [`Self::new_with_thread_level`]
+    /// instead, so outside unit tests nothing calls this (hence the
+    /// `dead_code` allow); it stays for the many single-PE tests that
+    /// need a FUNNELED transport.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(estimated_num_eps: usize) -> Result<Self>
     where
         Self: Sized;
 
     /// Create the backend for `requested`.
     ///
-    /// The default ignores the level and calls [`Self::new`]. UCX selects
-    /// the worker mode from `requested` and the `progress-thread` feature.
-    /// libfabric keeps today's grant until slice 15 overrides this.
+    /// Required, so no backend can silently ignore the request. UCX
+    /// selects the worker mode from `requested` and the `progress-thread`
+    /// feature. libfabric selects the `fi_getinfo` threading hint
+    /// (`FI_THREAD_DOMAIN` for SERIALIZED/MULTIPLE, `FI_THREAD_SAFE`
+    /// under `progress-thread`, none otherwise). A grant lower than the
+    /// request is not an error here; [`Self::provided_thread_level`]
+    /// reports it.
     fn new_with_thread_level(
         estimated_num_eps: usize,
         requested: crate::thread::ThreadLevel,
     ) -> Result<Self>
     where
-        Self: Sized,
-    {
-        let _ = requested;
-        Self::new(estimated_num_eps)
-    }
+        Self: Sized;
 
     /// The level this backend actually provides for `requested`.
     ///
-    /// Default is [`crate::thread::ThreadLevel::provide`]: SINGLE and
-    /// FUNNELED as requested, SERIALIZED and MULTIPLE as FUNNELED. UCX
-    /// overrides it from the worker grant. Not a hot-path call.
+    /// Required. Both backends reduce their grant to a ceiling (UCX:
+    /// the granted worker mode; libfabric: the granted domain threading
+    /// model) and return [`crate::thread::ThreadLevel::granted`] of it,
+    /// so the SINGLE/FUNNELED/never-MULTIPLE rules live in one place.
+    /// Not a hot-path call.
     fn provided_thread_level(
         &self,
         requested: crate::thread::ThreadLevel,
-    ) -> crate::thread::ThreadLevel {
-        requested.provide()
-    }
+    ) -> crate::thread::ThreadLevel;
 
     /// The backend-owned address blob for the bootstrap exchange,
     /// **including the heap's remote-access record** (libfabric packs

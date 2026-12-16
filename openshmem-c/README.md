@@ -504,10 +504,15 @@ on any of these:
   surfaces have no store opcode). `dest`
   must be a naturally aligned symmetric object (heap or global/static).
 - **Threading.** `shmem_init` provides FUNNELED. `shmem_init_thread` and
-  `shmem_query_thread` are exported. Other threads may exist; only the
-  init thread may call the library. This is not `SHMEM_THREAD_SINGLE`
-  (that level forbids other threads). `SERIALIZED` and `MULTIPLE` are
-  not provided yet. The 1.3 claim does not cover the thread API (slice 22).
+  `shmem_query_thread` are exported. After `shmem_init`, other threads may
+  exist; only the init thread may call the library. This is not
+  `SHMEM_THREAD_SINGLE` (that level forbids other threads).
+  `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` provides `SERIALIZED` when
+  the transport's grant supports it (UCX: a Serialized worker; libfabric:
+  a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain) and `FUNNELED`
+  otherwise; `MULTIPLE` requests get the same answer and `MULTIPLE` is
+  never provided (see `docs/CONFORMANCE.md`, **Threading**). The 1.3
+  claim does not cover the thread API (slice 22).
 
 ## Environment variables
 

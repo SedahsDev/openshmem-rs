@@ -15,12 +15,15 @@
 #     exited improperly / endpoint close drain timed out) — the
 #     openshmem-dvm-gates criterion.
 #   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
-#     multiple, bad), at every np. serialized/multiple expect SERIALIZED when
-#     the linked library is UCX (#141) and FUNNELED on libfabric (slice 15).
-#     CI only links tests-c; this is the DVM run.
-#   * tests-c/init_serialized.c (#141), UCX build only: init_thread(SERIALIZED)
-#     provides SERIALIZED, and a second thread's shmem_my_pe returns while the
-#     first is outside the library. Skipped when the linked library is not UCX.
+#     multiple, bad), at every np. serialized/multiple expect SERIALIZED on
+#     both transports: UCX (#141, Serialized worker) and libfabric (#142,
+#     FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). CI only links tests-c;
+#     this is the DVM run.
+#   * tests-c/init_serialized.c (#141, #142), every build: init_thread
+#     (SERIALIZED) provides SERIALIZED, and a second thread's put + quiet +
+#     get complete and deliver while the first is outside the library.
+#   * tests-c/lf_thread_level.c (#142), libfabric build only: the level rows
+#     plus the grant debug line (tcp;ofi_rxm took the SAFE path).
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 #   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
 #     this slice exports, one OK line per PE.
@@ -78,22 +81,24 @@ for np in "${nps[@]}"; do
     done
 done
 
-# query_thread.c (#140, levels updated by #141): one process per mode (PMIx
-# cannot re-init). Each PE prints "query_thread <mode> provided=<level>" and
-# exits 0. The bad mode's follow-up is init_thread(SINGLE), so a secret
-# FUNNELED init fails inside the binary (rc != 0), not only in this grep.
-# UCX provides SERIALIZED for serialized/multiple; libfabric still provides
-# FUNNELED. Detect the linked library so one script stays green on both.
+# query_thread.c (#140, levels updated by #141 and #142): one process per
+# mode (PMIx cannot re-init). Each PE prints "query_thread <mode>
+# provided=<level>" and exits 0. The bad mode's follow-up is
+# init_thread(SINGLE), so a secret FUNNELED init fails inside the binary
+# (rc != 0), not only in this grep. Both transports provide SERIALIZED for
+# serialized/multiple (one provided-level path, Transport::provided_thread_level).
+# The linked library is still detected: the libfabric-only rows below need it.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
     "$here/tests-c/query_thread.c"; then
     echo "BUILD FAIL query_thread"
     exit 1
 fi
 osh_lib=$(ldd "$out/query_thread" | sed -n 's/.*libopenshmem\.so[^ ]* => \([^ ]*\).*/\1/p' | head -1)
-ser_expect=1
-if [ -n "$osh_lib" ] && ldd "$osh_lib" | grep -q 'libucp\.so'; then
-    ser_expect=2
+osh_lf=0
+if [ -n "$osh_lib" ] && ldd "$osh_lib" | grep -q 'libfabric\.so'; then
+    osh_lf=1
 fi
+ser_expect=2
 qt_modes=(init single funneled serialized multiple bad)
 for np in "${nps[@]}"; do
     for mode in "${qt_modes[@]}"; do
@@ -118,28 +123,67 @@ for np in "${nps[@]}"; do
     done
 done
 
-# init_serialized.c (#141): UCX only. libfabric still provides FUNNELED.
-if [ "$ser_expect" = 2 ]; then
-    if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
-        -o "$out/init_serialized" "$here/tests-c/init_serialized.c"; then
-        echo "BUILD FAIL init_serialized"
+# init_serialized.c (#141, #142): every build. The second thread's put +
+# quiet + get must complete and the predecessor's put must land.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+    -o "$out/init_serialized" "$here/tests-c/init_serialized.c"; then
+    echo "BUILD FAIL init_serialized"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    name="init_serialized"
+    log="$out/init_serialized.np$np.log"
+    timeout 120 "$here/bin/oshrun" -np "$np" "$out/init_serialized" \
+        > "$log" 2>&1 < /dev/null
+    rc=$?
+    noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+    got=$(grep -c "init_serialized ok pe=" "$log")
+    verdict=PASS
+    if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+        verdict=FAIL
+        fail=1
+    fi
+    printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+        "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+done
+
+# lf_thread_level.c (#142): libfabric only. init_thread(SERIALIZED) provides
+# SERIALIZED. SMA_DEBUG prints the grant. tcp;ofi_rxm raises a DOMAIN request
+# to FI_THREAD_SAFE; the row says so. A DOMAIN-only provider (sockets, shm,
+# udp;ofi_rxd grant DOMAIN when asked) is not this DVM provider — the unit
+# test's fake grant covers that branch, and a sockets child covers the real
+# grant when that provider opens.
+if [ "$osh_lf" -eq 1 ]; then
+    if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/lf_thread_level" \
+        "$here/tests-c/lf_thread_level.c"; then
+        echo "BUILD FAIL lf_thread_level"
         exit 1
     fi
     for np in "${nps[@]}"; do
-        name="init_serialized"
-        log="$out/init_serialized.np$np.log"
-        timeout 120 "$here/bin/oshrun" -np "$np" "$out/init_serialized" \
-            > "$log" 2>&1 < /dev/null
-        rc=$?
-        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
-        got=$(grep -c "init_serialized ok pe=" "$log")
-        verdict=PASS
-        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
-            verdict=FAIL
-            fail=1
-        fi
-        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
-            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+        for mode in serialized multiple funneled; do
+            name="lf_thread_level/$mode"
+            log="$out/lf_thread_level.$mode.np$np.log"
+            timeout 120 env SMA_DEBUG=1 SHMEM_DEBUG=1 "$here/bin/oshrun" -np "$np" \
+                "$out/lf_thread_level" "$mode" > "$log" 2>&1 < /dev/null
+            rc=$?
+            got=$(grep -c "lf_thread $mode provided=" "$log")
+            grant=$(grep -c "threading Safe" "$log" || true)
+            verdict=PASS
+            if [ "$rc" -ne 0 ] || [ "$got" -ne "$np" ]; then
+                verdict=FAIL
+                fail=1
+            fi
+            if [ "$mode" = serialized ] && [ "$grant" -eq 0 ]; then
+                verdict=FAIL
+                fail=1
+            fi
+            note=""
+            if [ "$mode" = serialized ]; then
+                note=" grant=FI_THREAD_SAFE (tcp;ofi_rxm raised a DOMAIN request; sockets unit test covers a real DOMAIN grant)"
+            fi
+            printf '%-4s np%-2s %-24s rc=%-3s lines=%s safe=%s%s  (%s)\n' \
+                "$verdict" "$np" "$name" "$rc" "$got" "$grant" "$note" "$log"
+        done
     done
 fi
 

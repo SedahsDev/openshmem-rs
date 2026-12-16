@@ -97,9 +97,12 @@ Transport selection determines which claims a run can validate:
 
 - `self` and `cma` are loopback-only transports. They are useful for local
   single-process checks, but cannot validate cross-process RMA.
-- `tcp` can provide cross-process zcopy RMA, but it provides no AMO support,
-  so it is not a full production validation path for this crate's atomic
-  API. (The `self` transport does serve 4- and 8-byte atomics, on the
+- `tcp` can provide cross-process zcopy RMA. UCT `tcp` has no atomic
+  capabilities; UCP still completes AMOs over it, including fetch-and/or,
+  by active-message emulation (`amo_am(tcp/...)`, target-side
+  `ucs_atomic_*`). That is not a production offload path, so `tcp` is not
+  a full production validation path for this crate's atomic API. (The
+  `self` transport does serve 4- and 8-byte atomics, on the
   `self/memory` lane under UCX 1.16.0 and 1.20.1; that still says nothing
   about `ib/rc` NIC atomics.)
 - `ib/rc` and `rc_verbs` are the expected RDMA transports for full production

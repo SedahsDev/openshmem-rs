@@ -111,8 +111,11 @@
 //! mutex), and state resolution is a lock-free read of the immutable
 //! snapshot published at init (see the `init` module docs); peer lookup
 //! is one dense-array index. `init_thread(SERIALIZED)` in the same binary
-//! publishes a Serialized worker: every RMA/AMO/quiet takes that one
-//! mutex, and quiet holds it for the flush. The lifecycle mutex guards
+//! publishes a Serialized UCX worker: every RMA/AMO/quiet takes that one
+//! mutex, and quiet holds it for the flush. On libfabric that request
+//! changes only the threading hint and grant (`FI_THREAD_DOMAIN` or
+//! `FI_THREAD_SAFE`); the libfabric path takes no crate lock at any
+//! level. The lifecycle mutex guards
 //! only `init`/`finalize` and the heap-mutating allocation calls; posted
 //! AMOs are `ucp_atomic_post` calls with no shared state of their own,
 //! while the nb-request teardown ledger is a lock-free atomic counter.
@@ -130,14 +133,18 @@
 //!
 //! `shmem_init` provides FUNNELED (decision D1). Other threads may exist
 //! and run non-OpenSHMEM code. Only the thread that called `init` or
-//! `init_thread` may call the library on that path. The worker is
+//! `init_thread` may call the library on that path. The UCX worker is
 //! `ThreadMode::Single` behind the lock-free `StWorker`, so a library
 //! call from another thread is undefined behavior. `init_thread(SERIALIZED)`
-//! provides SERIALIZED when UCX grants it: another thread may call while
-//! the first is outside the library, not concurrently. `init_thread(MULTIPLE)`
-//! provides SERIALIZED, not MULTIPLE. libfabric still provides FUNNELED
-//! for those requests until slice 15. The no-ctx put/get path does not
-//! load the level and does not take a lock of its own.
+//! provides SERIALIZED when the transport grants it (UCX: a Serialized
+//! worker; libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain):
+//! another thread may call while the first is outside the library, not
+//! concurrently. Otherwise it provides FUNNELED and init still succeeds.
+//! `init_thread(MULTIPLE)` gets that same answer, never MULTIPLE. A
+//! `FI_THREAD_SAFE` grant is not a reason to advertise MULTIPLE: the
+//! libfabric `Cell`/`RefCell` hot state stays, ordered by the program's
+//! serialization. The no-ctx put/get path does not load the level and
+//! does not take a lock of its own.
 //!
 //! Under the Single-mode worker the contract is LOAD-BEARING: **every
 //! library interaction — posts, gets, quiet, held non-blocking request
