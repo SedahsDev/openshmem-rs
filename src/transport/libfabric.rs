@@ -5397,7 +5397,7 @@ mod tests {
     /// defaults would need about 9 GB in a unit test. libfabric reads that
     /// size from its environment once per process, so it is set on a
     /// child. The knob does not touch the wait-fd path: with it set, main
-    /// still fails the 49th create with `-FI_EINVAL` (PR body).
+    /// still fails a create with `-FI_EINVAL` (PR body).
     #[test]
     fn loopback_many_contexts_are_created_and_used() {
         let exe = std::env::current_exe().expect("test binary path");
@@ -5431,9 +5431,10 @@ mod tests {
     /// - [`MANY_CONTEXTS`] contexts are live at once, and each one's first
     ///   touch (rxm's lazy connection to the default endpoint), a posted
     ///   add, an nbi put and its quiet all succeed; the values land. With
-    ///   `FI_WAIT_UNSPEC` counters (main) the 49th `ctx_create` fails with
+    ///   `FI_WAIT_UNSPEC` counters (main) a create fails with
     ///   `-FI_EINVAL` at `fi_enable` (`ofi_wait_get_fid_fds`,
-    ///   `prov/util/src/util_wait.c:826-833`).
+    ///   `prov/util/src/util_wait.c:826-833`): the 50th here, the 49th
+    ///   per PE under prterun.
     /// - Then every counter the backend opened (default TX and RX, each
     ///   context's TX and RX) refuses `fi_cntr_wait` with `-FI_ENOSYS`,
     ///   the `FI_WAIT_NONE` ops table's `fi_no_cntr_wait`
