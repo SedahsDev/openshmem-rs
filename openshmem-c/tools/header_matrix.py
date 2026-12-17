@@ -41,8 +41,9 @@ each must compile clean under -Wall -Wextra -Werror -pedantic:
     SHMEM_CTX_* are 1L, 2L, 4L, SHMEM_SYNC_SIZE is an integer constant
     expression at least as large as every other pSync size, the version is
     still 1.3 (decision D6), the thread levels work as `case` labels,
-    shmem_ctx_t / SHMEM_CTX_DEFAULT work in a declaration and an
-    initializer, and shmem_ctx_create / shmem_init_thread accept them.
+    shmem_ctx_t / SHMEM_CTX_DEFAULT work in a declaration, an initializer
+    and a file-scope static initializer (SHMEM_CTX_DEFAULT is a constant
+    expression, #145), and shmem_ctx_create / shmem_init_thread accept them.
   * deprecated_warns (must FAIL, compiled with only
     -Werror=deprecated-declarations): calls shmem_int_fadd. The diagnostic
     must name it as deprecated.
@@ -294,6 +295,8 @@ CONSTANTS_14_TU = """#include <shmem.h>
 #error "SHMEM_MAJOR_VERSION / SHMEM_MINOR_VERSION moved before the 1.4 claim"
 #endif
 long oshrs_psync[SHMEM_SYNC_SIZE];
+static shmem_ctx_t oshrs_static_ctx = SHMEM_CTX_DEFAULT;
+static const shmem_ctx_t oshrs_static_ctxs[2] = {SHMEM_CTX_DEFAULT, SHMEM_CTX_DEFAULT};
 int oshrs_probe_14(shmem_ctx_t ctx, int requested);
 int oshrs_probe_14(shmem_ctx_t ctx, int requested) {
     shmem_ctx_t made = SHMEM_CTX_DEFAULT;
@@ -308,7 +311,8 @@ int oshrs_probe_14(shmem_ctx_t ctx, int requested) {
     }
     rc = shmem_init_thread(requested, &provided) + shmem_ctx_create(options, &made);
     shmem_query_thread(&provided);
-    return rc + provided + (made == ctx) + (int)oshrs_psync[0];
+    return rc + provided + (made == ctx) + (oshrs_static_ctx == SHMEM_CTX_DEFAULT)
+        + (oshrs_static_ctxs[1] == ctx) + (int)oshrs_psync[0];
 }
 """
 

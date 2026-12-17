@@ -116,6 +116,9 @@ extern "C" {
 
 /* Library handles (library_handles.tex). */
 extern const shmem_ctx_t SHMEM_CTX_DEFAULT;
+/* The same handles as constant expressions (usable in static initializers);
+ * each object above holds the same value. */
+#define SHMEM_CTX_DEFAULT ((shmem_ctx_t) (uintptr_t) 1)
 
 /* backmatter.tex */
 SHMEM_DEPRECATED int _my_pe(void);

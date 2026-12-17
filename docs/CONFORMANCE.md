@@ -249,9 +249,11 @@ These are OpenSHMEM 1.4 and later features. The 1.4 ones are declared in
 `shmem.h` (#128). Apart from `shmem_init_thread` / `shmem_query_thread`
 (#140), `shmem_sync` / `shmem_sync_all` (#138), `shmem_TYPENAME_test` and the
 widened `wait_until` types (#136), `shmem_calloc` (#137), the non-ctx
-`shmem_TYPENAME_atomic_*` names other than the bitwise ones (#133), and
+`shmem_TYPENAME_atomic_*` names other than the bitwise ones (#133),
 the non-ctx bitwise `shmem_TYPENAME_atomic_{and,or,xor}` /
-`fetch_{and,or,xor}` names (#134), they are
+`fetch_{and,or,xor}` names (#134), and `shmem_ctx_create` /
+`shmem_ctx_destroy` / `shmem_ctx_quiet` / `shmem_ctx_fence` with the
+`SHMEM_CTX_DEFAULT` handle (#145), they are
 not exported by `libopenshmem` yet
 (`openshmem-c/spec/expected-missing.txt`), so a program that calls one does
 not link. The claim above neither requires nor includes any of them. The later
@@ -267,7 +269,13 @@ one of the 226, and it is declared in `shmem.h`.)
 - `shmem_TYPENAME_test` and the ten new `wait_until` types are exported
   (#136). They are 1.4 and not part of this 1.3 claim.
 - `shmem_calloc` is exported (#137). It is 1.4 and not part of this 1.3 claim.
-- communication contexts, `shmem_ctx_*` (1.4)
+- communication contexts, `shmem_ctx_*` (1.4): `shmem_ctx_create`,
+  `shmem_ctx_destroy`, `shmem_ctx_quiet`, `shmem_ctx_fence` and the
+  `SHMEM_CTX_DEFAULT` handle are exported (#145). A failed
+  `shmem_ctx_create` returns nonzero and the library stays usable;
+  `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)` is a fatal usage error. The
+  context RMA and AMO routines are not exported yet. They are 1.4 and not
+  part of this 1.3 claim.
 - the non-ctx `shmem_TYPENAME_atomic_*` names for fetch, set, compare_swap,
   swap, fetch_inc, inc, fetch_add and add are exported (#133). They are 1.4
   and not part of this 1.3 claim.
@@ -286,7 +294,9 @@ one of the 226, and it is declared in `shmem.h`.)
 - later additions such as sessions and scans (1.6)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
-one job-wide team and no communication contexts. `init` provides FUNNELED;
+one job-wide team. Its public context API is `ctx::ctx_create` /
+`ctx::ctx_destroy` and `rma::ctx_quiet` / `rma::ctx_fence` (#145), with no
+public context RMA or AMO entry yet. `init` provides FUNNELED;
 `init_thread` and `query_thread` follow the **Threading** bullet above
 (SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked

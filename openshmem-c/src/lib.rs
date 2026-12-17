@@ -27,7 +27,9 @@
 //! NULL), so a core error is a fatal condition: the routine prints
 //! `openshmem: <routine>: <error>` to stderr and terminates the whole job
 //! through `shmem_global_exit(1)` semantics. No Rust panic crosses the ABI
-//! (`extern "C"` functions abort on unwind).
+//! (`extern "C"` functions abort on unwind). Two 1.4 routines return an
+//! error code instead: `shmem_init_thread`, and `shmem_ctx_create`, whose
+//! failure leaves the library usable (§shmem_ctx_create; `ctx.rs`).
 //!
 //! ## Threading
 //!
@@ -57,6 +59,7 @@ mod amo;
 mod bcast_collect;
 mod cache;
 mod coll;
+mod ctx;
 mod lock;
 mod memory;
 mod reductions;
