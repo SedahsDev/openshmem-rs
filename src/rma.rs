@@ -2015,12 +2015,36 @@ pub fn quiet_all() -> Result<()> {
 // resolves the context ([`crate::ctx::with_ctx`]: one `Acquire` load, no
 // lock) and calls the transport's `ctx_*` method on the context's own
 // connection to that PE. `ctx_quiet` / `ctx_fence` are public since slice
-// 18 (the C shim, #145); the RMA and AMO entries stay crate-internal until
-// slices 19 and 20 export them.
+// 18 (the C shim, #145), and the four RMA entries since slice 19 (the C
+// context RMA routines, #146). The AMO entries stay crate-internal until
+// slice 20 exports them.
+//
+// The RMA entries resolve a non-default context even when there is
+// nothing to transfer: an empty transfer runs the geometry check and
+// `with_ctx`, then returns without touching the transport. So a
+// destroyed or stale handle fails with the same `Error::Usage` as
+// `ctx_quiet` on it, whatever the length.
 
-/// [`putmem`] on `ctx`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_putmem(
+/// [`putmem`] on the context `ctx` (§shmem_put with its `ctx` argument).
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is [`putmem`]
+/// itself. Any other handle is resolved (one `Acquire` load of its slot
+/// and a generation compare; for a single-threaded context also a
+/// creator-thread compare; no lock), and the put runs on that context's
+/// own connection to `dst_pe`: UCX, the context's worker; libfabric, its
+/// endpoint. The source may be reused when this returns, as for
+/// [`putmem`]. The completion point for remote visibility is
+/// [`ctx_quiet`] on the same context (or `ctx_destroy`). [`quiet`] and
+/// the barriers complete the default context only. An empty `bytes`
+/// transfers nothing, but the PE, the address and the context are still
+/// checked.
+///
+/// # Errors
+///
+/// As [`putmem`], plus the context errors of [`ctx_quiet`]:
+/// [`Error::Usage`] for a destroyed or stale handle, or a single-threaded
+/// context entered from a thread other than its creator.
+pub fn ctx_putmem(
     ctx: crate::ctx::CtxHandle,
     dst_pe: usize,
     bytes: &[u8],
@@ -2032,15 +2056,28 @@ pub(crate) fn ctx_putmem(
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
         crate::ctx::with_ctx(ctx, |object| {
+            if bytes.is_empty() {
+                return Ok(());
+            }
             hot.transport
                 .ctx_put_blocking(object.resources(), dst_pe as u32, bytes, target)
         })
     })
 }
 
-/// [`getmem_into`] on `ctx`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_getmem_into(
+/// [`getmem_into`] on the context `ctx` (§shmem_get with its `ctx`
+/// argument): `dst` holds the bytes when this returns.
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`getmem_into`]; any other handle is resolved as in [`ctx_putmem`] and
+/// the get runs on that context's connection to `src_pe`. An empty `dst`
+/// transfers nothing, but the PE, the address and the context are still
+/// checked.
+///
+/// # Errors
+///
+/// As [`ctx_putmem`].
+pub fn ctx_getmem_into(
     ctx: crate::ctx::CtxHandle,
     src_pe: usize,
     src: impl Into<SymAddr>,
@@ -2052,22 +2089,35 @@ pub(crate) fn ctx_getmem_into(
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), dst.len())?;
         crate::ctx::with_ctx(ctx, |object| {
+            if dst.is_empty() {
+                return Ok(());
+            }
             hot.transport
                 .ctx_get_blocking(object.resources(), src_pe as u32, dst, target)
         })
     })
 }
 
-/// [`putmem_nbi`] on `ctx`: complete at [`ctx_quiet`] on the same
-/// context (a barrier or [`quiet`] does NOT complete it: they quiet the
-/// default context only).
+/// [`putmem_nbi`] on the context `ctx` (§shmem_put_nbi with its `ctx`
+/// argument). It is complete at [`ctx_quiet`] on the same context, or at
+/// its `ctx_destroy`. A barrier or [`quiet`] does NOT complete it: they
+/// quiet the default context only.
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`putmem_nbi`]; any other handle is resolved as in [`ctx_putmem`]. A
+/// zero `len` posts nothing, but the PE, the address and the context are
+/// still checked.
+///
+/// # Errors
+///
+/// As [`putmem_nbi`], plus the context errors of [`ctx_putmem`]. Every
+/// `Err` means the operation was not posted.
 ///
 /// # Safety
 ///
 /// As [`putmem_nbi`], with the completion point being the next
 /// `ctx_quiet(ctx)` or `ctx_destroy(ctx)`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) unsafe fn ctx_putmem_nbi(
+pub unsafe fn ctx_putmem_nbi(
     ctx: crate::ctx::CtxHandle,
     dst_pe: usize,
     source: *const u8,
@@ -2080,10 +2130,10 @@ pub(crate) unsafe fn ctx_putmem_nbi(
     }
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, dst_pe, dst.into(), len)?;
-        if len == 0 {
-            return Ok(());
-        }
         crate::ctx::with_ctx(ctx, |object| {
+            if len == 0 {
+                return Ok(());
+            }
             // SAFETY: forwarded caller contract; `len > 0`.
             unsafe {
                 hot.transport
@@ -2093,13 +2143,23 @@ pub(crate) unsafe fn ctx_putmem_nbi(
     })
 }
 
-/// [`getmem_nbi`] on `ctx` (completion point as [`ctx_putmem_nbi`]).
+/// [`getmem_nbi`] on the context `ctx` (§shmem_get_nbi with its `ctx`
+/// argument): `dest` holds the bytes once [`ctx_quiet`] on the same
+/// context (or its `ctx_destroy`) has returned.
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`getmem_nbi`]; any other handle is resolved as in [`ctx_putmem`]. A
+/// zero `len` posts nothing, but the PE, the address and the context are
+/// still checked.
+///
+/// # Errors
+///
+/// As [`ctx_putmem_nbi`].
 ///
 /// # Safety
 ///
 /// As [`getmem_nbi`], with the completion point of [`ctx_putmem_nbi`].
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) unsafe fn ctx_getmem_nbi(
+pub unsafe fn ctx_getmem_nbi(
     ctx: crate::ctx::CtxHandle,
     src_pe: usize,
     src: impl Into<SymAddr>,
@@ -2112,10 +2172,10 @@ pub(crate) unsafe fn ctx_getmem_nbi(
     }
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
-        if len == 0 {
-            return Ok(());
-        }
         crate::ctx::with_ctx(ctx, |object| {
+            if len == 0 {
+                return Ok(());
+            }
             // SAFETY: forwarded caller contract; `len > 0`.
             unsafe {
                 hot.transport

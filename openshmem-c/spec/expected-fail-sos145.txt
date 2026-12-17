@@ -26,8 +26,4 @@ c11_test_shmem_atomic_or link slice 20: shmem_ctx_{uint,ulong,ulonglong,int32,in
 c11_test_shmem_atomic_set link slice 20: shmem_ctx_{double,float,int,long,longlong,uint,ulong,ulonglong}_atomic_set (non-ctx names landed in slice 07, SHMEM_CTX_DEFAULT in slice 18)
 c11_test_shmem_atomic_swap link slice 20: shmem_ctx_{double,float,int,long,longlong,uint,ulong,ulonglong}_atomic_swap (non-ctx names landed in slice 07, SHMEM_CTX_DEFAULT in slice 18)
 c11_test_shmem_atomic_xor link slice 20: shmem_ctx_{uint,ulong,ulonglong,int32,int64}_atomic_{xor,fetch_xor} (non-ctx names landed in slice 08, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_g link slice 19: shmem_ctx_*_g (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_get link slice 19: shmem_ctx_* get/get_nbi/iget (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_p link slice 19: shmem_ctx_*_p (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_put link slice 19: shmem_ctx_* put/put_nbi/iput (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
 many-ctx link slice 20: shmem_ctx_long_atomic_inc (shmem_ctx_create, shmem_ctx_quiet and SHMEM_CTX_DEFAULT landed in slice 18, shmem_sync_all in #138)

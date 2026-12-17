@@ -72,9 +72,10 @@
 
 // Public since slice 18 (#145): `CtxHandle`, `ctx_create`, `ctx_destroy`
 // (and `rma::ctx_quiet` / `rma::ctx_fence`) are what the C shim
-// `openshmem-c/src/ctx.rs` calls. The context RMA and AMO entries in
-// `crate::rma` stay crate-internal until slices 19 and 20 export them, so
-// some helpers here are still reached only from tests in a non-test build.
+// `openshmem-c/src/ctx.rs` calls. The context RMA entries in `crate::rma`
+// are public since slice 19 (#146). The context AMO entries stay
+// crate-internal until slice 20 exports them, so some helpers here are
+// still reached only from tests in a non-test build.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::Arc;
@@ -872,7 +873,8 @@ mod tests {
         ///   `Serialized`); on UCX the worker matches (`StWorker` / locked);
         /// - a PRIVATE context used or destroyed from another thread is
         ///   refused (and stays usable); destroyed from its creator, it is
-        ///   gone, and a second destroy of the stale handle is refused;
+        ///   gone, and a second destroy of the stale handle is refused, as
+        ///   are a quiet and the four RMA entries with zero bytes on it;
         /// - put, get, nbi put/get, strict, posted and fetching AMOs and
         ///   cswap on a context reach every PE with the right values;
         /// - two contexts are left alive and `finalize` destroys them (every
@@ -940,6 +942,28 @@ mod tests {
             assert!(matches!(ctx_destroy(private), Err(Error::Usage(_))));
             assert!(matches!(
                 crate::rma::ctx_quiet(private),
+                Err(Error::Usage(_))
+            ));
+            // The RMA entries refuse the destroyed handle even with nothing
+            // to transfer (#146: the C routines' zero-count calls rely on it).
+            let nothing = [0_u8; 0];
+            assert!(matches!(
+                crate::rma::ctx_putmem(private, me, &nothing, 0_usize),
+                Err(Error::Usage(_))
+            ));
+            assert!(matches!(
+                crate::rma::ctx_getmem_into(private, me, 0_usize, &mut []),
+                Err(Error::Usage(_))
+            ));
+            // SAFETY: zero bytes: nothing is read or written.
+            assert!(matches!(
+                unsafe { crate::rma::ctx_putmem_nbi(private, me, nothing.as_ptr(), 0, 0_usize) },
+                Err(Error::Usage(_))
+            ));
+            let mut empty = [0_u8; 0];
+            // SAFETY: as above.
+            assert!(matches!(
+                unsafe { crate::rma::ctx_getmem_nbi(private, me, 0_usize, empty.as_mut_ptr(), 0) },
                 Err(Error::Usage(_))
             ));
             ctx_destroy(both).expect("destroy PRIVATE|SERIALIZED");

@@ -253,7 +253,8 @@ widened `wait_until` types (#136), `shmem_calloc` (#137), the non-ctx
 the non-ctx bitwise `shmem_TYPENAME_atomic_{and,or,xor}` /
 `fetch_{and,or,xor}` names (#134), and `shmem_ctx_create` /
 `shmem_ctx_destroy` / `shmem_ctx_quiet` / `shmem_ctx_fence` with the
-`SHMEM_CTX_DEFAULT` handle (#145), they are
+`SHMEM_CTX_DEFAULT` handle (#145), and the context RMA routines (#146), they
+are
 not exported by `libopenshmem` yet
 (`openshmem-c/spec/expected-missing.txt`), so a program that calls one does
 not link. The claim above neither requires nor includes any of them. The later
@@ -274,8 +275,13 @@ one of the 226, and it is declared in `shmem.h`.)
   `SHMEM_CTX_DEFAULT` handle are exported (#145). A failed
   `shmem_ctx_create` returns nonzero and the library stays usable;
   `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)` is a fatal usage error. The
-  context RMA and AMO routines are not exported yet. They are 1.4 and not
-  part of this 1.3 claim.
+  context RMA routines are exported (#146): `shmem_ctx_TYPENAME_{put,get,
+  put_nbi,get_nbi,iput,iget,p,g}` over Table stdrmatypes, the sized
+  `shmem_ctx_{put,get,iput,iget}SIZE` / `shmem_ctx_{put,get}SIZE_nbi`, and
+  `shmem_ctx_{put,get}mem[_nbi]`. On a created context their remote
+  completion is that context's `shmem_ctx_quiet`; `shmem_quiet` and the
+  barriers complete the default context only. The context AMO routines are
+  not exported yet. They are 1.4 and not part of this 1.3 claim.
 - the non-ctx `shmem_TYPENAME_atomic_*` names for fetch, set, compare_swap,
   swap, fetch_inc, inc, fetch_add and add are exported (#133). They are 1.4
   and not part of this 1.3 claim.
@@ -295,8 +301,10 @@ one of the 226, and it is declared in `shmem.h`.)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
 one job-wide team. Its public context API is `ctx::ctx_create` /
-`ctx::ctx_destroy` and `rma::ctx_quiet` / `rma::ctx_fence` (#145), with no
-public context RMA or AMO entry yet. `init` provides FUNNELED;
+`ctx::ctx_destroy` and `rma::ctx_quiet` / `rma::ctx_fence` (#145), and the
+context RMA entries `rma::ctx_putmem` / `ctx_getmem_into` / `ctx_putmem_nbi`
+/ `ctx_getmem_nbi` (#146), with no public context AMO entry yet. `init`
+provides FUNNELED;
 `init_thread` and `query_thread` follow the **Threading** bullet above
 (SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked
