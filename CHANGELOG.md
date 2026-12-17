@@ -59,6 +59,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   derived xfail list (its checker expects no output); the four SOS 1.4.5
   `c11_test_shmem_{g,get,p,put}` rows of `expected-fail-sos145.txt` are
   gone (unit145 72/82 + 10 expected-fail).
+- **C API context AMOs (#147, slice 20 of #126).** `libopenshmem` exports
+  the 144 `shmem_ctx_TYPENAME_atomic_*` routines: Table stdamotypes ×
+  compare_swap / fetch_add / fetch_inc / add / inc, Table extamotypes ×
+  fetch / set / swap, and Table bitamotypes × and / or / xor and the
+  fetching forms (`openshmem-c/src/amo/ctx.rs`). They are generated from
+  the same row lists as the non-ctx names: each table in `amo.rs` is now
+  one row macro expanded by both forms, and the non-ctx routines'
+  machine code is unchanged. `SHMEM_CTX_DEFAULT` takes the no-ctx path. A
+  created context runs the AMO on its own worker (UCX) or endpoint
+  (libfabric). Fetching routines complete in the call. A non-fetching
+  `add` / `inc` / `and` / `or` / `xor` is complete at `shmem_ctx_quiet` on
+  that context, not at `shmem_quiet` or a barrier (`tests-c/ctx_amo.c`
+  shows both halves on `UCX_TLS=tcp,self` and `tcp;ofi_rxm`). On UCX
+  the context's posted AMO stays locally blocking (#170). `set` is the
+  strict swap, as without a context. Invalid and destroyed handles are
+  fatal usage errors with `shmem_ctx_quiet`'s messages. The core adds
+  one public wrapper per operation, `rma::ctx_atomic_{add,xor,and,or}_post`,
+  `ctx_atomic_swap_post`, `ctx_atomic_{fadd,fxor,fswap,fand,for}` and
+  `ctx_atomic_fcswap`.
 
 - **Per-context state model for MULTIPLE, Rust internals (#148, slice 21
   of #126).** Context bookkeeping is typed by a state model chosen by a

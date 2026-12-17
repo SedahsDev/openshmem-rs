@@ -27,9 +27,9 @@
 //! - Decoding ([`ctx_handle`]) is arithmetic only; the core then resolves
 //!   the handle with one `Acquire` load of its slot and a generation
 //!   compare (`shmem::ctx::with_ctx`). No lock and no registry search: the
-//!   context RMA and AMO shims of slices 19 and 20 call [`ctx_handle`] on
-//!   every operation and stay lock-free at FUNNELED, as the no-ctx
-//!   routines are.
+//!   context AMO shims (`amo/ctx.rs`, slice 20) and the context RMA shims
+//!   of slice 19 call [`ctx_handle`] on every operation and stay lock-free
+//!   at FUNNELED, as the no-ctx routines are.
 //!
 //! Rejected: a pointer to a heap object per context, or the address of a
 //! static for the default. A stale pointer would have to be dereferenced to
