@@ -155,8 +155,12 @@ prototypes. The generated header contains:
   (0, 1, 2, 3), `SHMEM_CTX_{SERIALIZED,PRIVATE,NOSTORE}` (1L, 2L, 4L),
   `SHMEM_SYNC_SIZE` (16, like every other pSync size), the `SHMEM_CMP_*`
   constants and the deprecated `_SHMEM_*` spellings,
-- `typedef struct shmem_ctx_opaque *shmem_ctx_t;` and
-  `extern const shmem_ctx_t SHMEM_CTX_DEFAULT;`,
+- `typedef struct shmem_ctx_opaque *shmem_ctx_t;`,
+  `extern const shmem_ctx_t SHMEM_CTX_DEFAULT;`, and
+  `#define SHMEM_CTX_DEFAULT ((shmem_ctx_t) (uintptr_t) 1)`: the macro
+  makes the handle a constant expression, so it works in a file-scope
+  static initializer (an `extern const` object does not in C); the
+  exported object holds the same value (#145),
 - `extern "C"` guards and C++ `std::complex` mapping for the complex
   reductions,
 - `_Noreturn` on `shmem_global_exit` in C11 and later (its C11 synopsis),
@@ -173,9 +177,9 @@ version the library claims (`docs/CONFORMANCE.md`), and the 1.4 claim
 
 CI runs `gen_header.py --check`, so a hand edit of the header fails the
 build. The header declares the **whole** 1.4 surface. A routine that is not
-implemented yet (`spec/expected-missing.txt`, including every `shmem_ctx_*`
-routine and the `SHMEM_CTX_DEFAULT` object) causes a link error, never a
-silent stub. That includes a context-arity generic call.
+implemented yet (`spec/expected-missing.txt`, including every context RMA
+and AMO routine) causes a link error, never a silent stub. That includes a
+context-arity generic call.
 
 `<mpp/shmem.h>` and `<mpp/shmemx.h>` (the deprecated but still required
 `mpp` header directory) only include `shmem.h` / `shmemx.h`. There is no
@@ -250,7 +254,8 @@ what a translation unit sees after `#include <shmem.h>`, minus a
 `<stddef.h>` + `<stdint.h>` baseline (plus `<complex>` in C++), in C99,
 C11, C17, C11 with `SHMEM_NO_DEPRECATION_WARNINGS`, C++11 and C++14. Every
 name it adds must be a v1.4 spec name (`spec/shmem14-api.json`) or one of
-the reviewed implementation macros above, and every name of the header
+the reviewed implementation macros above (a spec handle may also be a
+macro, and every handle must be one), and every name of the header
 surface must be present. Every declaration must be a spec prototype, the
 `shmem_ctx_t` typedef or the `SHMEM_CTX_DEFAULT` handle in exactly the form
 above; exactly the deprecated routines carry the deprecation attribute
@@ -278,7 +283,7 @@ into a copy of the headers and asserts that the check fails.
 
 ```sh
 python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
-# 226/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226
+# 531/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226
 ```
 
 The audit compares the library's exports with the v1.4 inventory and fails
@@ -513,6 +518,20 @@ on any of these:
   otherwise; `MULTIPLE` requests get the same answer and `MULTIPLE` is
   never provided (see `docs/CONFORMANCE.md`, **Threading**). The 1.3
   claim does not cover the thread API (slice 22).
+- **Communication contexts** (1.4, #145). `shmem_ctx_create`,
+  `shmem_ctx_destroy`, `shmem_ctx_quiet`, `shmem_ctx_fence` and
+  `SHMEM_CTX_DEFAULT` are exported; the context RMA and AMO routines are
+  not yet. A failed create returns nonzero, writes nothing to `*ctx`, and
+  leaves the library usable: unknown option bits, all 255 non-default
+  slots in use, a worker (UCX) or endpoint (libfabric) the transport
+  cannot create, a call before init, or a NULL `ctx`. Destroy quiets the
+  context, then frees it. `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)` and a
+  destroyed or malformed handle passed to destroy, quiet or fence are
+  fatal usage errors. `shmem_ctx_quiet` / `shmem_ctx_fence` on
+  `SHMEM_CTX_DEFAULT` are `shmem_quiet` / `shmem_fence`; on another
+  context they wait only for that context's operations. A handle is a
+  token, never a pointer to memory (`src/ctx.rs`). `tests-c/ctx_create.c`
+  (dvm_smoke) and `tools/ctx_usage_check.sh` cover them.
 
 ## Environment variables
 

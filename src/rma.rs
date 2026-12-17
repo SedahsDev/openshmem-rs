@@ -2005,7 +2005,9 @@ pub fn quiet_all() -> Result<()> {
 // range lies in the region, a data-segment address is reachable), then
 // resolves the context ([`crate::ctx::with_ctx`]: one `Acquire` load, no
 // lock) and calls the transport's `ctx_*` method on the context's own
-// connection to that PE. Crate-internal until slice 18 (C shim).
+// connection to that PE. `ctx_quiet` / `ctx_fence` are public since slice
+// 18 (the C shim, #145); the RMA and AMO entries stay crate-internal until
+// slices 19 and 20 export them.
 
 /// [`putmem`] on `ctx`.
 #[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
@@ -2242,8 +2244,14 @@ pub(crate) fn ctx_atomic_fcswap<T: AtomicValue>(
 /// those. [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
 /// [`quiet`]. A non-default context's quiet does not flush the default
 /// context or any other context.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_quiet(ctx: crate::ctx::CtxHandle) -> Result<()> {
+///
+/// # Errors
+///
+/// [`Error::Usage`] for a destroyed or stale handle, or a
+/// single-threaded context entered from another thread
+/// ([`crate::ctx::with_ctx`]); [`Error::NotInitialized`]; a transport
+/// error from the flush.
+pub fn ctx_quiet(ctx: crate::ctx::CtxHandle) -> Result<()> {
     if ctx.is_default() {
         return quiet();
     }
@@ -2254,8 +2262,11 @@ pub(crate) fn ctx_quiet(ctx: crate::ctx::CtxHandle) -> Result<()> {
 
 /// §shmem_ctx_fence: order delivery of the operations issued on `ctx`.
 /// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is [`fence`].
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_fence(ctx: crate::ctx::CtxHandle) -> Result<()> {
+///
+/// # Errors
+///
+/// As [`ctx_quiet`].
+pub fn ctx_fence(ctx: crate::ctx::CtxHandle) -> Result<()> {
     if ctx.is_default() {
         return fence();
     }

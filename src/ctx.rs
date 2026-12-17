@@ -70,8 +70,11 @@
 //!   responsibility to ensure that the context is not used after it has
 //!   been destroyed"). Destroy frees the object; it is not leaked.
 
-// The entry points are crate-internal until slice 18 adds the C shim; in
-// a non-test build only `finalize`'s teardown reaches this module.
+// Public since slice 18 (#145): `CtxHandle`, `ctx_create`, `ctx_destroy`
+// (and `rma::ctx_quiet` / `rma::ctx_fence`) are what the C shim
+// `openshmem-c/src/ctx.rs` calls. The context RMA and AMO entries in
+// `crate::rma` stay crate-internal until slices 19 and 20 export them, so
+// some helpers here are still reached only from tests in a non-test build.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::Arc;
@@ -94,7 +97,7 @@ const KNOWN_OPTIONS: i64 = CTX_SERIALIZED | CTX_PRIVATE | CTX_NOSTORE;
 /// A create past it fails recoverably (§shmem_ctx_create: the call may be
 /// retried "after additional resources become available"). Each UCX
 /// context is a worker, which costs far more than a slot.
-pub(crate) const MAX_CONTEXTS: usize = 256;
+pub const MAX_CONTEXTS: usize = 256;
 
 /// A communication-context handle: a slot index and a generation.
 ///
@@ -118,6 +121,27 @@ impl CtxHandle {
     #[inline]
     pub fn is_default(self) -> bool {
         self == Self::DEFAULT
+    }
+
+    /// The handle's slot index and generation, for a foreign-language
+    /// binding that must carry the handle in its own type (the C shim packs
+    /// both into the pointer-sized `shmem_ctx_t`).
+    #[inline]
+    pub const fn into_raw_parts(self) -> (u32, u32) {
+        (self.index, self.generation)
+    }
+
+    /// Rebuild a handle from [`Self::into_raw_parts`].
+    ///
+    /// Any pair is accepted here and nothing is dereferenced: every entry
+    /// point checks the index against the table, the slot for a live
+    /// object, and the generation against that object's, so a pair that no
+    /// `ctx_create` returned (or one whose context was destroyed) fails
+    /// with [`Error::Usage`] instead of reaching another context. `(0, 1)`
+    /// is [`Self::DEFAULT`].
+    #[inline]
+    pub const fn from_raw_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
     }
 }
 
@@ -362,10 +386,21 @@ fn live<'a>(handle: CtxHandle) -> Result<&'a CtxObject> {
 /// is untouched, and the call may be retried. [`Error::Usage`] for
 /// unknown option bits or a full table; [`Error::NotInitialized`]; a
 /// transport error if the context's worker (UCX) or endpoint
-/// (libfabric) cannot be created. Slice 18's C shim maps every one of
-/// them to a nonzero `shmem_ctx_create` return and must not take the
-/// fatal path.
-pub(crate) fn ctx_create(options: i64) -> Result<CtxHandle> {
+/// (libfabric) cannot be created. The C shim (`openshmem-c/src/ctx.rs`)
+/// maps every one of them to a nonzero `shmem_ctx_create` return and never
+/// takes its fatal path. With `SHMEM_DEBUG` set, the error is printed as a
+/// debug line, since the C return value cannot carry it.
+pub fn ctx_create(options: i64) -> Result<CtxHandle> {
+    let result = try_ctx_create(options);
+    if let Err(error) = &result {
+        crate::env::debug(format_args!(
+            "ctx_create(options {options:#x}) failed, no context created: {error}"
+        ));
+    }
+    result
+}
+
+fn try_ctx_create(options: i64) -> Result<CtxHandle> {
     let options = CtxOptions::parse(options)?;
     if !crate::init::is_initialized() {
         return Err(Error::NotInitialized);
@@ -412,7 +447,7 @@ pub(crate) fn ctx_create(options: i64) -> Result<CtxHandle> {
 /// `SHMEM_CTX_PRIVATE` option enabled must be destroyed by the thread
 /// that created it"). Nothing is changed on those paths. A failed quiet
 /// or close is returned after the context's resources were released.
-pub(crate) fn ctx_destroy(handle: CtxHandle) -> Result<()> {
+pub fn ctx_destroy(handle: CtxHandle) -> Result<()> {
     if handle.is_default() {
         return Err(Error::Usage(
             "shmem_ctx_destroy: SHMEM_CTX_DEFAULT cannot be destroyed",

@@ -39,7 +39,7 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "527/901 implemented (v1.4), handles 0/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "531/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226")
 
     def test_today_exports_are_v13_plus_rma_thread_and_atomic_ns(self):
         # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
@@ -48,7 +48,9 @@ class Audit(unittest.TestCase):
         # shmem_calloc; #136: plus test/wait_until; #133: plus 102 non-ctx
         # shmem_*_atomic_* names (12 standard types x 5 ops, 14 extended types
         # x 3 ops); #134: plus 42 non-ctx bitwise names (7 bitamotypes x
-        # and/or/xor and fetch_and/fetch_or/fetch_xor). Ctx forms stay missing.
+        # and/or/xor and fetch_and/fetch_or/fetch_xor); #145: plus the four
+        # context-management routines and the SHMEM_CTX_DEFAULT handle.
+        # Every other ctx form (RMA, AMO) stays missing.
         v13 = {f["name"] for f in self.baseline["functions"]}
         self.assertTrue(v13 <= self.text)
         typenames = (
@@ -93,22 +95,31 @@ class Audit(unittest.TestCase):
         bitwise = {f"shmem_{tn}_atomic_{op}" for tn in bit for op in bit_ops}
         self.assertEqual(len(bitwise), 42)
         extra |= bitwise
+        ctx = {"shmem_ctx_create", "shmem_ctx_destroy", "shmem_ctx_quiet", "shmem_ctx_fence"}
+        extra |= ctx
         self.assertEqual(self.text - v13, extra)
+        self.assertEqual({n for n in self.text if n.startswith("shmem_ctx_")}, ctx)
+        self.assertEqual(self.data, {"SHMEM_CTX_DEFAULT"})
 
     def test_new_export_without_deleting_its_line_fails(self):
-        _, problems = self.run_audit(text=self.text | {"shmem_ctx_create"})
-        self.assertTrue(any("still listed in expected-missing.txt (1): shmem_ctx_create" in p for p in problems),
+        _, problems = self.run_audit(text=self.text | {"shmem_ctx_int_put"})
+        self.assertTrue(any("still listed in expected-missing.txt (1): shmem_ctx_int_put" in p for p in problems),
                         problems)
 
     def test_new_export_with_its_line_deleted_passes(self):
-        summary, problems = self.run_audit(missing=self.missing - {"shmem_ctx_create"},
-                                           text=self.text | {"shmem_ctx_create"})
+        summary, problems = self.run_audit(missing=self.missing - {"shmem_ctx_int_put"},
+                                           text=self.text | {"shmem_ctx_int_put"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("528/901 implemented"), summary)
+        self.assertTrue(summary.startswith("532/901 implemented"), summary)
 
     def test_handle_export(self):
-        _, problems = self.run_audit(data={"SHMEM_CTX_DEFAULT"})
+        # #145 exports the handle: listing it again, or losing the export,
+        # both fail.
+        _, problems = self.run_audit(missing=self.missing | {"SHMEM_CTX_DEFAULT"})
         self.assertTrue(any("still listed" in p and "SHMEM_CTX_DEFAULT" in p for p in problems), problems)
+        _, problems = self.run_audit(data=set())
+        self.assertTrue(any(p.startswith("missing and not expected-missing (1): SHMEM_CTX_DEFAULT")
+                            for p in problems), problems)
 
     def test_lost_v13_routine_fails_twice(self):
         _, problems = self.run_audit(text=self.text - {"shmem_long_fadd"})
@@ -133,8 +144,10 @@ class Audit(unittest.TestCase):
 
     def test_handle_exported_as_text_fails(self):
         # #153 gate note 1: a code symbol named like the handle is not the
-        # handle; it must fail even while the handle is still listed.
+        # handle; it must fail whether or not the data symbol is exported.
         _, problems = self.run_audit(text=self.text | {"SHMEM_CTX_DEFAULT"})
+        self.assertTrue(any("wrong symbol kind" in p and "SHMEM_CTX_DEFAULT" in p for p in problems), problems)
+        _, problems = self.run_audit(text=self.text | {"SHMEM_CTX_DEFAULT"}, data=set())
         self.assertTrue(any("wrong symbol kind" in p and "SHMEM_CTX_DEFAULT" in p for p in problems), problems)
 
     def test_function_exported_as_data_fails(self):
@@ -150,8 +163,8 @@ class Audit(unittest.TestCase):
 
     def test_missing_unlisted_1_4_routine_fails(self):
         # The probe needs a name that is still on the expected-missing list.
-        _, problems = self.run_audit(missing=self.missing - {"shmem_ctx_create"})
-        self.assertTrue(any(p.startswith("missing and not expected-missing (1): shmem_ctx_create") for p in problems))
+        _, problems = self.run_audit(missing=self.missing - {"shmem_ctx_int_put"})
+        self.assertTrue(any(p.startswith("missing and not expected-missing (1): shmem_ctx_int_put") for p in problems))
 
 
 class Surface(unittest.TestCase):

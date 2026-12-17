@@ -23,6 +23,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **C API context management (#145, slice 18 of #126).** `libopenshmem`
+  exports `shmem_ctx_create`, `shmem_ctx_destroy`, `shmem_ctx_quiet`,
+  `shmem_ctx_fence` and the `SHMEM_CTX_DEFAULT` handle object (symbol
+  audit 531/901, handles 1/1). A failed `shmem_ctx_create` (unknown
+  option bits, a full context table, a worker or endpoint the transport
+  cannot create, a call before init, a NULL `ctx`) returns nonzero,
+  writes nothing, and never takes the fatal path; the library stays
+  usable. With `SHMEM_DEBUG` set, the reason is printed as a debug line.
+  `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)`, and a destroyed or
+  malformed handle passed to destroy, quiet or fence, are fatal usage
+  errors like the other usage errors. Destroy of a live context quiets it,
+  then frees it. `shmem_ctx_quiet` / `shmem_ctx_fence` on
+  `SHMEM_CTX_DEFAULT` are `shmem_quiet` / `shmem_fence`. A `shmem_ctx_t`
+  is a pointer-sized token that is never dereferenced: the default is
+  `1`, and a created context is `generation << 32 | slot << 1 | 1`, which
+  the shim decodes with arithmetic only. The core then resolves it with
+  one `Acquire` load and a generation compare, so the context RMA/AMO
+  shims of slices 19 and 20 take no lock on the FUNNELED path. `shmem.h`
+  also defines `SHMEM_CTX_DEFAULT` as a macro for that token
+  (`((shmem_ctx_t) (uintptr_t) 1)`, generated): an `extern const` object
+  is not a constant expression in C, so the handle was not usable in a
+  file-scope static initializer. `header_namespace.py` accepts a macro
+  named after a spec handle and requires one per handle; `header_matrix.py`'s
+  1.4 TU initializes file-scope statics with it. Rust: `ctx` is now a
+  public module (`CtxHandle`, `ctx_create`, `ctx_destroy`,
+  `MAX_CONTEXTS`, `CtxHandle::{into,from}_raw_parts`), and `rma::ctx_quiet`
+  / `ctx_fence` are public; the context RMA/AMO entries stay
+  crate-internal. New `tests-c/ctx_create.c` (dvm_smoke rows `ok` and
+  `exhaust`) and `tools/ctx_usage_check.sh` (the usage fatals, also run
+  by `dvm_smoke.sh`). No context RMA or AMO symbols yet (slices 19, 20):
+  `shmem_ctx_pipelined_reduce` stays a 1.4 spec-example xfail (the derived
+  list now names only `shmem_ctx_int_put_nbi`), and the 14 `expected-fail-sos145.txt`
+  rows stay link failures with their reasons narrowed to the context RMA
+  and AMO names the unit145 run still reports.
 - **libfabric communication contexts, Rust side (#144, slice 17 of
   #126).** The context methods #143 added to the transport trait are
   implemented for libfabric. Each context is one more endpoint on the
