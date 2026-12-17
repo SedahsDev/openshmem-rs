@@ -2015,12 +2015,37 @@ pub fn quiet_all() -> Result<()> {
 // resolves the context ([`crate::ctx::with_ctx`]: one `Acquire` load, no
 // lock) and calls the transport's `ctx_*` method on the context's own
 // connection to that PE. `ctx_quiet` / `ctx_fence` are public since slice
-// 18 (the C shim, #145); the RMA and AMO entries stay crate-internal until
-// slices 19 and 20 export them.
+// 18 (the C shim, #145), the four RMA entries since slice 19 (the C
+// context RMA routines, #146). The generic AMO entries take the transport's
+// crate-private op enums, so slice 20 (#147) exports one public wrapper per
+// operation instead (`ctx_atomic_fadd`, `ctx_atomic_add_post`, ... below).
+//
+// The RMA entries resolve a non-default context even when there is
+// nothing to transfer: an empty transfer runs the geometry check and
+// `with_ctx`, then returns without touching the transport. So a
+// destroyed or stale handle fails with the same `Error::Usage` as
+// `ctx_quiet` on it, whatever the length.
 
-/// [`putmem`] on `ctx`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_putmem(
+/// [`putmem`] on the context `ctx` (§shmem_put with its `ctx` argument).
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is [`putmem`]
+/// itself. Any other handle is resolved (one `Acquire` load of its slot
+/// and a generation compare; for a single-threaded context also a
+/// creator-thread compare; no lock), and the put runs on that context's
+/// own connection to `dst_pe`: UCX, the context's worker; libfabric, its
+/// endpoint. The source may be reused when this returns, as for
+/// [`putmem`]. The completion point for remote visibility is
+/// [`ctx_quiet`] on the same context (or `ctx_destroy`). [`quiet`] and
+/// the barriers complete the default context only. An empty `bytes`
+/// transfers nothing, but the PE, the address and the context are still
+/// checked.
+///
+/// # Errors
+///
+/// As [`putmem`], plus the context errors of [`ctx_quiet`]:
+/// [`Error::Usage`] for a destroyed or stale handle, or a single-threaded
+/// context entered from a thread other than its creator.
+pub fn ctx_putmem(
     ctx: crate::ctx::CtxHandle,
     dst_pe: usize,
     bytes: &[u8],
@@ -2032,15 +2057,28 @@ pub(crate) fn ctx_putmem(
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
         crate::ctx::with_ctx(ctx, |object| {
+            if bytes.is_empty() {
+                return Ok(());
+            }
             hot.transport
                 .ctx_put_blocking(object.resources(), dst_pe as u32, bytes, target)
         })
     })
 }
 
-/// [`getmem_into`] on `ctx`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_getmem_into(
+/// [`getmem_into`] on the context `ctx` (§shmem_get with its `ctx`
+/// argument): `dst` holds the bytes when this returns.
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`getmem_into`]; any other handle is resolved as in [`ctx_putmem`] and
+/// the get runs on that context's connection to `src_pe`. An empty `dst`
+/// transfers nothing, but the PE, the address and the context are still
+/// checked.
+///
+/// # Errors
+///
+/// As [`ctx_putmem`].
+pub fn ctx_getmem_into(
     ctx: crate::ctx::CtxHandle,
     src_pe: usize,
     src: impl Into<SymAddr>,
@@ -2052,22 +2090,35 @@ pub(crate) fn ctx_getmem_into(
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), dst.len())?;
         crate::ctx::with_ctx(ctx, |object| {
+            if dst.is_empty() {
+                return Ok(());
+            }
             hot.transport
                 .ctx_get_blocking(object.resources(), src_pe as u32, dst, target)
         })
     })
 }
 
-/// [`putmem_nbi`] on `ctx`: complete at [`ctx_quiet`] on the same
-/// context (a barrier or [`quiet`] does NOT complete it: they quiet the
-/// default context only).
+/// [`putmem_nbi`] on the context `ctx` (§shmem_put_nbi with its `ctx`
+/// argument). It is complete at [`ctx_quiet`] on the same context, or at
+/// its `ctx_destroy`. A barrier or [`quiet`] does NOT complete it: they
+/// quiet the default context only.
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`putmem_nbi`]; any other handle is resolved as in [`ctx_putmem`]. A
+/// zero `len` posts nothing, but the PE, the address and the context are
+/// still checked.
+///
+/// # Errors
+///
+/// As [`putmem_nbi`], plus the context errors of [`ctx_putmem`]. Every
+/// `Err` means the operation was not posted.
 ///
 /// # Safety
 ///
 /// As [`putmem_nbi`], with the completion point being the next
 /// `ctx_quiet(ctx)` or `ctx_destroy(ctx)`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) unsafe fn ctx_putmem_nbi(
+pub unsafe fn ctx_putmem_nbi(
     ctx: crate::ctx::CtxHandle,
     dst_pe: usize,
     source: *const u8,
@@ -2080,10 +2131,10 @@ pub(crate) unsafe fn ctx_putmem_nbi(
     }
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, dst_pe, dst.into(), len)?;
-        if len == 0 {
-            return Ok(());
-        }
         crate::ctx::with_ctx(ctx, |object| {
+            if len == 0 {
+                return Ok(());
+            }
             // SAFETY: forwarded caller contract; `len > 0`.
             unsafe {
                 hot.transport
@@ -2093,13 +2144,23 @@ pub(crate) unsafe fn ctx_putmem_nbi(
     })
 }
 
-/// [`getmem_nbi`] on `ctx` (completion point as [`ctx_putmem_nbi`]).
+/// [`getmem_nbi`] on the context `ctx` (§shmem_get_nbi with its `ctx`
+/// argument): `dest` holds the bytes once [`ctx_quiet`] on the same
+/// context (or its `ctx_destroy`) has returned.
+///
+/// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
+/// [`getmem_nbi`]; any other handle is resolved as in [`ctx_putmem`]. A
+/// zero `len` posts nothing, but the PE, the address and the context are
+/// still checked.
+///
+/// # Errors
+///
+/// As [`ctx_putmem_nbi`].
 ///
 /// # Safety
 ///
 /// As [`getmem_nbi`], with the completion point of [`ctx_putmem_nbi`].
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) unsafe fn ctx_getmem_nbi(
+pub unsafe fn ctx_getmem_nbi(
     ctx: crate::ctx::CtxHandle,
     src_pe: usize,
     src: impl Into<SymAddr>,
@@ -2112,10 +2173,10 @@ pub(crate) unsafe fn ctx_getmem_nbi(
     }
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
-        if len == 0 {
-            return Ok(());
-        }
         crate::ctx::with_ctx(ctx, |object| {
+            if len == 0 {
+                return Ok(());
+            }
             // SAFETY: forwarded caller contract; `len > 0`.
             unsafe {
                 hot.transport
@@ -2126,7 +2187,6 @@ pub(crate) unsafe fn ctx_getmem_nbi(
 }
 
 /// A strict AMO (the `atomic_*` family) on `ctx`.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
 pub(crate) fn ctx_atomic<T: AtomicValue>(
     ctx: crate::ctx::CtxHandle,
     op: AmoOp,
@@ -2156,7 +2216,6 @@ pub(crate) fn ctx_atomic<T: AtomicValue>(
 
 /// A posted AMO (the `atomic_*_post` family) on `ctx`: complete at
 /// [`ctx_quiet`] on the same context.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
 pub(crate) fn ctx_atomic_post<T: AtomicValue>(
     ctx: crate::ctx::CtxHandle,
     op: AmoPostOp,
@@ -2185,7 +2244,6 @@ pub(crate) fn ctx_atomic_post<T: AtomicValue>(
 }
 
 /// A fetching AMO on `ctx`; returns the pre-operation value.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
 pub(crate) fn ctx_atomic_fetch<T: AtomicValue>(
     ctx: crate::ctx::CtxHandle,
     op: FetchAmoOp,
@@ -2215,8 +2273,19 @@ pub(crate) fn ctx_atomic_fetch<T: AtomicValue>(
 }
 
 /// A fetching compare-and-swap on `ctx`; returns the pre-operation value.
-#[cfg_attr(not(all(test, feature = "ucx")), allow(dead_code))]
-pub(crate) fn ctx_atomic_fcswap<T: AtomicValue>(
+///
+/// [`atomic_fcswap`] on a context (slice 20, #147). `CtxHandle::DEFAULT`
+/// is exactly [`atomic_fcswap`] (the same transport call on the default
+/// endpoint); any other handle runs on that context's own worker (UCX)
+/// or endpoint (libfabric). Complete when it returns, like every fetching
+/// AMO (§atomics_intro: it returns after the old value is delivered).
+///
+/// # Errors
+///
+/// As [`ctx_quiet`] for the handle ([`Error::Usage`] for a destroyed or
+/// stale one, or a single-threaded context entered from another thread),
+/// plus the geometry errors of the no-ctx call and transport errors.
+pub fn ctx_atomic_fcswap<T: AtomicValue>(
     ctx: crate::ctx::CtxHandle,
     pe: usize,
     target: impl Into<SymAddr>,
@@ -2248,6 +2317,94 @@ pub(crate) fn ctx_atomic_fcswap<T: AtomicValue>(
         Ok(T::from_bits(bits))
     })
 }
+
+// ── Public context AMO entries (slice 20, #147) ──
+//
+// One per operation the C shim (`openshmem-c/src/amo/ctx.rs`) exports,
+// named after the no-ctx public entry with a `ctx_` prefix. Each is a
+// one-line call of the generic crate-internal entry above, so
+// `CtxHandle::DEFAULT` runs the same transport call as the no-ctx
+// function, and the no-ctx functions themselves are untouched.
+
+macro_rules! ctx_atomic_op_post {
+    ($name:ident, $plain:ident, $variant:ident) => {
+        #[doc = concat!("[`", stringify!($plain), "`] on `ctx` (slice 20, #147).")]
+        ///
+        /// Non-fetching. On a non-default context the operation is complete
+        /// at the next [`ctx_quiet`] on the same context (or its
+        /// `ctx_destroy`, whose implicit quiet covers it), and only then:
+        /// [`quiet`], [`fence`] and the barriers act on the default context
+        /// and do not complete it. On UCX the context posts the
+        /// request-based AMO and drives the request to its local completion
+        /// inside the call (the context's worker plus one default-worker
+        /// round per wait round), not `ucp_atomic_post`, whose internal wait
+        /// would progress only the context's worker; remote completion is
+        /// the context quiet's endpoint flush. On libfabric it is the same
+        /// NULL-context `fi_atomic` as the default context's, posted and
+        /// counted on the context's own endpoint, and the context's quiet
+        /// waits it out. `CtxHandle::DEFAULT` is
+        #[doc = concat!("[`", stringify!($plain), "`].")]
+        ///
+        /// # Errors
+        ///
+        /// As [`ctx_atomic_fcswap`].
+        pub fn $name<T: AtomicValue>(
+            ctx: crate::ctx::CtxHandle,
+            pe: usize,
+            target: impl Into<SymAddr>,
+            value: T,
+        ) -> Result<()> {
+            ctx_atomic_post(ctx, AmoPostOp::$variant, pe, target, value)
+        }
+    };
+}
+ctx_atomic_op_post!(ctx_atomic_add_post, atomic_add_post, Add);
+ctx_atomic_op_post!(ctx_atomic_xor_post, atomic_xor_post, Xor);
+ctx_atomic_op_post!(ctx_atomic_and_post, atomic_and_post, And);
+ctx_atomic_op_post!(ctx_atomic_or_post, atomic_or_post, Or);
+
+/// [`atomic_swap_post`] on `ctx` (slice 20, #147): like it, the strict swap
+/// with the old value discarded, so it is complete when it returns (the
+/// post surfaces have no swap opcode). `CtxHandle::DEFAULT` is
+/// [`atomic_swap_post`].
+///
+/// # Errors
+///
+/// As [`ctx_atomic_fcswap`].
+pub fn ctx_atomic_swap_post<T: AtomicValue>(
+    ctx: crate::ctx::CtxHandle,
+    pe: usize,
+    target: impl Into<SymAddr>,
+    value: T,
+) -> Result<()> {
+    ctx_atomic(ctx, AmoOp::Swap, pe, target, value)
+}
+
+macro_rules! ctx_atomic_fetch_op {
+    ($name:ident, $plain:ident, $variant:ident) => {
+        #[doc = concat!("[`", stringify!($plain), "`] on `ctx` (slice 20, #147): returns the")]
+        /// pre-operation value, so the operation is complete when it returns.
+        /// `CtxHandle::DEFAULT` is the no-ctx call; any other handle runs on
+        /// that context's own worker (UCX) or endpoint (libfabric).
+        ///
+        /// # Errors
+        ///
+        /// As [`ctx_atomic_fcswap`].
+        pub fn $name<T: AtomicValue>(
+            ctx: crate::ctx::CtxHandle,
+            pe: usize,
+            target: impl Into<SymAddr>,
+            operand: T,
+        ) -> Result<T> {
+            ctx_atomic_fetch(ctx, FetchAmoOp::$variant, pe, target, operand)
+        }
+    };
+}
+ctx_atomic_fetch_op!(ctx_atomic_fadd, atomic_fadd, Add);
+ctx_atomic_fetch_op!(ctx_atomic_fxor, atomic_fxor, Xor);
+ctx_atomic_fetch_op!(ctx_atomic_fswap, atomic_fswap, Swap);
+ctx_atomic_fetch_op!(ctx_atomic_fand, atomic_fand, And);
+ctx_atomic_fetch_op!(ctx_atomic_for, atomic_for, Or);
 
 /// §shmem_ctx_quiet: complete the operations issued on `ctx`, and only
 /// those. [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is

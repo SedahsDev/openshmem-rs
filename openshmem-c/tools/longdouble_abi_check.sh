@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # longdouble_abi_check.sh — check the by-value `long double` ABI shims of
 # shmem_longdouble_p / shmem_longdouble_g (src/rma/longdouble_abi.rs, #71)
-# against a C caller, on the host architecture, without a launcher.
+# and of their context forms shmem_ctx_longdouble_p / _g (#146) against a C
+# caller, on the host architecture, without a launcher.
 #
 # Usage: openshmem-c/tools/longdouble_abi_check.sh
 #
@@ -58,6 +59,35 @@ unsafe extern "C" fn longdouble_g_impl(addr: *const LongDouble, pe: c_int, out: 
     unsafe { out.write_unaligned(addr.read_unaligned()) };
 }
 
+// The context forms (#146): the shim must also hand the leading ctx
+// argument through unchanged.
+unsafe extern "C" fn ctx_longdouble_p_impl(
+    ctx: *mut c_void,
+    dest: *mut LongDouble,
+    pe: c_int,
+    value: *const LongDouble,
+) {
+    LAST_CTX.store(ctx as usize, Ordering::Relaxed);
+    unsafe { longdouble_p_impl(dest, pe, value) };
+}
+
+unsafe extern "C" fn ctx_longdouble_g_impl(
+    ctx: *mut c_void,
+    addr: *const LongDouble,
+    pe: c_int,
+    out: *mut LongDouble,
+) {
+    LAST_CTX.store(ctx as usize, Ordering::Relaxed);
+    unsafe { longdouble_g_impl(addr, pe, out) };
+}
+
+static LAST_CTX: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn abi_last_ctx() -> *const c_void {
+    LAST_CTX.load(Ordering::Relaxed) as *const c_void
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn abi_last_pe() -> c_int {
     LAST_PE.load(Ordering::Relaxed)
@@ -73,6 +103,8 @@ EOF
 lib="$out/target/release"
 nm -D --defined-only "$lib/liblongdouble_abi_check.so" | grep -q ' T shmem_longdouble_p$'
 nm -D --defined-only "$lib/liblongdouble_abi_check.so" | grep -q ' T shmem_longdouble_g$'
+nm -D --defined-only "$lib/liblongdouble_abi_check.so" | grep -q ' T shmem_ctx_longdouble_p$'
+nm -D --defined-only "$lib/liblongdouble_abi_check.so" | grep -q ' T shmem_ctx_longdouble_g$'
 
 fail=0
 for opt in -O0 -O2; do

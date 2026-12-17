@@ -2,8 +2,9 @@
 //! `shmem_<TYPENAME>_put_nbi` / `_get_nbi` for every standard RMA type in
 //! v1.4 Table stdrmatypes, the sized `shmem_put{8,16,32,64,128}_nbi` /
 //! `shmem_get{8,16,32,64,128}_nbi`, and `shmem_putmem_nbi` /
-//! `shmem_getmem_nbi` (§shmem_put_nbi, §shmem_get_nbi). No `shmem_ctx_*`
-//! form (slice 19). The C11 `shmem_put_nbi` / `shmem_get_nbi` generics
+//! `shmem_getmem_nbi` (§shmem_put_nbi, §shmem_get_nbi). The `shmem_ctx_*`
+//! forms are `rma/ctx.rs` (slice 19), which calls this module's shims for
+//! `SHMEM_CTX_DEFAULT`. The C11 `shmem_put_nbi` / `shmem_get_nbi` generics
 //! are macros in the generated `shmem.h` that dispatch onto these.
 //!
 //! ## The #71 tables
@@ -14,7 +15,7 @@
 //! rows (same C types, element sizes and bit widths, in order), and the
 //! rendered prototypes plus the two `_mem` routines to be exactly the
 //! non-ctx `spec/shmem14-api.json` functions from `shmem_put_nbi.tex` and
-//! `shmem_get_nbi.tex` (context forms are slice 19). The symbol audit
+//! `shmem_get_nbi.tex` (context forms: `rma/ctx.rs`). The symbol audit
 //! checks the export.
 //!
 //! ## Semantics
@@ -43,14 +44,15 @@ use super::{LongDouble, byte_len};
 use crate::{check, pe_index, symmetric_address};
 
 /// Non-blocking-implicit put of `nelems` elements of `elem_size` bytes
-/// (§shmem_put_nbi); also the body of `shmem_putmem_nbi`.
+/// (§shmem_put_nbi); also the body of `shmem_putmem_nbi` and of every
+/// `shmem_ctx_*_put_nbi` on `SHMEM_CTX_DEFAULT` (`rma/ctx.rs`).
 ///
 /// # Safety
 ///
 /// `source` must be valid for `nelems * elem_size` byte reads and stay
 /// unmodified until the next `shmem_quiet` / barrier; `dest` must be a
 /// symmetric data object whose range covers the transfer (checked).
-unsafe fn put_nbi_elems(
+pub(super) unsafe fn put_nbi_elems(
     routine: &str,
     dest: *mut c_void,
     source: *const c_void,
@@ -71,14 +73,15 @@ unsafe fn put_nbi_elems(
 }
 
 /// Non-blocking-implicit get of `nelems` elements of `elem_size` bytes
-/// (§shmem_get_nbi); also the body of `shmem_getmem_nbi`.
+/// (§shmem_get_nbi); also the body of `shmem_getmem_nbi` and of every
+/// `shmem_ctx_*_get_nbi` on `SHMEM_CTX_DEFAULT` (`rma/ctx.rs`).
 ///
 /// # Safety
 ///
 /// `dest` must be valid for `nelems * elem_size` byte writes and not be
 /// accessed until the next `shmem_quiet` / barrier; `source` must be a
 /// symmetric data object whose range covers the transfer (checked).
-unsafe fn get_nbi_elems(
+pub(super) unsafe fn get_nbi_elems(
     routine: &str,
     dest: *mut c_void,
     source: *const c_void,
@@ -136,9 +139,10 @@ macro_rules! typed_nbi {
             }
         )+
 
-        /// Every typed row `(C type, element size, put, get)`, for the tests.
+        /// Every typed row `(C type, element size, put, get)`, for the tests
+        /// (here and `rma/ctx.rs`).
         #[cfg(test)]
-        const TYPED_NBI: &[(&str, usize, &str, &str)] =
+        pub(super) const TYPED_NBI: &[(&str, usize, &str, &str)] =
             &[$(($ctype, size_of::<$elem>(), stringify!($put), stringify!($get)),)+];
     };
 }
@@ -175,9 +179,10 @@ macro_rules! sized_nbi {
             }
         )+
 
-        /// Every sized row `(bits, bytes, put, get)`, for the tests.
+        /// Every sized row `(bits, bytes, put, get)`, for the tests (here
+        /// and `rma/ctx.rs`).
         #[cfg(test)]
-        const SIZED_NBI: &[(u32, usize, &str, &str)] =
+        pub(super) const SIZED_NBI: &[(u32, usize, &str, &str)] =
             &[$(($bits, $bytes, stringify!($put), stringify!($get)),)+];
     };
 }

@@ -5,7 +5,9 @@
 //! The 1.3 eight (float, double, longdouble, char, short, int, long,
 //! longlong) stay. #132 adds the other sixteen: schar, uchar, ushort,
 //! uint, ulong, ulonglong, int8/16/32/64, uint8/16/32/64, size, ptrdiff.
-//! No `shmem_ctx_*` form (slice 19). The C11 `_Generic` forms (`shmem_put`,
+//! The `shmem_ctx_*` forms are the child module `ctx` (slice 19, #146),
+//! which runs `SHMEM_CTX_DEFAULT` through this module's shims unchanged.
+//! The C11 `_Generic` forms (`shmem_put`,
 //! `shmem_get`, `shmem_p`, `shmem_g`) are macros in the generated
 //! `shmem.h` that dispatch onto these symbols; exact-width, `size_t` and
 //! `ptrdiff_t` arms are omitted there when they alias a type already in
@@ -19,7 +21,8 @@
 //! prototype and requires the set to equal exactly the non-ctx
 //! `spec/shmem14-api.json` functions from `shmem_put.tex`, `shmem_get.tex`,
 //! `shmem_p.tex` and `shmem_g.tex` (minus `shmem_putmem`/`shmem_getmem`,
-//! which live in `lib.rs`; minus every `shmem_ctx_*`, which is slice 19),
+//! which live in `lib.rs`; minus every `shmem_ctx_*`, which `rma/ctx.rs`
+//! generates and checks the same way),
 //! so a missing, extra or mistyped row fails `cargo test`. The symbol
 //! audit then checks they are exported.
 //!
@@ -100,8 +103,13 @@ use shmem::error::Error;
 
 use crate::{check, fatal, pe_index, symmetric_address};
 
+pub(crate) mod ctx;
 mod longdouble_abi;
 mod nbi;
+
+// The context `long double` p/g bodies, by the name their naked ABI shims
+// in `longdouble_abi` call (`super::ctx_longdouble_p_impl`).
+use ctx::{ctx_longdouble_g_impl, ctx_longdouble_p_impl};
 
 /// C `long double` as 16 opaque bytes with its alignment (see the module
 /// docs). Only ever handled through pointers or copied as bytes (the
@@ -491,7 +499,7 @@ mod tests {
     /// parsed from `spec/shmem14-api.json` (the file `tools/inventory.py`
     /// names `API`; one `"key": "value"` per line, no JSON crate). Only the
     /// `functions` array: `type_tables` precedes it and also has `"source"`.
-    /// Context routines are slice 19 and are not this module's rows.
+    /// Context routines are `rma/ctx.rs`'s rows, not this module's.
     fn inventory() -> Vec<(String, String)> {
         let json = include_str!("../spec/shmem14-api.json");
         let functions = json
