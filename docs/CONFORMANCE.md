@@ -253,7 +253,8 @@ widened `wait_until` types (#136), `shmem_calloc` (#137), the non-ctx
 the non-ctx bitwise `shmem_TYPENAME_atomic_{and,or,xor}` /
 `fetch_{and,or,xor}` names (#134), and `shmem_ctx_create` /
 `shmem_ctx_destroy` / `shmem_ctx_quiet` / `shmem_ctx_fence` with the
-`SHMEM_CTX_DEFAULT` handle (#145), they are
+`SHMEM_CTX_DEFAULT` handle (#145), and the context AMOs
+`shmem_ctx_TYPENAME_atomic_*` (#147), they are
 not exported by `libopenshmem` yet
 (`openshmem-c/spec/expected-missing.txt`), so a program that calls one does
 not link. The claim above neither requires nor includes any of them. The later
@@ -274,7 +275,11 @@ one of the 226, and it is declared in `shmem.h`.)
   `SHMEM_CTX_DEFAULT` handle are exported (#145). A failed
   `shmem_ctx_create` returns nonzero and the library stays usable;
   `shmem_ctx_destroy(SHMEM_CTX_DEFAULT)` is a fatal usage error. The
-  context RMA and AMO routines are not exported yet. They are 1.4 and not
+  context AMOs, `shmem_ctx_TYPENAME_atomic_*` over the same three type
+  tables as the non-ctx names (144 routines), are exported (#147): a
+  non-fetching one on a created context is complete at
+  `shmem_ctx_quiet` on that context, not at `shmem_quiet` or a barrier.
+  The context RMA routines are not exported yet. They are 1.4 and not
   part of this 1.3 claim.
 - the non-ctx `shmem_TYPENAME_atomic_*` names for fetch, set, compare_swap,
   swap, fetch_inc, inc, fetch_add and add are exported (#133). They are 1.4
@@ -286,8 +291,8 @@ one of the 226, and it is declared in `shmem.h`.)
   not part of this 1.3 claim. The tcp iface has no atomic operations;
   under `UCX_TLS=tcp,self` UCP completes these fetches by software
   emulation over active messages. `UCX_ATOMIC_MODE` (`cpu`, `device`,
-  `guess`) does not add atomics to a transport that has none. Context
-  forms are not exported.
+  `guess`) does not add atomics to a transport that has none. The context
+  forms are exported with the other context AMOs (#147).
 - teams, `shmem_team_*` (1.5); put-with-signal, `shmem_put_signal*` (1.5);
   and the pointwise `shmem_test_{all,any,some}[_vector]` and
   `shmem_wait_until_{all,any,some}[_vector]` routines (1.5)
@@ -295,8 +300,9 @@ one of the 226, and it is declared in `shmem.h`.)
 
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
 one job-wide team. Its public context API is `ctx::ctx_create` /
-`ctx::ctx_destroy` and `rma::ctx_quiet` / `rma::ctx_fence` (#145), with no
-public context RMA or AMO entry yet. `init` provides FUNNELED;
+`ctx::ctx_destroy` and `rma::ctx_quiet` / `rma::ctx_fence` (#145), plus
+one context AMO entry per operation, `rma::ctx_atomic_*` (#147), and no
+public context RMA entry yet. `init` provides FUNNELED;
 `init_thread` and `query_thread` follow the **Threading** bullet above
 (SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked

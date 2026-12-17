@@ -39,7 +39,7 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "531/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "675/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226")
 
     def test_today_exports_are_v13_plus_rma_thread_and_atomic_ns(self):
         # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
@@ -49,8 +49,9 @@ class Audit(unittest.TestCase):
         # shmem_*_atomic_* names (12 standard types x 5 ops, 14 extended types
         # x 3 ops); #134: plus 42 non-ctx bitwise names (7 bitamotypes x
         # and/or/xor and fetch_and/fetch_or/fetch_xor); #145: plus the four
-        # context-management routines and the SHMEM_CTX_DEFAULT handle.
-        # Every other ctx form (RMA, AMO) stays missing.
+        # context-management routines and the SHMEM_CTX_DEFAULT handle;
+        # #147: plus the 144 context AMOs (the same three tables, shmem_ctx_
+        # prefix). The context RMA forms stay missing.
         v13 = {f["name"] for f in self.baseline["functions"]}
         self.assertTrue(v13 <= self.text)
         typenames = (
@@ -97,8 +98,11 @@ class Audit(unittest.TestCase):
         extra |= bitwise
         ctx = {"shmem_ctx_create", "shmem_ctx_destroy", "shmem_ctx_quiet", "shmem_ctx_fence"}
         extra |= ctx
+        ctx_atomic = {n.replace("shmem_", "shmem_ctx_", 1) for n in atomic | bitwise}
+        self.assertEqual(len(ctx_atomic), 144)
+        extra |= ctx_atomic
         self.assertEqual(self.text - v13, extra)
-        self.assertEqual({n for n in self.text if n.startswith("shmem_ctx_")}, ctx)
+        self.assertEqual({n for n in self.text if n.startswith("shmem_ctx_")}, ctx | ctx_atomic)
         self.assertEqual(self.data, {"SHMEM_CTX_DEFAULT"})
 
     def test_new_export_without_deleting_its_line_fails(self):
@@ -110,7 +114,7 @@ class Audit(unittest.TestCase):
         summary, problems = self.run_audit(missing=self.missing - {"shmem_ctx_int_put"},
                                            text=self.text | {"shmem_ctx_int_put"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("532/901 implemented"), summary)
+        self.assertTrue(summary.startswith("676/901 implemented"), summary)
 
     def test_handle_export(self):
         # #145 exports the handle: listing it again, or losing the export,

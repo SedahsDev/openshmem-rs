@@ -16,5 +16,4 @@
 # shmem_ctx is listed but not judged by the default FUNNELED run: the
 # table tags it MULTIPLE and spec_examples.sh defers it (slice 27, #152).
 
-shmem_ctx link shmem_ctx_long_atomic_fetch_inc the object references 1 v1.4 symbol that libopenshmem does not export, each listed in expected-missing.txt
 shmem_ctx_pipelined_reduce link shmem_ctx_int_put_nbi the object references 1 v1.4 symbol that libopenshmem does not export, each listed in expected-missing.txt

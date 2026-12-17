@@ -72,9 +72,11 @@
 
 // Public since slice 18 (#145): `CtxHandle`, `ctx_create`, `ctx_destroy`
 // (and `rma::ctx_quiet` / `rma::ctx_fence`) are what the C shim
-// `openshmem-c/src/ctx.rs` calls. The context RMA and AMO entries in
-// `crate::rma` stay crate-internal until slices 19 and 20 export them, so
-// some helpers here are still reached only from tests in a non-test build.
+// `openshmem-c/src/ctx.rs` calls; the context AMOs (`rma::ctx_atomic_*`)
+// are public since slice 20 (#147, `openshmem-c/src/amo/ctx.rs`). The
+// context RMA entries in `crate::rma` stay crate-internal until slice 19
+// exports them, and the stored creation options (`options`, `nostore`) are
+// still read only by tests in a non-test build.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::Arc;

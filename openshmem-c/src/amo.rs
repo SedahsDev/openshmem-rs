@@ -15,8 +15,11 @@
 //! `double`) get `fetch`, `set`, `swap`. Bitwise AMO types (Table
 //! bitamotypes, 7 types) get `and`, `or`, `xor` and the fetching pair
 //! `fetch_and`, `fetch_or`, `fetch_xor`. The 1.3 names above are not
-//! replaced: same symbols, same type set, same core call. Context forms
-//! are not exported here (slice 20). Fetching and/or are wired on UCX
+//! replaced: same symbols, same type set, same core call. The context
+//! forms `shmem_ctx_<TYPENAME>_atomic_<OP>` (slice 20) are generated from
+//! the same three tables in the child module `ctx` (`amo/ctx.rs`); the
+//! tables are one row list each, expanded by both forms (see "The 1.4
+//! type tables" below). Fetching and/or are wired on UCX
 //! (`amo_fand*` / `amo_for*`) and on libfabric (`FI_BAND` / `FI_BOR`).
 //! `set` still folds onto a strict swap.
 //!
@@ -346,8 +349,10 @@ macro_rules! extended_amo {
 /// §shmem_atomic_fetch_add, §shmem_atomic_fetch_inc, §shmem_atomic_add,
 /// §shmem_atomic_inc) for one C type. Same core calls as
 /// [`standard_amo`]; the routine name in a usage error is the 1.4 name.
+/// One row of [`stdamo_types`]; the TYPENAME column (`$tn`) is for the
+/// context forms in `ctx` and is not used here.
 macro_rules! standard_atomic_ns {
-    ($ctype:ty, $cname:literal, $cswap:ident, $fadd:ident, $finc:ident, $add:ident, $inc:ident) => {
+    ($ctype:ty, $cname:literal, $tn:ident, $cswap:ident, $fadd:ident, $finc:ident, $add:ident, $inc:ident) => {
         #[doc = concat!("`", $cname, " ", stringify!($cswap), "(", $cname, " *dest, ", $cname, " cond, ", $cname, " value, int pe)` — §shmem_atomic_compare_swap.")]
         ///
         /// Atomically replaces `dest` on `pe` with `value` when it equals
@@ -432,9 +437,9 @@ macro_rules! standard_atomic_ns {
 /// Generate the 1.4 extended-type names (§shmem_atomic_swap,
 /// §shmem_atomic_fetch, §shmem_atomic_set) for one C type. Same core
 /// calls as [`extended_amo`], including `set` folding onto the strict
-/// swap.
+/// swap. One row of [`extamo_types`] (`$tn` is for the context forms).
 macro_rules! extended_atomic_ns {
-    ($ctype:ty, $cname:literal, $swap:ident, $fetch:ident, $set:ident) => {
+    ($ctype:ty, $cname:literal, $tn:ident, $swap:ident, $fetch:ident, $set:ident) => {
         #[doc = concat!("`", $cname, " ", stringify!($swap), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_swap.")]
         ///
         /// Atomically writes `value` into `dest` on `pe` and returns the
@@ -540,225 +545,275 @@ extended_amo!(
     shmem_double_set
 );
 
-// v1.4 Table stdamotypes, in table order. 12 types × 5 ops = 60 symbols.
-// Parameter order matches `standard_amo`: compare_swap, fetch_add,
-// fetch_inc, add, inc.
-standard_atomic_ns!(
-    c_int,
-    "int",
-    shmem_int_atomic_compare_swap,
-    shmem_int_atomic_fetch_add,
-    shmem_int_atomic_fetch_inc,
-    shmem_int_atomic_add,
-    shmem_int_atomic_inc
-);
-standard_atomic_ns!(
-    c_long,
-    "long",
-    shmem_long_atomic_compare_swap,
-    shmem_long_atomic_fetch_add,
-    shmem_long_atomic_fetch_inc,
-    shmem_long_atomic_add,
-    shmem_long_atomic_inc
-);
-standard_atomic_ns!(
-    c_longlong,
-    "long long",
-    shmem_longlong_atomic_compare_swap,
-    shmem_longlong_atomic_fetch_add,
-    shmem_longlong_atomic_fetch_inc,
-    shmem_longlong_atomic_add,
-    shmem_longlong_atomic_inc
-);
-standard_atomic_ns!(
-    c_uint,
-    "unsigned int",
-    shmem_uint_atomic_compare_swap,
-    shmem_uint_atomic_fetch_add,
-    shmem_uint_atomic_fetch_inc,
-    shmem_uint_atomic_add,
-    shmem_uint_atomic_inc
-);
-standard_atomic_ns!(
-    c_ulong,
-    "unsigned long",
-    shmem_ulong_atomic_compare_swap,
-    shmem_ulong_atomic_fetch_add,
-    shmem_ulong_atomic_fetch_inc,
-    shmem_ulong_atomic_add,
-    shmem_ulong_atomic_inc
-);
-standard_atomic_ns!(
-    c_ulonglong,
-    "unsigned long long",
-    shmem_ulonglong_atomic_compare_swap,
-    shmem_ulonglong_atomic_fetch_add,
-    shmem_ulonglong_atomic_fetch_inc,
-    shmem_ulonglong_atomic_add,
-    shmem_ulonglong_atomic_inc
-);
-standard_atomic_ns!(
-    i32,
-    "int32_t",
-    shmem_int32_atomic_compare_swap,
-    shmem_int32_atomic_fetch_add,
-    shmem_int32_atomic_fetch_inc,
-    shmem_int32_atomic_add,
-    shmem_int32_atomic_inc
-);
-standard_atomic_ns!(
-    i64,
-    "int64_t",
-    shmem_int64_atomic_compare_swap,
-    shmem_int64_atomic_fetch_add,
-    shmem_int64_atomic_fetch_inc,
-    shmem_int64_atomic_add,
-    shmem_int64_atomic_inc
-);
-standard_atomic_ns!(
-    u32,
-    "uint32_t",
-    shmem_uint32_atomic_compare_swap,
-    shmem_uint32_atomic_fetch_add,
-    shmem_uint32_atomic_fetch_inc,
-    shmem_uint32_atomic_add,
-    shmem_uint32_atomic_inc
-);
-standard_atomic_ns!(
-    u64,
-    "uint64_t",
-    shmem_uint64_atomic_compare_swap,
-    shmem_uint64_atomic_fetch_add,
-    shmem_uint64_atomic_fetch_inc,
-    shmem_uint64_atomic_add,
-    shmem_uint64_atomic_inc
-);
-standard_atomic_ns!(
-    usize,
-    "size_t",
-    shmem_size_atomic_compare_swap,
-    shmem_size_atomic_fetch_add,
-    shmem_size_atomic_fetch_inc,
-    shmem_size_atomic_add,
-    shmem_size_atomic_inc
-);
-standard_atomic_ns!(
-    isize,
-    "ptrdiff_t",
-    shmem_ptrdiff_atomic_compare_swap,
-    shmem_ptrdiff_atomic_fetch_add,
-    shmem_ptrdiff_atomic_fetch_inc,
-    shmem_ptrdiff_atomic_add,
-    shmem_ptrdiff_atomic_inc
-);
+// ── The 1.4 type tables (§atomics_intro) ──
+//
+// Each table is ONE row list, expanded twice: by the non-ctx generators
+// here (`standard_atomic_ns`, `extended_atomic_ns`, `bitwise_atomic`),
+// which take the spelled-out `no_mangle` names, and by the context
+// generators in `ctx` (slice 20), which build each
+// `shmem_ctx_<TYPENAME>_atomic_<OP>` name from the TYPENAME column. A row
+// is `$gen!(<Rust type>, "<C type>", <TYPENAME>, <non-ctx names>...)`.
+// `tests::tables_are_the_spec_tables` pins every row to the inventory's
+// type table and every spelled name to `shmem_<TYPENAME>_atomic_<OP>`, so
+// the two forms cannot disagree on a row. `mod ctx` is declared after the
+// tables: it expands them through textual macro scope.
 
-// v1.4 Table extamotypes, in table order. 14 types × 3 ops = 42 symbols.
-// Parameter order matches `extended_amo`: swap, fetch, set.
-extended_atomic_ns!(
-    c_float,
-    "float",
-    shmem_float_atomic_swap,
-    shmem_float_atomic_fetch,
-    shmem_float_atomic_set
-);
-extended_atomic_ns!(
-    c_double,
-    "double",
-    shmem_double_atomic_swap,
-    shmem_double_atomic_fetch,
-    shmem_double_atomic_set
-);
-extended_atomic_ns!(
-    c_int,
-    "int",
-    shmem_int_atomic_swap,
-    shmem_int_atomic_fetch,
-    shmem_int_atomic_set
-);
-extended_atomic_ns!(
-    c_long,
-    "long",
-    shmem_long_atomic_swap,
-    shmem_long_atomic_fetch,
-    shmem_long_atomic_set
-);
-extended_atomic_ns!(
-    c_longlong,
-    "long long",
-    shmem_longlong_atomic_swap,
-    shmem_longlong_atomic_fetch,
-    shmem_longlong_atomic_set
-);
-extended_atomic_ns!(
-    c_uint,
-    "unsigned int",
-    shmem_uint_atomic_swap,
-    shmem_uint_atomic_fetch,
-    shmem_uint_atomic_set
-);
-extended_atomic_ns!(
-    c_ulong,
-    "unsigned long",
-    shmem_ulong_atomic_swap,
-    shmem_ulong_atomic_fetch,
-    shmem_ulong_atomic_set
-);
-extended_atomic_ns!(
-    c_ulonglong,
-    "unsigned long long",
-    shmem_ulonglong_atomic_swap,
-    shmem_ulonglong_atomic_fetch,
-    shmem_ulonglong_atomic_set
-);
-extended_atomic_ns!(
-    i32,
-    "int32_t",
-    shmem_int32_atomic_swap,
-    shmem_int32_atomic_fetch,
-    shmem_int32_atomic_set
-);
-extended_atomic_ns!(
-    i64,
-    "int64_t",
-    shmem_int64_atomic_swap,
-    shmem_int64_atomic_fetch,
-    shmem_int64_atomic_set
-);
-extended_atomic_ns!(
-    u32,
-    "uint32_t",
-    shmem_uint32_atomic_swap,
-    shmem_uint32_atomic_fetch,
-    shmem_uint32_atomic_set
-);
-extended_atomic_ns!(
-    u64,
-    "uint64_t",
-    shmem_uint64_atomic_swap,
-    shmem_uint64_atomic_fetch,
-    shmem_uint64_atomic_set
-);
-extended_atomic_ns!(
-    usize,
-    "size_t",
-    shmem_size_atomic_swap,
-    shmem_size_atomic_fetch,
-    shmem_size_atomic_set
-);
-extended_atomic_ns!(
-    isize,
-    "ptrdiff_t",
-    shmem_ptrdiff_atomic_swap,
-    shmem_ptrdiff_atomic_fetch,
-    shmem_ptrdiff_atomic_set
-);
+/// v1.4 Table stdamotypes, in table order: 12 types × 5 ops = 60 symbols
+/// per form. Name order matches `standard_amo`: compare_swap, fetch_add,
+/// fetch_inc, add, inc.
+macro_rules! stdamo_types {
+    ($gen:ident) => {
+        $gen!(
+            c_int,
+            "int",
+            int,
+            shmem_int_atomic_compare_swap,
+            shmem_int_atomic_fetch_add,
+            shmem_int_atomic_fetch_inc,
+            shmem_int_atomic_add,
+            shmem_int_atomic_inc
+        );
+        $gen!(
+            c_long,
+            "long",
+            long,
+            shmem_long_atomic_compare_swap,
+            shmem_long_atomic_fetch_add,
+            shmem_long_atomic_fetch_inc,
+            shmem_long_atomic_add,
+            shmem_long_atomic_inc
+        );
+        $gen!(
+            c_longlong,
+            "long long",
+            longlong,
+            shmem_longlong_atomic_compare_swap,
+            shmem_longlong_atomic_fetch_add,
+            shmem_longlong_atomic_fetch_inc,
+            shmem_longlong_atomic_add,
+            shmem_longlong_atomic_inc
+        );
+        $gen!(
+            c_uint,
+            "unsigned int",
+            uint,
+            shmem_uint_atomic_compare_swap,
+            shmem_uint_atomic_fetch_add,
+            shmem_uint_atomic_fetch_inc,
+            shmem_uint_atomic_add,
+            shmem_uint_atomic_inc
+        );
+        $gen!(
+            c_ulong,
+            "unsigned long",
+            ulong,
+            shmem_ulong_atomic_compare_swap,
+            shmem_ulong_atomic_fetch_add,
+            shmem_ulong_atomic_fetch_inc,
+            shmem_ulong_atomic_add,
+            shmem_ulong_atomic_inc
+        );
+        $gen!(
+            c_ulonglong,
+            "unsigned long long",
+            ulonglong,
+            shmem_ulonglong_atomic_compare_swap,
+            shmem_ulonglong_atomic_fetch_add,
+            shmem_ulonglong_atomic_fetch_inc,
+            shmem_ulonglong_atomic_add,
+            shmem_ulonglong_atomic_inc
+        );
+        $gen!(
+            i32,
+            "int32_t",
+            int32,
+            shmem_int32_atomic_compare_swap,
+            shmem_int32_atomic_fetch_add,
+            shmem_int32_atomic_fetch_inc,
+            shmem_int32_atomic_add,
+            shmem_int32_atomic_inc
+        );
+        $gen!(
+            i64,
+            "int64_t",
+            int64,
+            shmem_int64_atomic_compare_swap,
+            shmem_int64_atomic_fetch_add,
+            shmem_int64_atomic_fetch_inc,
+            shmem_int64_atomic_add,
+            shmem_int64_atomic_inc
+        );
+        $gen!(
+            u32,
+            "uint32_t",
+            uint32,
+            shmem_uint32_atomic_compare_swap,
+            shmem_uint32_atomic_fetch_add,
+            shmem_uint32_atomic_fetch_inc,
+            shmem_uint32_atomic_add,
+            shmem_uint32_atomic_inc
+        );
+        $gen!(
+            u64,
+            "uint64_t",
+            uint64,
+            shmem_uint64_atomic_compare_swap,
+            shmem_uint64_atomic_fetch_add,
+            shmem_uint64_atomic_fetch_inc,
+            shmem_uint64_atomic_add,
+            shmem_uint64_atomic_inc
+        );
+        $gen!(
+            usize,
+            "size_t",
+            size,
+            shmem_size_atomic_compare_swap,
+            shmem_size_atomic_fetch_add,
+            shmem_size_atomic_fetch_inc,
+            shmem_size_atomic_add,
+            shmem_size_atomic_inc
+        );
+        $gen!(
+            isize,
+            "ptrdiff_t",
+            ptrdiff,
+            shmem_ptrdiff_atomic_compare_swap,
+            shmem_ptrdiff_atomic_fetch_add,
+            shmem_ptrdiff_atomic_fetch_inc,
+            shmem_ptrdiff_atomic_add,
+            shmem_ptrdiff_atomic_inc
+        );
+    };
+}
+stdamo_types!(standard_atomic_ns);
+
+/// v1.4 Table extamotypes, in table order: 14 types × 3 ops = 42 symbols
+/// per form. Name order matches `extended_amo`: swap, fetch, set.
+macro_rules! extamo_types {
+    ($gen:ident) => {
+        $gen!(
+            c_float,
+            "float",
+            float,
+            shmem_float_atomic_swap,
+            shmem_float_atomic_fetch,
+            shmem_float_atomic_set
+        );
+        $gen!(
+            c_double,
+            "double",
+            double,
+            shmem_double_atomic_swap,
+            shmem_double_atomic_fetch,
+            shmem_double_atomic_set
+        );
+        $gen!(
+            c_int,
+            "int",
+            int,
+            shmem_int_atomic_swap,
+            shmem_int_atomic_fetch,
+            shmem_int_atomic_set
+        );
+        $gen!(
+            c_long,
+            "long",
+            long,
+            shmem_long_atomic_swap,
+            shmem_long_atomic_fetch,
+            shmem_long_atomic_set
+        );
+        $gen!(
+            c_longlong,
+            "long long",
+            longlong,
+            shmem_longlong_atomic_swap,
+            shmem_longlong_atomic_fetch,
+            shmem_longlong_atomic_set
+        );
+        $gen!(
+            c_uint,
+            "unsigned int",
+            uint,
+            shmem_uint_atomic_swap,
+            shmem_uint_atomic_fetch,
+            shmem_uint_atomic_set
+        );
+        $gen!(
+            c_ulong,
+            "unsigned long",
+            ulong,
+            shmem_ulong_atomic_swap,
+            shmem_ulong_atomic_fetch,
+            shmem_ulong_atomic_set
+        );
+        $gen!(
+            c_ulonglong,
+            "unsigned long long",
+            ulonglong,
+            shmem_ulonglong_atomic_swap,
+            shmem_ulonglong_atomic_fetch,
+            shmem_ulonglong_atomic_set
+        );
+        $gen!(
+            i32,
+            "int32_t",
+            int32,
+            shmem_int32_atomic_swap,
+            shmem_int32_atomic_fetch,
+            shmem_int32_atomic_set
+        );
+        $gen!(
+            i64,
+            "int64_t",
+            int64,
+            shmem_int64_atomic_swap,
+            shmem_int64_atomic_fetch,
+            shmem_int64_atomic_set
+        );
+        $gen!(
+            u32,
+            "uint32_t",
+            uint32,
+            shmem_uint32_atomic_swap,
+            shmem_uint32_atomic_fetch,
+            shmem_uint32_atomic_set
+        );
+        $gen!(
+            u64,
+            "uint64_t",
+            uint64,
+            shmem_uint64_atomic_swap,
+            shmem_uint64_atomic_fetch,
+            shmem_uint64_atomic_set
+        );
+        $gen!(
+            usize,
+            "size_t",
+            size,
+            shmem_size_atomic_swap,
+            shmem_size_atomic_fetch,
+            shmem_size_atomic_set
+        );
+        $gen!(
+            isize,
+            "ptrdiff_t",
+            ptrdiff,
+            shmem_ptrdiff_atomic_swap,
+            shmem_ptrdiff_atomic_fetch,
+            shmem_ptrdiff_atomic_set
+        );
+    };
+}
+extamo_types!(extended_atomic_ns);
 
 /// Generate the 1.4 bitwise names (§shmem_atomic_and, §shmem_atomic_or,
 /// §shmem_atomic_xor and the fetching forms) for one C type from Table
 /// bitamotypes. Non-fetching ops are the post family (complete at quiet
 /// or barrier). Fetching ops complete in the call on both transports.
+/// One row of [`bitamo_types`] (`$tn` is for the context forms).
 macro_rules! bitwise_atomic {
-    ($ctype:ty, $cname:literal, $and:ident, $or:ident, $xor:ident, $fand:ident, $for_:ident, $fxor:ident) => {
+    ($ctype:ty, $cname:literal, $tn:ident, $and:ident, $or:ident, $xor:ident, $fand:ident, $for_:ident, $fxor:ident) => {
         #[doc = concat!("`void ", stringify!($and), "(", $cname, " *dest, ", $cname, " value, int pe)` — §shmem_atomic_and.")]
         ///
         /// Non-fetching bitwise AND (core `atomic_and_post`). May return
@@ -848,78 +903,95 @@ macro_rules! bitwise_atomic {
     };
 }
 
-// v1.4 Table bitamotypes, in table order. 7 types × 6 ops = 42 non-ctx
-// symbols. Context forms stay unexported (slice 20).
-bitwise_atomic!(
-    c_uint,
-    "unsigned int",
-    shmem_uint_atomic_and,
-    shmem_uint_atomic_or,
-    shmem_uint_atomic_xor,
-    shmem_uint_atomic_fetch_and,
-    shmem_uint_atomic_fetch_or,
-    shmem_uint_atomic_fetch_xor
-);
-bitwise_atomic!(
-    c_ulong,
-    "unsigned long",
-    shmem_ulong_atomic_and,
-    shmem_ulong_atomic_or,
-    shmem_ulong_atomic_xor,
-    shmem_ulong_atomic_fetch_and,
-    shmem_ulong_atomic_fetch_or,
-    shmem_ulong_atomic_fetch_xor
-);
-bitwise_atomic!(
-    c_ulonglong,
-    "unsigned long long",
-    shmem_ulonglong_atomic_and,
-    shmem_ulonglong_atomic_or,
-    shmem_ulonglong_atomic_xor,
-    shmem_ulonglong_atomic_fetch_and,
-    shmem_ulonglong_atomic_fetch_or,
-    shmem_ulonglong_atomic_fetch_xor
-);
-bitwise_atomic!(
-    i32,
-    "int32_t",
-    shmem_int32_atomic_and,
-    shmem_int32_atomic_or,
-    shmem_int32_atomic_xor,
-    shmem_int32_atomic_fetch_and,
-    shmem_int32_atomic_fetch_or,
-    shmem_int32_atomic_fetch_xor
-);
-bitwise_atomic!(
-    i64,
-    "int64_t",
-    shmem_int64_atomic_and,
-    shmem_int64_atomic_or,
-    shmem_int64_atomic_xor,
-    shmem_int64_atomic_fetch_and,
-    shmem_int64_atomic_fetch_or,
-    shmem_int64_atomic_fetch_xor
-);
-bitwise_atomic!(
-    u32,
-    "uint32_t",
-    shmem_uint32_atomic_and,
-    shmem_uint32_atomic_or,
-    shmem_uint32_atomic_xor,
-    shmem_uint32_atomic_fetch_and,
-    shmem_uint32_atomic_fetch_or,
-    shmem_uint32_atomic_fetch_xor
-);
-bitwise_atomic!(
-    u64,
-    "uint64_t",
-    shmem_uint64_atomic_and,
-    shmem_uint64_atomic_or,
-    shmem_uint64_atomic_xor,
-    shmem_uint64_atomic_fetch_and,
-    shmem_uint64_atomic_fetch_or,
-    shmem_uint64_atomic_fetch_xor
-);
+/// v1.4 Table bitamotypes, in table order: 7 types × 6 ops = 42 symbols
+/// per form. Name order matches `bitwise_atomic`: and, or, xor,
+/// fetch_and, fetch_or, fetch_xor.
+macro_rules! bitamo_types {
+    ($gen:ident) => {
+        $gen!(
+            c_uint,
+            "unsigned int",
+            uint,
+            shmem_uint_atomic_and,
+            shmem_uint_atomic_or,
+            shmem_uint_atomic_xor,
+            shmem_uint_atomic_fetch_and,
+            shmem_uint_atomic_fetch_or,
+            shmem_uint_atomic_fetch_xor
+        );
+        $gen!(
+            c_ulong,
+            "unsigned long",
+            ulong,
+            shmem_ulong_atomic_and,
+            shmem_ulong_atomic_or,
+            shmem_ulong_atomic_xor,
+            shmem_ulong_atomic_fetch_and,
+            shmem_ulong_atomic_fetch_or,
+            shmem_ulong_atomic_fetch_xor
+        );
+        $gen!(
+            c_ulonglong,
+            "unsigned long long",
+            ulonglong,
+            shmem_ulonglong_atomic_and,
+            shmem_ulonglong_atomic_or,
+            shmem_ulonglong_atomic_xor,
+            shmem_ulonglong_atomic_fetch_and,
+            shmem_ulonglong_atomic_fetch_or,
+            shmem_ulonglong_atomic_fetch_xor
+        );
+        $gen!(
+            i32,
+            "int32_t",
+            int32,
+            shmem_int32_atomic_and,
+            shmem_int32_atomic_or,
+            shmem_int32_atomic_xor,
+            shmem_int32_atomic_fetch_and,
+            shmem_int32_atomic_fetch_or,
+            shmem_int32_atomic_fetch_xor
+        );
+        $gen!(
+            i64,
+            "int64_t",
+            int64,
+            shmem_int64_atomic_and,
+            shmem_int64_atomic_or,
+            shmem_int64_atomic_xor,
+            shmem_int64_atomic_fetch_and,
+            shmem_int64_atomic_fetch_or,
+            shmem_int64_atomic_fetch_xor
+        );
+        $gen!(
+            u32,
+            "uint32_t",
+            uint32,
+            shmem_uint32_atomic_and,
+            shmem_uint32_atomic_or,
+            shmem_uint32_atomic_xor,
+            shmem_uint32_atomic_fetch_and,
+            shmem_uint32_atomic_fetch_or,
+            shmem_uint32_atomic_fetch_xor
+        );
+        $gen!(
+            u64,
+            "uint64_t",
+            uint64,
+            shmem_uint64_atomic_and,
+            shmem_uint64_atomic_or,
+            shmem_uint64_atomic_xor,
+            shmem_uint64_atomic_fetch_and,
+            shmem_uint64_atomic_fetch_or,
+            shmem_uint64_atomic_fetch_xor
+        );
+    };
+}
+bitamo_types!(bitwise_atomic);
+
+// After the three tables: the context forms expand them (textual macro
+// scope reaches a child module declared later in the file).
+mod ctx;
 
 #[cfg(test)]
 mod tests {
@@ -969,9 +1041,90 @@ mod tests {
         assert_eq!(<isize as Word>::into_core(-1).bits(), u64::MAX);
     }
 
+    /// `(C type, TYPENAME)` rows of one of the inventory's type tables
+    /// (`spec/shmem14-api.json`, read from atomics_intro.tex), in order.
+    fn spec_table(table: &str) -> Vec<(String, String)> {
+        let json = include_str!("../spec/shmem14-api.json");
+        let start = json
+            .find(&format!("\"{table}\": {{"))
+            .unwrap_or_else(|| panic!("inventory lacks {table}"));
+        let body = &json[start..];
+        let body = &body[..body.find(']').expect("the types list ends")];
+        let field = |line: &str, key: &str| {
+            line.trim()
+                .strip_prefix(&format!("\"{key}\": \""))
+                .map(|rest| rest.trim_end_matches(',').trim_end_matches('"').to_owned())
+        };
+        let mut rows = Vec::new();
+        let mut ctype = None;
+        for line in body.lines() {
+            if let Some(t) = field(line, "type") {
+                ctype = Some(t);
+            } else if let Some(tn) = field(line, "typename") {
+                rows.push((ctype.take().expect("type before typename"), tn));
+            }
+        }
+        rows
+    }
+
+    /// The three table macros are the inventory's tables (C type and
+    /// TYPENAME, in order), and each row's spelled non-ctx names are
+    /// `shmem_<TYPENAME>_atomic_<op>` of that row's TYPENAME: the non-ctx
+    /// names and the context forms (`ctx`, built from the TYPENAME column)
+    /// expand the same rows.
+    #[test]
+    fn tables_are_the_spec_tables() {
+        type Row = (&'static str, &'static str, Vec<&'static str>);
+        let (mut std_rows, mut ext_rows, mut bit_rows): (Vec<Row>, Vec<Row>, Vec<Row>) =
+            Default::default();
+        macro_rules! collect {
+            ($rows:ident; $ctype:ty, $cname:literal, $tn:ident, $($name:ident),+) => {
+                $rows.push(($cname, stringify!($tn), vec![$(stringify!($name)),+]))
+            };
+        }
+        macro_rules! std_row {
+            ($($row:tt)*) => { collect!(std_rows; $($row)*) };
+        }
+        macro_rules! ext_row {
+            ($($row:tt)*) => { collect!(ext_rows; $($row)*) };
+        }
+        macro_rules! bit_row {
+            ($($row:tt)*) => { collect!(bit_rows; $($row)*) };
+        }
+        stdamo_types!(std_row);
+        extamo_types!(ext_row);
+        bitamo_types!(bit_row);
+        let check = |rows: &[Row], table: &str, ops: &[&str]| {
+            let got: Vec<(String, String)> = rows
+                .iter()
+                .map(|(t, tn, _)| ((*t).to_owned(), (*tn).to_owned()))
+                .collect();
+            assert_eq!(got, spec_table(table), "{table}");
+            for (_, tn, names) in rows {
+                let want: Vec<String> = ops
+                    .iter()
+                    .map(|op| format!("shmem_{tn}_atomic_{op}"))
+                    .collect();
+                assert_eq!(*names, want, "{table} row {tn}");
+            }
+        };
+        check(
+            &std_rows,
+            "stdamotypes",
+            &["compare_swap", "fetch_add", "fetch_inc", "add", "inc"],
+        );
+        check(&ext_rows, "extamotypes", &["swap", "fetch", "set"]);
+        check(
+            &bit_rows,
+            "bitamotypes",
+            &["and", "or", "xor", "fetch_and", "fetch_or", "fetch_xor"],
+        );
+    }
+
     /// `tests-c/atomic_ns.c` lists every non-ctx 1.4 AMO type this slice
-    /// exports, in table order, and calls every new routine. Ctx forms
-    /// stay out (slice 20). Bitwise and/or/xor are `tests-c/atomic_bitwise.c`.
+    /// exports, in table order, and calls every new routine. The context
+    /// forms are `tests-c/ctx_amo.c` (slice 20; `ctx::tests` pins it).
+    /// Bitwise and/or/xor are `tests-c/atomic_bitwise.c`.
     #[test]
     fn atomic_ns_c_covers_every_v14_row() {
         let src = include_str!("../tests-c/atomic_ns.c");

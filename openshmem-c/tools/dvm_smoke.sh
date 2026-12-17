@@ -33,6 +33,12 @@
 #   * tests-c/ctx_create.c (#145) at every np: modes ok and exhaust, one
 #     line per PE and no "openshmem:" report, then the context usage fatals
 #     (tools/ctx_usage_check.sh, output in $OUT/ctx_usage).
+#   * tests-c/ctx_amo.c (#147) at every np: the context AMOs. types and
+#     bitwise (every routine of the three tables on SHMEM_CTX_DEFAULT and on
+#     created contexts), scope-strict (a non-fetching context AMO to a
+#     stalled PE is not completed by shmem_quiet() and is completed by
+#     shmem_ctx_quiet), then the two handle fatals, whose lines must be
+#     shmem_ctx_quiet's (ctx_usage_check.sh).
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -385,4 +391,66 @@ for np in "${nps[@]}"; do
     done
 done
 OUT="$out/ctx_usage" "$here/tools/ctx_usage_check.sh" "${nps[@]}" || fail=1
+# ctx_amo.c (#147). scope-strict discriminates only where the AMO needs the
+# stalled PE's progress, so it runs with UCX_TLS=tcp,self inline (ignored by
+# a libfabric build, which defaults to tcp;ofi_rxm), with
+# OPENSHMEM_RS_PROGRESS_THREAD=0 (no progress thread on the stalled PE in a
+# progress-thread build; ignored otherwise) and without
+# OPENSHMEM_RS_FI_PROGRESS (manual progress even under conformance_run.sh's
+# C4, which exports =auto; provider progress would execute the add).
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/ctx_amo" \
+    "$here/tests-c/ctx_amo.c"; then
+    echo "BUILD FAIL ctx_amo"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    for mode in types bitwise scope; do
+        log="$out/ctx_amo.$mode.np$np.log"
+        if [ "$mode" = scope ]; then
+            name="ctx_amo/scope-strict"
+            env -u OPENSHMEM_RS_FI_PROGRESS UCX_TLS=tcp,self \
+                OPENSHMEM_RS_PROGRESS_THREAD=0 timeout 180 \
+                "$here/bin/oshrun" -np "$np" "$out/ctx_amo" scope strict \
+                > "$log" 2>&1 < /dev/null
+        else
+            name="ctx_amo/$mode"
+            timeout 180 "$here/bin/oshrun" -np "$np" "$out/ctx_amo" "$mode" \
+                > "$log" 2>&1 < /dev/null
+        fi
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out|openshmem: " "$log")
+        got=$(grep -c "ctx_amo $mode: PE .* OK" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
+done
+gone='the communication context was destroyed \(or never created\)'
+bad='invalid communication-context handle \(neither SHMEM_CTX_DEFAULT nor a shmem_ctx_create result\)'
+for np in "${nps[@]}"; do
+    for row in "amo_destroyed|openshmem: shmem_ctx_uint64_atomic_add: usage error: $gone" \
+        "fetch_garbage|openshmem: shmem_ctx_int_atomic_fetch: usage error: $bad"; do
+        mode=${row%%|*}
+        want=${row#*|}
+        name="ctx_amo/$mode"
+        log="$out/ctx_amo.$mode.np$np.log"
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/ctx_amo" "$mode" > "$log" 2>&1 < /dev/null
+        rc=$?
+        returned=$(grep -c "PE 0 returned from $mode" "$log")
+        errs=$(grep -c "openshmem: " "$log")
+        hit=$(grep -c -E -- "$want" "$log")
+        verdict=PASS
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$returned" -ne 0 ] || [ "$hit" -ne 1 ] \
+            || [ "$errs" -ne 1 ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s expected-line=%s returned=%s errors=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$hit" "$returned" "$errs" "$log"
+    done
+done
 exit "$fail"
