@@ -532,6 +532,13 @@ on any of these:
   context they wait only for that context's operations. A handle is a
   token, never a pointer to memory (`src/ctx.rs`). `tests-c/ctx_create.c`
   (dvm_smoke) and `tools/ctx_usage_check.sh` cover them.
+  On libfabric 1.22 `tcp;ofi_rxm` the 255 slots are reachable since #176
+  (before it, the 49th create failed with -22: every counter had a wait
+  object, and rxm nests a wait fd into each one). Memory is the cost to
+  plan for there: each context endpoint preposts 4096 receive buffers of
+  16 KiB, about 135 MB per context per PE at the provider defaults;
+  `FI_OFI_RXM_MSG_RX_SIZE` (fewer buffers) shrinks it, to about 18 MB at
+  16.
 
 ## Environment variables
 

@@ -31,7 +31,8 @@
 #     np: non-fetch and/or/xor plus fetch_xor (argv "post"), and
 #     fetch_and/or/xor (argv "fetch"). Both modes run on UCX by default.
 #   * tests-c/ctx_create.c (#145) at every np: modes ok and exhaust, one
-#     line per PE and no "openshmem:" report, then the context usage fatals
+#     line per PE and no "openshmem:" report (exhaust: at least 64
+#     contexts on every PE, #176), then the context usage fatals
 #     (tools/ctx_usage_check.sh, output in $OUT/ctx_usage).
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
@@ -361,6 +362,13 @@ done
 # SHMEM_CTX_DEFAULT. "ok" and "exhaust" (create until the context table is
 # full: a nonzero return, never a fatal) at every np, one line per PE and no
 # "openshmem:" report; then the usage fatals through ctx_usage_check.sh.
+# "exhaust" must also reach at least 64 contexts on every PE (#176: libfabric
+# tcp;ofi_rxm stopped at 48 while its counters had wait objects; UCX and
+# libfabric now fill the 255-slot table). libfabric 1.22 rxm preposts 4096
+# 16 KiB receive buffers per endpoint (about 135 MB per context per PE), so
+# these rows run with FI_OFI_RXM_MSG_RX_SIZE=16 unless the caller set it
+# (about 18 MB per context; ignored by UCX); a full table at the defaults
+# would need about 34 GB per PE.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/ctx_create" \
     "$here/tests-c/ctx_create.c"; then
     echo "BUILD FAIL ctx_create"
@@ -370,7 +378,8 @@ for np in "${nps[@]}"; do
     for mode in ok exhaust; do
         name="ctx_create/$mode"
         log="$out/ctx_create.$mode.np$np.log"
-        timeout 180 "$here/bin/oshrun" -np "$np" "$out/ctx_create" "$mode" \
+        FI_OFI_RXM_MSG_RX_SIZE="${FI_OFI_RXM_MSG_RX_SIZE:-16}" \
+            timeout 180 "$here/bin/oshrun" -np "$np" "$out/ctx_create" "$mode" \
             > "$log" 2>&1 < /dev/null
         rc=$?
         noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out|openshmem: " "$log")
@@ -379,6 +388,15 @@ for np in "${nps[@]}"; do
         if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
             verdict=FAIL
             fail=1
+        fi
+        if [ "$mode" = exhaust ]; then
+            fewest=$(grep -o "ctx_create exhaust: PE [0-9]* created [0-9]*" "$log" |
+                awk '{print $NF}' | sort -n | head -1)
+            if [ -z "$fewest" ] || [ "$fewest" -lt 64 ]; then
+                verdict=FAIL
+                fail=1
+            fi
+            got="$got fewest=${fewest:-none}"
         fi
         printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
             "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"

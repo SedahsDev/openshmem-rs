@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **libfabric: contexts no longer stop at 48 per PE (#176).** Every
+  counter the libfabric backend opens (the default endpoint's TX and RX
+  counters, and each context's) is now `FI_WAIT_NONE`; CQs already were.
+  Nothing waits on them: the TX counters are read only by unit tests, and
+  the progress thread reads the default RX counter with `fi_cntr_read`,
+  which runs provider progress whatever the wait object. With a wait object
+  on any bound counter, 1.22.0 rxm nests its internal MSG CQ's wait fd into
+  each such counter at `fi_enable`, and that nesting failed with -22 at
+  about 100 wait objects per process. On `tcp;ofi_rxm` the 49th
+  `shmem_ctx_create` failed and, with 32 live contexts, the first operation
+  on the 17th (SOS `many-ctx`). Now all 255 slots can be created and used
+  (np 2 and 3, with and without `progress-thread`; with
+  `FI_OFI_RXM_MSG_RX_SIZE=16`, see below). The next limit is
+  memory: each context endpoint preposts 4096 16 KiB receive buffers, about
+  135 MB per context per PE at the provider defaults
+  (`FI_OFI_RXM_MSG_RX_SIZE` shrinks it). `dvm_smoke.sh` now requires the
+  `exhaust` row to reach 64 contexts on every PE and runs the ctx rows with
+  `FI_OFI_RXM_MSG_RX_SIZE=16` unless the caller set it.
+
 - **Allocation barriers follow the OpenSHMEM 1.4 placement (#137, slice 10
   of #126).** `shmem_free` barriers on entry, before the free, so a peer's
   in-flight default-context put completes before the offset can be reused.
