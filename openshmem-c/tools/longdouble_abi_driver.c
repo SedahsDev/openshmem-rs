@@ -1,7 +1,8 @@
 /* longdouble_abi_driver.c — C caller for tools/longdouble_abi_check.sh (not a
  * tests-c program: it links the check harness, not libopenshmem).
  *
- * Calls shmem_longdouble_p / shmem_longdouble_g through their shmem.h
+ * Calls shmem_longdouble_p / shmem_longdouble_g and their context forms
+ * shmem_ctx_longdouble_p / _g (#146) through their shmem.h
  * prototypes against the library's naked-function ABI shims
  * (openshmem-c/src/rma/longdouble_abi.rs) linked with RECORDING bodies
  * instead of the real put/get, so the calling convention is checked without
@@ -21,6 +22,7 @@
 /* Provided by the harness crate's recording bodies. */
 int abi_last_pe(void);
 const void *abi_last_addr(void);
+const void *abi_last_ctx(void);
 
 #if LDBL_MANT_DIG == 64
 #define VALUE_BYTES 10 /* x86_64: the 80-bit payload; 6 padding bytes are unspecified */
@@ -54,6 +56,27 @@ int main(void) {
             printf("longdouble_abi: g value %d: return value unusable in arithmetic\n", k);
             fails++;
         }
+        /* The context forms (#146): ctx in the first integer register, the
+         * other integer arguments one register up, the value still the first
+         * memory (x86_64) / q0 (AArch64) argument. A token, never deref'd. */
+        shmem_ctx_t ctx = (shmem_ctx_t) (uintptr_t) (0x5eed000000000003ull + 2u * (unsigned) k);
+        long double cdest = 0.0L;
+        shmem_ctx_longdouble_p(ctx, &cdest, v, 60 + k);
+        if (memcmp(&cdest, &v, VALUE_BYTES) != 0 || abi_last_pe() != 60 + k
+            || abi_last_addr() != (const void *) &cdest || abi_last_ctx() != (const void *) ctx) {
+            printf("longdouble_abi: ctx p value %d: ctx/dest/pe/value mismatch\n", k);
+            fails++;
+        }
+        long double cgot = shmem_ctx_longdouble_g(ctx, &v, 70 + k);
+        if (memcmp(&cgot, &v, VALUE_BYTES) != 0 || abi_last_pe() != 70 + k
+            || abi_last_addr() != (const void *) &v || abi_last_ctx() != (const void *) ctx) {
+            printf("longdouble_abi: ctx g value %d: ctx/addr/pe/return mismatch\n", k);
+            fails++;
+        }
+        if (shmem_ctx_longdouble_g(ctx, &v, 0) * 2.0L != v * 2.0L) {
+            printf("longdouble_abi: ctx g value %d: return value unusable in arithmetic\n", k);
+            fails++;
+        }
     }
     /* Non-arithmetic payloads, as raw bytes (little-endian): the g shim
      * must hand them back unchanged with no invalid-operation flag
@@ -78,6 +101,14 @@ int main(void) {
         int invalid = fetestexcept(FE_INVALID) != 0;
         if (memcmp(&got, &v, VALUE_BYTES) != 0 || invalid) {
             printf("longdouble_abi: g raw payload %d: %s\n", k,
+                   invalid ? "invalid-operation raised" : "payload bytes changed");
+            fails++;
+        }
+        feclearexcept(FE_ALL_EXCEPT);
+        got = shmem_ctx_longdouble_g((shmem_ctx_t) (uintptr_t) 0x5eed000000000101ull, &v, 95 + k);
+        invalid = fetestexcept(FE_INVALID) != 0;
+        if (memcmp(&got, &v, VALUE_BYTES) != 0 || invalid) {
+            printf("longdouble_abi: ctx g raw payload %d: %s\n", k,
                    invalid ? "invalid-operation raised" : "payload bytes changed");
             fails++;
         }

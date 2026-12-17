@@ -23,6 +23,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **C API context RMA (#146, slice 19 of #126).** `libopenshmem` exports
+  every v1.4 `shmem_ctx_*` routine of §shmem_put, §shmem_get,
+  §shmem_put_nbi, §shmem_get_nbi, §shmem_iput, §shmem_iget, §shmem_p and
+  §shmem_g: `shmem_ctx_TYPENAME_{put,get,put_nbi,get_nbi,iput,iget,p,g}`
+  for the 24 types of Table stdrmatypes, the sized
+  `shmem_ctx_{put,get,iput,iget}{8,16,32,64,128}` and
+  `shmem_ctx_{put,get}{8,16,32,64,128}_nbi`, and
+  `shmem_ctx_{put,get}mem[_nbi]` (226 symbols; symbol audit 757/901).
+  They are generated in `openshmem-c/src/rma/ctx.rs` from one typed and one
+  sized row table, pinned row for row by unit tests to slice 06's tables
+  (`rma.rs`, `rma/nbi.rs`, `strided.rs`) and to the inventory's prototypes.
+  `SHMEM_CTX_DEFAULT` runs the no-ctx routine's own shim, so
+  `shmem_ctx_int_put(SHMEM_CTX_DEFAULT, ...)` is `shmem_int_put`; the
+  no-ctx routines are unchanged (`shmem_int_p`, `shmem_putmem`,
+  `shmem_uint64_put`, `shmem_int_put_nbi`, `shmem_int_g` and
+  `shmem_getmem` disassemble identically to main's, callees included). A
+  created context's transfer runs on that context's worker (UCX) or
+  endpoint (libfabric), and its remote completion is that context's
+  `shmem_ctx_quiet` (or `shmem_ctx_destroy`); `shmem_quiet` and the
+  barriers complete the default context only. A destroyed or invalid
+  handle is refused exactly as `shmem_ctx_quiet` refuses it (a fatal usage
+  error with the same text), zero counts included. Strides below 1 stay
+  fatal on the context `iput` and `iget`. `shmem_ctx_longdouble_p` / `_g`
+  are naked ABI shims like their no-ctx twins (`longdouble_abi_check.sh`
+  now checks all four). Rust: `rma::ctx_putmem`, `ctx_getmem_into`,
+  `ctx_putmem_nbi` and `ctx_getmem_nbi` are public, and they resolve a
+  non-default context even for an empty transfer. New
+  `tests-c/ctx_rma.c` with dvm_smoke rows: `ok` (every routine on three
+  contexts, the C11 ctx-arity generics, `shmem_uint64_put`), `scope-tcp`
+  (with a stalled target, ctx A's put_nbi is not completed by
+  `shmem_quiet()` and is completed by `shmem_ctx_quiet(A)`; a mutant whose
+  `shmem_quiet` flushes every context fails it) and ten fatal rows. The 1.4
+  spec example `shmem_ctx_pipelined_reduce` now passes and leaves the
+  derived xfail list (its checker expects no output); the four SOS 1.4.5
+  `c11_test_shmem_{g,get,p,put}` rows of `expected-fail-sos145.txt` are
+  gone (unit145 72/82 + 10 expected-fail).
+
 - **Per-context state model for MULTIPLE, Rust internals (#148, slice 21
   of #126).** Context bookkeeping is typed by a state model chosen by a
   type parameter (`transport::state`): `OneThread` keeps `Cell` /

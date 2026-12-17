@@ -151,8 +151,9 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
 /// `naked_asm!` hit (stale entries fail the guard).
 const ASM_ALLOWLIST: &[(&str, &str)] = &[(
     "openshmem-c/src/rma/longdouble_abi.rs",
-    "by-value long double C ABI shims of shmem_longdouble_p/_g (no Rust type has that ABI); \
-     they only move the value between its ABI location and the shim's own frame",
+    "by-value long double C ABI shims of shmem_longdouble_p/_g and shmem_ctx_longdouble_p/_g \
+     (no Rust type has that ABI); they only move the value between its ABI location and the \
+     shim's own frame",
 )];
 
 /// Atomic / locked instruction mnemonics (x86_64 and AArch64, lowercase),

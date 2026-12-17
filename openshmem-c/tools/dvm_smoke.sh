@@ -33,6 +33,11 @@
 #   * tests-c/ctx_create.c (#145) at every np: modes ok and exhaust, one
 #     line per PE and no "openshmem:" report, then the context usage fatals
 #     (tools/ctx_usage_check.sh, output in $OUT/ctx_usage).
+#   * tests-c/ctx_rma.c (#146) at every np: the context RMA routines. ok
+#     (every routine on SHMEM_CTX_DEFAULT and two created contexts, the C11
+#     ctx generics, shmem_uint64_put), scope-tcp (context quiet scope with a
+#     stalled PE, under UCX_TLS=tcp,self / the caller's libfabric provider,
+#     progress thread off), then ten handle and stride fatals.
 # Environment: OSHRUN_LAUNCHER (prterun path), LD_LIBRARY_PATH (the PRRTE
 # lib dir FIRST so its libpmix wins), and the usual UCX/libfabric env.
 set -uo pipefail
@@ -385,4 +390,78 @@ for np in "${nps[@]}"; do
     done
 done
 OUT="$out/ctx_usage" "$here/tools/ctx_usage_check.sh" "${nps[@]}" || fail=1
+# ctx_rma.c (#146): the context RMA routines. "ok" on the run's transport;
+# "scope" (ctx A's put_nbi to a stalled PE is not completed by shmem_quiet()
+# and is completed by shmem_ctx_quiet(A); a no-ctx put_nbi the other way
+# round) discriminates only where a put needs the target's progress, so it
+# runs with UCX_TLS=tcp,self inline (ignored by a libfabric build, whose
+# caller exports FI_PROVIDER='tcp;ofi_rxm') and
+# OPENSHMEM_RS_PROGRESS_THREAD=0 (ignored without the progress-thread
+# feature); on shared memory the put lands in-call and the row refuses to
+# pass. Then the handle and stride fatals: a destroyed or invalid handle must
+# be refused with shmem_ctx_quiet's text, zero counts included.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/ctx_rma" \
+    "$here/tests-c/ctx_rma.c"; then
+    echo "BUILD FAIL ctx_rma"
+    exit 1
+fi
+for np in "${nps[@]}"; do
+    for mode in ok scope; do
+        log="$out/ctx_rma.$mode.np$np.log"
+        if [ "$mode" = scope ]; then
+            name="ctx_rma/scope-tcp"
+            want="ctx_rma scope: PE [0-9]+ ok"
+            UCX_TLS=tcp,self OPENSHMEM_RS_PROGRESS_THREAD=0 timeout 180 \
+                "$here/bin/oshrun" -np "$np" "$out/ctx_rma" scope > "$log" 2>&1 < /dev/null
+        else
+            name="ctx_rma/ok"
+            want="ctx_rma ok: PE [0-9]+: "
+            timeout 180 "$here/bin/oshrun" -np "$np" "$out/ctx_rma" ok > "$log" 2>&1 < /dev/null
+        fi
+        rc=$?
+        noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out|openshmem: |ctx_rma FAIL" "$log")
+        got=$(grep -c -E "$want" "$log")
+        verdict=PASS
+        if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+    done
+done
+gone='the communication context was destroyed \(or never created\)'
+bad='invalid communication-context handle \(neither SHMEM_CTX_DEFAULT nor a shmem_ctx_create result\)'
+dstride='dst \(the dest stride\) must be >= 1'
+sstride='sst \(the source stride\) must be >= 1'
+for np in "${nps[@]}"; do
+    for row in "putmem_destroyed|shmem_ctx_putmem: usage error: $gone" \
+        "put0_destroyed|shmem_ctx_int_put: usage error: $gone" \
+        "get_nbi0_destroyed|shmem_ctx_getmem_nbi: usage error: $gone" \
+        "g_destroyed|shmem_ctx_long_g: usage error: $gone" \
+        "p_garbage|shmem_ctx_int_p: usage error: $bad" \
+        "iget_destroyed|shmem_ctx_iget64: usage error: $gone" \
+        "iput_dst0_n0|shmem_ctx_int_iput: usage error: $dstride" \
+        "iget_sst0_default|shmem_ctx_iget32: usage error: $sstride" \
+        "ldp_destroyed|shmem_ctx_longdouble_p: usage error: $gone" \
+        "ldg_garbage|shmem_ctx_longdouble_g: usage error: $bad"; do
+        mode=${row%%|*}
+        want="openshmem: ${row#*|}"
+        name="ctx_rma/$mode"
+        log="$out/ctx_rma.$mode.np$np.log"
+        timeout 120 "$here/bin/oshrun" -np "$np" "$out/ctx_rma" "$mode" > "$log" 2>&1 < /dev/null
+        rc=$?
+        returned=$(grep -c "PE 0 returned from $mode" "$log")
+        errs=$(grep -c "openshmem: " "$log")
+        hit=$(grep -c -E -- "$want" "$log")
+        verdict=PASS
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$returned" -ne 0 ] || [ "$hit" -ne 1 ] \
+            || [ "$errs" -ne 1 ]; then
+            verdict=FAIL
+            fail=1
+        fi
+        printf '%-4s np%-2s %-24s rc=%-3s expected-line=%s returned=%s errors=%s  (%s)\n' \
+            "$verdict" "$np" "$name" "$rc" "$hit" "$returned" "$errs" "$log"
+    done
+done
 exit "$fail"

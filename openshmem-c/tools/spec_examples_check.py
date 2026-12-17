@@ -320,6 +320,18 @@ def shmem_init_example_14(np, out, src):
     return ["PE %d targ=33 (expect 33)" % (1 % np)]
 
 
+def shmem_ctx_pipelined_reduce(np, out, src):
+    # The §shmem_ctx_destroy example (v1.4 shmem_ctx_destroy.tex:58): two
+    # contexts alternate pipeline
+    # stages of shmem_put_nbi(ctx, ...), each stage completed by
+    # shmem_ctx_quiet(ctx) + shmem_sync_all before it is summed. The program
+    # never prints out_buf (or anything else), so the output check is "no
+    # stdout at all"; the rest of the evidence is the table's rc 0 inside its
+    # timeout (a context quiet that never completes is a timeout FAIL). It
+    # does not prove the reduced values.
+    return []
+
+
 def shmem_lock_example_14(np, out, src):
     # §shmem_set_lock: each PE, holding the lock, reads count on PE 0, prints
     # it and puts the incremented value back. A correct run prints each PE
@@ -420,9 +432,10 @@ CHECKERS = {
 # (`old = shmem_add(...)`), which no conforming shmem.h compiles, so it
 # is never built or run (see spec/ignored-examples.txt).
 
-# v1.4 examples the FUNNELED run actually executes. Examples that still
-# fail to link (shmem_ctx_pipelined_reduce) and the deferred shmem_ctx have
-# no checker: the harness does not call one unless the program ran. The six
+# v1.4 examples the FUNNELED run actually executes. The deferred shmem_ctx
+# has no checker: the harness does not call one unless the program ran.
+# shmem_ctx_pipelined_reduce links once the context RMA routines are
+# exported (#146). The six
 # shmem_atomic_* examples run once the non-ctx names exist (#133); their
 # checkers are the 1.3 routines where the printed text is unchanged.
 # shmem_sync_example links as of #138 and is checked like the v1.4 barrier
@@ -442,6 +455,7 @@ CHECKERS_14 = {
     "shmem_barrierall_example": shmem_barrierall_example,
     "shmem_broadcast_example": shmem_broadcast_example,
     "shmem_collect_example": shmem_collect_example_14,
+    "shmem_ctx_pipelined_reduce": shmem_ctx_pipelined_reduce,
     "shmem_fence_example": shmem_fence_example,
     "shmem_finalize_example": shmem_finalize_example,
     "shmem_g_example": shmem_g_example,
