@@ -23,7 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `FI_OFI_RXM_MSG_RX_SIZE=16`, see below). The next limit is
   memory: each context endpoint preposts 4096 16 KiB receive buffers, about
   135 MB per context per PE at the provider defaults
-  (`FI_OFI_RXM_MSG_RX_SIZE` shrinks it). `dvm_smoke.sh` now requires the
+  (`FI_OFI_RXM_MSG_RX_SIZE` shrinks it). Under
+  `OPENSHMEM_RS_FI_PROGRESS=auto` rxm gives every endpoint's internal MSG
+  CQ an fd wait set of its own, and first touch still fails with -22 near
+  the 244th context at np 2. `dvm_smoke.sh` now requires the
   `exhaust` row to reach 64 contexts on every PE and runs the ctx rows with
   `FI_OFI_RXM_MSG_RX_SIZE=16` unless the caller set it.
 
