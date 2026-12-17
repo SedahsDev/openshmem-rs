@@ -131,6 +131,17 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "state.seq.fetch_add(",
         "process-private collective sequence counter",
     ),
+    (
+        "src/transport/state.rs",
+        "self.fetch_add(1, Ordering::Release);",
+        "Shareable context bookkeeping count (process-private AtomicU64: posted/completed/released \
+         ops; never instantiated on the FUNNELED path)",
+    ),
+    (
+        "src/transport/state.rs",
+        "match self.compare_exchange_weak(count, next, Ordering::Release, Ordering::Relaxed) {",
+        "Shareable context bookkeeping count retirement, saturating (process-private AtomicU64)",
+    ),
 ];
 
 /// Files whose `naked_asm!` uses are allowed, `(path, why)`: C ABI shims,

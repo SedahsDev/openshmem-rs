@@ -333,7 +333,9 @@ impl LockWords for TransportWords {
         // SAFETY: `node_local` is this PE's copy of the lock's node word:
         // `new` checked that the 8-byte lock lies inside a region this PE
         // registered (heap or data segment, mapped until `finalize`, which
-        // the single-thread contract keeps from running concurrently) and
+        // the finalize ordering rule keeps from running concurrently with
+        // this call: `finalize` is the program's last library call
+        // (`shmem_finalize.tex`), at every thread level) and
         // that it is 8-aligned, so `+ 4` is a 4-aligned `u32`. Peers and
         // this PE update the word only through transport AMOs, and the
         // §shmem_lock contract forbids any other access to the lock.

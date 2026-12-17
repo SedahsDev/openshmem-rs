@@ -98,6 +98,7 @@ use crate::symheap::AllocMode;
 
 #[cfg(feature = "libfabric")]
 pub mod libfabric;
+pub(crate) mod state;
 #[cfg(feature = "ucx")]
 pub mod ucx;
 
@@ -828,8 +829,8 @@ pub struct TransportCapabilities {
 /// The counter is only ever touched through atomics so `finalize` can poll
 /// it after taking the transport out of the lifecycle state. NOTE (contract
 /// change, Single mode): the atomics are a teardown-ordering mechanism,
-/// NOT a license for cross-thread request access — requests are posted,
-/// tested and dropped on the PE's one owning thread (see
+/// NOT a license for cross-thread request access — a request is `!Send`,
+/// so it is posted, tested and dropped on the thread that holds it (see
 /// [`crate::rma::PutmemRequest`]'s single-thread contract).
 #[derive(Debug, Default)]
 pub(crate) struct OutstandingRequests {

@@ -23,6 +23,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Per-context state model for MULTIPLE, Rust internals (#148, slice 21
+  of #126).** Context bookkeeping is typed by a state model chosen by a
+  type parameter (`transport::state`): `OneThread` keeps `Cell` /
+  `RefCell` / `OnceCell`, and `Shareable` uses `AtomicU64`, a
+  per-context `Mutex` and `OnceLock`. This covers UCX's released-nbi
+  count and endpoint slots, and libfabric's posted and drained counts,
+  completion inbox and read-fence tables (one mutex per lane). Every
+  context this build creates, including the default one, is `OneThread`.
+  MULTIPLE is still not provided, and the release code of the FUNNELED
+  put/nbi/quiet path is unchanged (UCX instruction streams are identical
+  to main's). A table borrow is never held across a post or a wait. Test
+  builds panic if one is, and also panic if any data-plane wait (quiet,
+  barrier signal wait, `progress_until`, `ctx_destroy`'s quiet) runs
+  with the lifecycle mutex held. Context first touch on libfabric now
+  reads a frozen address table instead of the transport's `RefCell`.
+  A `Shareable` count's retirement saturates at zero, so two concurrent
+  quiets on one shareable context cannot wrap UCX's released-nbi count.
+  SAFETY and threading text that named a "single-thread contract" now
+  cites the finalize ordering rule (`shmem_finalize.tex`).
+
 - **C API context management (#145, slice 18 of #126).** `libopenshmem`
   exports `shmem_ctx_create`, `shmem_ctx_destroy`, `shmem_ctx_quiet`,
   `shmem_ctx_fence` and the `SHMEM_CTX_DEFAULT` handle object (symbol
