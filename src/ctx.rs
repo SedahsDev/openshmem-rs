@@ -1234,5 +1234,83 @@ mod tests {
             ctx_destroy(shareable).expect("destroy shareable");
             crate::init::finalize().expect("finalize");
         }
+
+        /// How many contexts [`dvm_ctx_many_contexts_created_and_used`]
+        /// keeps live per PE: past the 48 that libfabric `tcp;ofi_rxm` 1.22
+        /// allowed while every counter had a wait object (#176).
+        const MANY: usize = 64;
+
+        /// #176: every PE creates [`MANY`] contexts and keeps them live,
+        /// then on each one posts an add to every PE (the context's first
+        /// touch: one lazy connection per peer, all PEs at once) and puts
+        /// a word into the successor's slot for it, then quiets that
+        /// context. Asserts every create and operation succeeds, and after
+        /// a barrier that every PE's counter is `n * MANY` and every slot
+        /// holds the predecessor's word. Any transport, np >= 1.
+        ///
+        /// On libfabric `tcp;ofi_rxm` with counters opened `FI_WAIT_UNSPEC`
+        /// (main before #176) the 49th create fails with `-FI_EINVAL`; with
+        /// 32 live contexts first touch already fails at the 17th. Does not
+        /// show where the new limit is (the PR body has the measured one).
+        ///
+        /// Memory on libfabric 1.22.0 `tcp;ofi_rxm`: each context endpoint
+        /// preposts 4096 receive buffers of 16 KiB (about 135 MB per
+        /// context per PE at the defaults, so about 9 GB per PE here).
+        /// `FI_OFI_RXM_MSG_RX_SIZE=16` (prterun `-x`) shrinks that to
+        /// about 18 MB; the wait-fd behaviour does not depend on it.
+        #[test]
+        #[ignore = "requires a PMIx DVM"]
+        fn dvm_ctx_many_contexts_created_and_used() {
+            crate::init::init().expect("init");
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            // Word 0: the add counter; words 1..=MANY: one slot per context.
+            let words = crate::symheap::malloc(8 * (MANY + 1)).expect("symmetric words");
+            zero_words(words, MANY + 1);
+            let base = heap_offset(words);
+            crate::barrier::barrier_all().expect("barrier 0");
+            let contexts: Vec<CtxHandle> = (0..MANY)
+                .map(|i| {
+                    ctx_create(0)
+                        .unwrap_or_else(|e| panic!("PE{me}: ctx_create #{} of {MANY}: {e}", i + 1))
+                })
+                .collect();
+            let next = (me + 1) % n;
+            for (i, &ctx) in contexts.iter().enumerate() {
+                for pe in 0..n {
+                    crate::rma::ctx_atomic_post::<u64>(
+                        ctx,
+                        crate::transport::AmoPostOp::Add,
+                        pe,
+                        base,
+                        1,
+                    )
+                    .unwrap_or_else(|e| panic!("PE{me}: add to PE{pe} on context #{}: {e}", i + 1));
+                }
+                let word = ((me as u64) << 32) | i as u64;
+                crate::rma::ctx_putmem(ctx, next, &word.to_ne_bytes(), base + 8 * (i + 1))
+                    .unwrap_or_else(|e| panic!("PE{me}: put on context #{}: {e}", i + 1));
+                crate::rma::ctx_quiet(ctx)
+                    .unwrap_or_else(|e| panic!("PE{me}: quiet on context #{}: {e}", i + 1));
+            }
+            crate::barrier::barrier_all().expect("barrier 1");
+            assert_eq!(
+                local_u64(words, 0),
+                (n * MANY) as u64,
+                "PE{me}: one add per context from every PE"
+            );
+            let prev = (me + n - 1) % n;
+            for i in 0..MANY {
+                assert_eq!(
+                    local_u64(words, i + 1),
+                    ((prev as u64) << 32) | i as u64,
+                    "PE{me}: slot {i} from PE{prev}"
+                );
+            }
+            for ctx in contexts {
+                ctx_destroy(ctx).expect("destroy");
+            }
+            crate::init::finalize().expect("finalize");
+        }
     }
 }

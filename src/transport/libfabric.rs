@@ -224,6 +224,25 @@
 //!   `## Threading`, and `crate::ctx`'s creator check for PRIVATE).
 //!   A SERIALIZED context needs nothing more than the domain grant that
 //!   already gives SERIALIZED.
+//! - **No wait objects (#176).** Every counter is opened with
+//!   `FI_WAIT_NONE` ([`polled_cntr_attr`]) and every CQ already is
+//!   (libfabric-rs `CqAttr` zeroes `wait_obj`): nothing here calls
+//!   `fi_cntr_wait` or `fi_cq_sread`, every wait is a poll loop. A wait
+//!   object would cost a context: when any bound CQ or counter has one,
+//!   rxm opens its internal MSG CQ with `FI_WAIT_FD` and nests that CQ's
+//!   wait fd (which holds the tcp domain's progress epoll fd) into the
+//!   wait set of every such CQ and counter at `fi_enable`
+//!   (`prov/rxm/src/rxm_ep.c:1323-1347`, `:1384-1398`), and on 1.22.0
+//!   `tcp;ofi_rxm` that nesting fails with `-FI_EINVAL` at about 100
+//!   wait objects per process (`prov/util/src/util_wait.c:826-833`):
+//!   `shmem_ctx_create` stopped at 48 contexts per PE, and first-touch
+//!   connections ran out sooner. The next costs are memory and file
+//!   descriptors: each context endpoint preposts `RXM_MSG_SRX_SIZE`
+//!   (4096) receive buffers of 16 KiB on its own MSG SRX
+//!   (`prov/rxm/src/rxm_cq.c:1782-1800`), about 135 MB per context per
+//!   PE unless `FI_OFI_RXM_MSG_RX_SIZE` lowers it (libfabric reads it
+//!   from the environment; this backend never sets it), and holds about
+//!   7 fds plus 2 per peer it has touched (measured on Beast).
 //!
 //! ## Threading
 //!
@@ -270,7 +289,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libfabric_rs::{
-    AtomicOp, Av, AvAttr, Cntr, CntrAttr, CntrBind, Cq, CqAttr, CqFormat, Domain, Ep,
+    AtomicOp, Av, AvAttr, Cntr, CntrAttr, CntrBind, CntrWait, Cq, CqAttr, CqFormat, Domain, Ep,
     Error as FiError, Fabric, FabricInfo, FetchAtomicOp, Hints, MrAccess, MrAttr, MsgOrder,
     OpFlags, Progress, Threading,
 };
@@ -564,6 +583,24 @@ pub(crate) unsafe fn self_test_window(word: *const u64) -> Option<Duration> {
         || unsafe { std::ptr::read_volatile(word) } == AUTO_SELF_TEST_PATTERN,
         AUTO_SELF_TEST_BUDGET,
     )
+}
+
+/// The attributes of every counter this backend opens: completion
+/// events, `FI_WAIT_NONE` (#176, module docs *Communication contexts*).
+///
+/// Each counter is only ever polled: the TX counters are read
+/// (`fi_cntr_read`) by unit tests alone, the default endpoint's RX
+/// counter by the `progress-thread` build's
+/// [`libfabric_rs::ProgressHandle`] (also `fi_cntr_read`), and a
+/// context's RX counter not at all. `ofi_cntr_read` runs the counter's
+/// progress function whatever its wait object
+/// (`prov/util/src/util_cntr.c:72-80`), and the `FI_WAIT_NONE` ops
+/// table keeps `read`/`readerr`/`add`/`set` and refuses only `wait`
+/// (`util_cntr.c:196-205`), so the progress thread is unaffected. A
+/// counter that needed `fi_cntr_wait` would need its own attributes
+/// and would bring back rxm's per-endpoint wait-fd nesting.
+fn polled_cntr_attr() -> CntrAttr {
+    CntrAttr::new().wait(CntrWait::None)
 }
 
 /// An init failure whose text is built at run time (provider names,
@@ -1522,7 +1559,7 @@ impl FiTransport {
         ));
         let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
         let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let tx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
+        let tx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
         // The RX counter is leaked for the process lifetime, like the
         // domain it lives on: it is the counter the `progress-thread`
         // build's `ProgressHandle` reads, and `std::thread::spawn` needs
@@ -1531,9 +1568,11 @@ impl FiTransport {
         // transport drop. `finalize` joins the progress thread after it
         // destroys the leftover context endpoints (which never bind this
         // counter) and before the default endpoint closes (crate::init,
-        // committed teardown).
+        // committed teardown). Its only reader is that handle's
+        // `fi_cntr_read`, so it is polled like the others
+        // (`polled_cntr_attr`, FI_WAIT_NONE).
         let rx_cntr: &'static Cntr<'static> = Box::leak(Box::new(
-            domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?,
+            domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?,
         ));
         // The counter bind fix (#59): `endpoint_cntr` binds the TX counter
         // with FI_SEND only, which never counts an RMA or AMO completion
@@ -1716,8 +1755,10 @@ impl FiTransport {
         let domain = self.domain;
         let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
         let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let tx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
-        let rx_cntr = domain.cntr_open(&CntrAttr::new()).map_err(Error::from)?;
+        // Polled only (FI_WAIT_NONE): a wait object here is what capped
+        // contexts at 48 per PE on tcp;ofi_rxm (#176, module docs).
+        let tx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
+        let rx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
         // The same binds as the default endpoint (TX counter
         // SEND|WRITE|READ, so it counts every RMA and AMO this endpoint
         // initiates), except that the RX counter is the context's own:
@@ -5334,6 +5375,150 @@ mod tests {
         t.put_blocking(&lb.peer, &[3; 8], SymAddr::heap(256))
             .expect("default put after destroy");
         t.quiet(&[&lb.peer]).expect("default quiet after destroy");
+    }
+
+    /// How many contexts [`many_contexts_child`] opens: past the 48 that a
+    /// wait object per counter allowed on 1.22.0 `tcp;ofi_rxm` (#176), and
+    /// the >= 64 the issue asks for.
+    const MANY_CONTEXTS: usize = 64;
+
+    /// The marker that makes [`many_contexts_child`] run.
+    const MANY_CONTEXTS_CHILD_ENV: &str = "OPENSHMEM_RS_TEST_MANY_CONTEXTS_CHILD";
+
+    /// #176: no counter carries a wait object, and so many contexts can be
+    /// created and used at once. Runs [`many_contexts_child`] in a fresh
+    /// process with `FI_OFI_RXM_MSG_RX_SIZE=16`.
+    ///
+    /// Why the child: on 1.22.0 each rxm endpoint preposts
+    /// `RXM_MSG_SRX_SIZE` = 4096 receive buffers of 16 KiB on its own MSG
+    /// SRX at `fi_enable` (`prov/rxm/src/rxm_cq.c:1782-1800`,
+    /// `rxm.h:195-196`, `rxm_init.c:55,197-198`), about 135 MB of touched
+    /// memory per context (measured on Beast), so 64 contexts at the
+    /// defaults would need about 9 GB in a unit test. libfabric reads that
+    /// size from its environment once per process, so it is set on a
+    /// child. The knob does not touch the wait-fd path: with it set, main
+    /// still fails a create with `-FI_EINVAL` (PR body).
+    #[test]
+    fn loopback_many_contexts_are_created_and_used() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "transport::libfabric::tests::many_contexts_child",
+            ])
+            .env_remove("FI_PROVIDER")
+            .env("FI_OFI_RXM_MSG_RX_SIZE", "16")
+            .env(MANY_CONTEXTS_CHILD_ENV, "1")
+            .output()
+            .expect("spawn the many-contexts child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && stdout.contains(&format!(
+                    "many-contexts: {MANY_CONTEXTS} created and used, no wait objects"
+                )),
+            "many-contexts child failed or did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// The child of [`loopback_many_contexts_are_created_and_used`]
+    /// (ignored, and a no-op unless that test spawned it).
+    ///
+    /// - [`MANY_CONTEXTS`] contexts are live at once, and each one's first
+    ///   touch (rxm's lazy connection to the default endpoint), a posted
+    ///   add, an nbi put and its quiet all succeed; the values land. With
+    ///   `FI_WAIT_UNSPEC` counters (main) a create fails with
+    ///   `-FI_EINVAL` at `fi_enable` (`ofi_wait_get_fid_fds`,
+    ///   `prov/util/src/util_wait.c:826-833`): the 50th here, the 49th
+    ///   per PE under prterun.
+    /// - Then every counter the backend opened (default TX and RX, each
+    ///   context's TX and RX) refuses `fi_cntr_wait` with `-FI_ENOSYS`,
+    ///   the `FI_WAIT_NONE` ops table's `fi_no_cntr_wait`
+    ///   (`prov/util/src/util_cntr.c:196-205`, `src/enosys.c:503-506`).
+    ///   A counter with a wait object returns at once for threshold 0
+    ///   instead. Checked after the contexts, so each half fails on its
+    ///   own mutant.
+    ///
+    /// Does not show the limit at np > 1 (single process: the DVM test
+    /// `dvm_ctx_many_contexts_created_and_used` does), nor that the
+    /// progress thread still progresses through the default RX counter
+    /// (the `progress-thread` DVM rows and `progress_matrix.sh` do).
+    #[test]
+    #[ignore = "spawned in a fresh process by loopback_many_contexts_are_created_and_used"]
+    fn many_contexts_child() {
+        if std::env::var_os(MANY_CONTEXTS_CHILD_ENV).is_none() {
+            return;
+        }
+        const ENOSYS: i32 = 38; // FI_ENOSYS == ENOSYS on Linux
+        let lb = loopback(64 * 1024);
+        let t = &lb.transport;
+        let mut contexts = Vec::with_capacity(MANY_CONTEXTS);
+        for i in 0..MANY_CONTEXTS {
+            let ctx = t
+                .ctx_create(CtxThreading::Single, self_directory(&lb))
+                .unwrap_or_else(|e| panic!("ctx_create #{} of {MANY_CONTEXTS}: {e}", i + 1));
+            contexts.push(ctx);
+        }
+        let words: Vec<u64> = (0..MANY_CONTEXTS as u64)
+            .map(|i| 0xC0DE_0000_0000_0000 | i)
+            .collect();
+        for (i, ctx) in contexts.iter().enumerate() {
+            t.ctx_amo_post(ctx, 0, AmoPostOp::Add, AmoWidth::W64, 1, SymAddr::heap(0))
+                .unwrap_or_else(|e| panic!("first touch (posted add) on context #{}: {e}", i + 1));
+            // SAFETY: `words` outlives the ctx_quiet below.
+            unsafe {
+                t.ctx_put_nbi(
+                    ctx,
+                    0,
+                    std::ptr::from_ref(&words[i]).cast(),
+                    8,
+                    SymAddr::heap(8 * (i + 1)),
+                )
+            }
+            .unwrap_or_else(|e| panic!("nbi put on context #{}: {e}", i + 1));
+            t.ctx_quiet(ctx)
+                .unwrap_or_else(|e| panic!("quiet on context #{}: {e}", i + 1));
+        }
+        assert_eq!(
+            heap_u64(&lb, 0),
+            MANY_CONTEXTS as u64,
+            "one add per context"
+        );
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(
+                heap_u64(&lb, 8 * (i + 1)),
+                *word,
+                "context #{}'s put",
+                i + 1
+            );
+        }
+
+        let refuses_wait = |cntr: &Cntr<'_>, what: &str| {
+            assert_eq!(
+                cntr.wait(0, 0),
+                Err(FiError(-ENOSYS)),
+                "{what}: fi_cntr_wait must be refused (FI_WAIT_NONE counter)"
+            );
+        };
+        refuses_wait(&t.lane.tx_cntr, "default TX counter");
+        refuses_wait(t.rx_cntr, "default RX counter");
+        for ctx in &contexts {
+            refuses_wait(&ctx.lane.tx_cntr, "context TX counter");
+            refuses_wait(&ctx.rx_cntr, "context RX counter");
+        }
+
+        for ctx in contexts {
+            t.ctx_destroy(ctx).expect("ctx_destroy");
+        }
+        t.put_blocking(&lb.peer, &[3; 8], SymAddr::heap(0))
+            .expect("default put after the destroys");
+        t.quiet(&[&lb.peer])
+            .expect("default quiet after the destroys");
+        println!("many-contexts: {MANY_CONTEXTS} created and used, no wait objects");
     }
 
     /// Acceptance (#144): under `OPENSHMEM_RS_FI_QUIET=read-fence`, a
