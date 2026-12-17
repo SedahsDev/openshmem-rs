@@ -18,7 +18,3 @@
 # context RMA (slice 19) routines only, as the LDFAIL lines of the unit145
 # run list.
 
-c11_test_shmem_g link slice 19: shmem_ctx_*_g (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_get link slice 19: shmem_ctx_* get/get_nbi/iget (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_p link slice 19: shmem_ctx_*_p (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)
-c11_test_shmem_put link slice 19: shmem_ctx_* put/put_nbi/iput (extended types landed in slice 06, SHMEM_CTX_DEFAULT in slice 18)

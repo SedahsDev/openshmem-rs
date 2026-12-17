@@ -39,7 +39,7 @@ class Audit(unittest.TestCase):
     def test_committed_list_is_consistent(self):
         summary, problems = self.run_audit()
         self.assertEqual(problems, [])
-        self.assertEqual(summary, "675/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226")
+        self.assertEqual(summary, "901/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226")
 
     def test_today_exports_are_v13_plus_rma_thread_and_atomic_ns(self):
         # #132: the 1.3 names stay, plus the 128 non-ctx standard RMA
@@ -50,8 +50,11 @@ class Audit(unittest.TestCase):
         # x 3 ops); #134: plus 42 non-ctx bitwise names (7 bitamotypes x
         # and/or/xor and fetch_and/fetch_or/fetch_xor); #145: plus the four
         # context-management routines and the SHMEM_CTX_DEFAULT handle;
-        # #147: plus the 144 context AMOs (the same three tables, shmem_ctx_
-        # prefix). The context RMA forms stay missing.
+        # #146: plus the 226 context RMA routines (the 24 stdrmatypes x put,
+        # get, put_nbi, get_nbi, iput, iget, p, g; the five sizes x put, get,
+        # put_nbi, get_nbi, iput, iget; the four mem forms). #147: plus the 144
+        # context AMOs (the same three tables, shmem_ctx_ prefix). Nothing
+        # stays missing.
         v13 = {f["name"] for f in self.baseline["functions"]}
         self.assertTrue(v13 <= self.text)
         typenames = (
@@ -98,23 +101,41 @@ class Audit(unittest.TestCase):
         extra |= bitwise
         ctx = {"shmem_ctx_create", "shmem_ctx_destroy", "shmem_ctx_quiet", "shmem_ctx_fence"}
         extra |= ctx
+        rma = [row["typename"] for row in self.api["type_tables"]["stdrmatypes"]["types"]]
+        self.assertEqual(len(rma), 24)
+        ctx_rma = {f"shmem_ctx_{tn}_{op}" for tn in rma for op in ops}
+        ctx_rma |= {f"shmem_ctx_{op}{bits}" for bits in (8, 16, 32, 64, 128)
+                    for op in ("put", "get", "iput", "iget")}
+        ctx_rma |= {f"shmem_ctx_{op}{bits}_nbi" for bits in (8, 16, 32, 64, 128) for op in ("put", "get")}
+        ctx_rma |= {f"shmem_ctx_{op}mem{nbi}" for op in ("put", "get") for nbi in ("", "_nbi")}
+        self.assertEqual(len(ctx_rma), 226)
+        extra |= ctx_rma
         ctx_atomic = {n.replace("shmem_", "shmem_ctx_", 1) for n in atomic | bitwise}
         self.assertEqual(len(ctx_atomic), 144)
         extra |= ctx_atomic
         self.assertEqual(self.text - v13, extra)
-        self.assertEqual({n for n in self.text if n.startswith("shmem_ctx_")}, ctx | ctx_atomic)
+        self.assertEqual({n for n in self.text if n.startswith("shmem_ctx_")}, ctx | ctx_rma | ctx_atomic)
+        self.assertEqual(self.missing, set())
         self.assertEqual(self.data, {"SHMEM_CTX_DEFAULT"})
 
     def test_new_export_without_deleting_its_line_fails(self):
-        _, problems = self.run_audit(text=self.text | {"shmem_ctx_int_put"})
-        self.assertTrue(any("still listed in expected-missing.txt (1): shmem_ctx_int_put" in p for p in problems),
-                        problems)
+        # expected-missing.txt is empty since #146 + #147, so the probe lists
+        # an exported routine again: exporting a name that is still listed
+        # must fail.
+        _, problems = self.run_audit(missing=self.missing | {"shmem_ctx_int_atomic_add"})
+        self.assertTrue(any("still listed in expected-missing.txt (1): shmem_ctx_int_atomic_add" in p
+                            for p in problems), problems)
 
     def test_new_export_with_its_line_deleted_passes(self):
-        summary, problems = self.run_audit(missing=self.missing - {"shmem_ctx_int_put"},
-                                           text=self.text | {"shmem_ctx_int_put"})
+        # Simulate the pre-export state (X absent and listed), then the
+        # export with its line deleted (today's state).
+        summary, problems = self.run_audit(missing=self.missing | {"shmem_ctx_int_atomic_add"},
+                                           text=self.text - {"shmem_ctx_int_atomic_add"})
         self.assertEqual(problems, [])
-        self.assertTrue(summary.startswith("676/901 implemented"), summary)
+        self.assertTrue(summary.startswith("900/901 implemented"), summary)
+        summary, problems = self.run_audit()
+        self.assertEqual(problems, [])
+        self.assertTrue(summary.startswith("901/901 implemented"), summary)
 
     def test_handle_export(self):
         # #145 exports the handle: listing it again, or losing the export,
@@ -166,9 +187,10 @@ class Audit(unittest.TestCase):
         self.assertTrue(any("lists symbols twice: shmem_sync" in p for p in problems), problems)
 
     def test_missing_unlisted_1_4_routine_fails(self):
-        # The probe needs a name that is still on the expected-missing list.
-        _, problems = self.run_audit(missing=self.missing - {"shmem_ctx_int_put"})
-        self.assertTrue(any(p.startswith("missing and not expected-missing (1): shmem_ctx_int_put") for p in problems))
+        # A 1.4 routine that is neither exported nor listed fails.
+        _, problems = self.run_audit(text=self.text - {"shmem_ctx_int_atomic_add"})
+        self.assertTrue(any(p.startswith("missing and not expected-missing (1): shmem_ctx_int_atomic_add")
+                            for p in problems))
 
 
 class Surface(unittest.TestCase):

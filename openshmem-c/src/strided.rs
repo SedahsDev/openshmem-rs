@@ -1,7 +1,9 @@
 //! Strided blocking RMA (#78, extended by #132): `shmem_<TYPENAME>_iput` /
 //! `_iget` for every standard RMA type in v1.4 Table stdrmatypes and the
 //! sized `shmem_iput{8,16,32,64,128}` / `shmem_iget{8,16,32,64,128}`
-//! (§shmem_iput, §shmem_iget). No `shmem_ctx_*` form (slice 19). The C11
+//! (§shmem_iput, §shmem_iget). The `shmem_ctx_*` forms are generated in
+//! `rma/ctx.rs` (slice 19) onto [`ctx_iput_elems`] / [`ctx_iget_elems`]
+//! here ("Context forms" below). The C11
 //! `_Generic` forms `shmem_iput` / `shmem_iget` are macros in the generated
 //! `shmem.h` that dispatch onto the typed symbols.
 //!
@@ -11,7 +13,7 @@
 //! [`typed_strided!`] or [`sized_strided!`], and the unit test
 //! `table_matches_the_spec_inventory` requires the rendered prototypes to
 //! equal exactly the non-ctx `spec/shmem14-api.json` functions from
-//! `shmem_iput.tex` and `shmem_iget.tex` (context forms are slice 19).
+//! `shmem_iput.tex` and `shmem_iget.tex` (context forms: `rma/ctx.rs`).
 //!
 //! ## Semantics
 //!
@@ -78,6 +80,19 @@
 //! to allow `sst == 0`, one remote element replicated locally) would not
 //! break any program that runs today.
 //!
+//! ## Context forms
+//!
+//! `shmem_ctx_<TYPENAME>_iput` / `_iget` and `shmem_ctx_iput<SIZE>` /
+//! `_iget<SIZE>` (§shmem_iput, §shmem_iget with their `ctx` argument; no
+//! `mem` form) keep every rule above: strides below 1 are fatal on both,
+//! before the zero-count return; the symmetric extent is translated
+//! before the first transfer. For `SHMEM_CTX_DEFAULT` they are the no-ctx
+//! routine. On a created context each transfer is the core's context
+//! put / get. An `iput`'s remote completion is then at
+//! `shmem_ctx_quiet(ctx)`, not `shmem_quiet` / `shmem_barrier_all`. A
+//! handle that `shmem_ctx_quiet` would reject terminates the job the same
+//! way (`rma/ctx.rs`, "The context argument").
+//!
 //! ## `long double`
 //!
 //! 16 opaque bytes per element ([`LongDouble`], see `rma.rs`), padding
@@ -91,6 +106,7 @@ use std::mem::size_of;
 
 use shmem::error::Error;
 
+use crate::ctx::{ShmemCtx, ctx_handle};
 use crate::rma::{LongDouble, get_elems, put_elems};
 use crate::{check, fatal, pe_index, symmetric_address};
 
@@ -262,6 +278,117 @@ unsafe fn iget_elems(
     }
 }
 
+/// Blocking strided put (§shmem_iput) on the context `ctx`: the body of
+/// every `shmem_ctx_*iput*` (generated in `rma/ctx.rs`).
+///
+/// `SHMEM_CTX_DEFAULT` is [`iput_elems`] itself. A created context gets
+/// the checks of [`iput_elems`] in the same order (PE, strides with no
+/// zero-count exemption, extents, the whole destination extent translated
+/// before the first transfer), and its transfers go through the core's
+/// context put. Both strides 1, or a zero count, is the contiguous
+/// context put (`rma::ctx::put_elems_on`), which resolves the context even
+/// for zero elements. Any other stride pair is the element loop of
+/// [`iput_elems`] with one context put per element. The loop is repeated
+/// here rather than shared with [`iput_elems`], so the no-ctx routines'
+/// code is unchanged.
+///
+/// # Safety
+///
+/// As [`iput_elems`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn ctx_iput_elems(
+    routine: &str,
+    ctx: ShmemCtx,
+    dest: *mut c_void,
+    source: *const c_void,
+    dst: isize,
+    sst: isize,
+    nelems: usize,
+    elem_size: usize,
+    pe: c_int,
+) {
+    let handle = ctx_handle(routine, ctx);
+    if handle.is_default() {
+        // SAFETY: forwarded caller contract.
+        return unsafe { iput_elems(routine, dest, source, dst, sst, nelems, elem_size, pe) };
+    }
+    let pe_num = pe_index(routine, pe);
+    let (dst, sst) = strides(routine, dst, sst);
+    if (dst == 1 && sst == 1) || nelems == 0 {
+        // SAFETY: forwarded caller contract (one contiguous range, or none).
+        return unsafe {
+            crate::rma::ctx::put_elems_on(routine, handle, dest, source, nelems, elem_size, pe)
+        };
+    }
+    let dest_extent = extent(routine, nelems, dst, elem_size);
+    let source_extent = extent(routine, nelems, sst, elem_size);
+    local_range(routine, source, source_extent);
+    symmetric_address(routine, dest, dest_extent);
+    for k in 0..nelems {
+        // No overflow: both offsets are below their extents.
+        let (dest_off, source_off) = (k * dst * elem_size, k * sst * elem_size);
+        let target = symmetric_address(routine, dest.wrapping_byte_add(dest_off), elem_size);
+        // SAFETY: as in `iput_elems`.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(source.cast::<u8>().add(source_off), elem_size) };
+        check(
+            routine,
+            shmem::rma::ctx_putmem(handle, pe_num, bytes, target),
+        );
+    }
+}
+
+/// Blocking strided get (§shmem_iget) on the context `ctx`: the body of
+/// every `shmem_ctx_*iget*`. [`iget_elems`] for `SHMEM_CTX_DEFAULT`;
+/// otherwise its checks with the core's context get, as
+/// [`ctx_iput_elems`] is to [`iput_elems`].
+///
+/// # Safety
+///
+/// As [`iget_elems`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn ctx_iget_elems(
+    routine: &str,
+    ctx: ShmemCtx,
+    dest: *mut c_void,
+    source: *const c_void,
+    dst: isize,
+    sst: isize,
+    nelems: usize,
+    elem_size: usize,
+    pe: c_int,
+) {
+    let handle = ctx_handle(routine, ctx);
+    if handle.is_default() {
+        // SAFETY: forwarded caller contract.
+        return unsafe { iget_elems(routine, dest, source, dst, sst, nelems, elem_size, pe) };
+    }
+    let pe_num = pe_index(routine, pe);
+    let (dst, sst) = strides(routine, dst, sst);
+    if (dst == 1 && sst == 1) || nelems == 0 {
+        // SAFETY: forwarded caller contract (one contiguous range, or none).
+        return unsafe {
+            crate::rma::ctx::get_elems_on(routine, handle, dest, source, nelems, elem_size, pe)
+        };
+    }
+    let dest_extent = extent(routine, nelems, dst, elem_size);
+    let source_extent = extent(routine, nelems, sst, elem_size);
+    local_range(routine, dest, dest_extent);
+    symmetric_address(routine, source, source_extent);
+    for k in 0..nelems {
+        // No overflow: both offsets are below their extents.
+        let (dest_off, source_off) = (k * dst * elem_size, k * sst * elem_size);
+        let target = symmetric_address(routine, source.wrapping_byte_add(source_off), elem_size);
+        // SAFETY: as in `iget_elems`.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>().add(dest_off), elem_size) };
+        check(
+            routine,
+            shmem::rma::ctx_getmem_into(handle, pe_num, target, bytes),
+        );
+    }
+}
+
 /// Generate `shmem_<TYPENAME>_{iput,iget}` from one row per TYPENAME:
 /// `"<C type>" => <Rust element type>, iput, iget;`.
 macro_rules! typed_strided {
@@ -320,9 +447,9 @@ macro_rules! typed_strided {
         )+
 
         /// Every typed row `(C type, element bytes, iput, iget)`, for the
-        /// inventory test.
+        /// inventory test (and `rma/ctx.rs`'s).
         #[cfg(test)]
-        const TYPED: &[(&str, usize, &str, &str)] =
+        pub(crate) const TYPED: &[(&str, usize, &str, &str)] =
             &[$(($ctype, size_of::<$elem>(), stringify!($iput), stringify!($iget)),)+];
     };
 }
@@ -375,9 +502,10 @@ macro_rules! sized_strided {
             }
         )+
 
-        /// Every sized row `(bits, bytes, iput, iget)`, for the inventory test.
+        /// Every sized row `(bits, bytes, iput, iget)`, for the inventory test
+        /// (and `rma/ctx.rs`'s).
         #[cfg(test)]
-        const SIZED: &[(u32, usize, &str, &str)] =
+        pub(crate) const SIZED: &[(u32, usize, &str, &str)] =
             &[$(($bits, $bytes, stringify!($iput), stringify!($iget)),)+];
     };
 }
