@@ -42,9 +42,11 @@
 //! | `SERIALIZED` | any | Serialized |
 //! | none (shareable) | SINGLE / FUNNELED | Single (the init thread is the only caller) |
 //! | none (shareable) | SERIALIZED | Serialized |
+//! | none (shareable) | MULTIPLE | Multi (UCX `MultiWorker`, `Shareable` state; slice 25) |
 //!
-//! MULTIPLE is not provided by any init in this build, so no row maps to
-//! a Multi worker yet (slice 25). `NOSTORE` is recorded and changes
+//! Only a backend whose grant supports it provides MULTIPLE (UCX on a
+//! `ThreadMode::Multi` grant), so only there does a row map to Multi.
+//! `NOSTORE` is recorded and changes
 //! nothing: neither transport puts a CPU store fence inside quiet or
 //! fence, so there is nothing for it to relax. An unknown option bit is
 //! a recoverable [`Error::Usage`]: a future spec bit must not be
@@ -65,6 +67,10 @@
 //! - a Serialized context may be entered from any thread, never two at
 //!   once (`SHMEM_CTX_SERIALIZED` and `SHMEM_THREAD_SERIALIZED` are the
 //!   program's promise of exactly that);
+//! - a Multi context (a shareable context at MULTIPLE) may be entered
+//!   from several threads at once: its UCX worker was granted
+//!   `ThreadMode::Multi` (ucx-rs `MultiWorker`, no crate mutex) and its
+//!   bookkeeping is the `Shareable` state model (atomics, `OnceLock`);
 //! - destroying a context while another thread is still inside a call
 //!   on it is the program's error (§shmem_ctx_destroy: "It is the user's
 //!   responsibility to ensure that the context is not used after it has
@@ -182,8 +188,10 @@ impl CtxOptions {
     /// PRIVATE wins over SERIALIZED (the stricter contract). A shareable
     /// context follows the level: FUNNELED (and SINGLE) mean only the
     /// init thread calls, so a lock-free worker is enough; SERIALIZED
-    /// means any thread, never two at once. MULTIPLE is never provided
-    /// here; if it were, Serialized is the honest mode until slice 25.
+    /// means any thread, never two at once; MULTIPLE means several
+    /// threads at once (UCX: a `MultiWorker`, slice 25). A
+    /// `SHMEM_CTX_SERIALIZED` context stays Serialized at MULTIPLE: the
+    /// program promised not to enter it concurrently.
     pub(crate) fn threading(self, level: ThreadLevel) -> CtxThreading {
         if self.private() {
             CtxThreading::Single
@@ -192,7 +200,8 @@ impl CtxOptions {
         } else {
             match level {
                 ThreadLevel::Single | ThreadLevel::Funneled => CtxThreading::Single,
-                ThreadLevel::Serialized | ThreadLevel::Multiple => CtxThreading::Serialized,
+                ThreadLevel::Serialized => CtxThreading::Serialized,
+                ThreadLevel::Multiple => CtxThreading::Multi,
             }
         }
     }
@@ -276,17 +285,20 @@ impl CtxRegistry {
     /// the teardown fence.
     ///
     /// A context created by another thread is destroyed on this one.
-    /// That can only be a PRIVATE context the program left alive at
-    /// SERIALIZED (at FUNNELED only the init thread calls the library, so
-    /// it created every context; a shareable or SERIALIZED context may be
-    /// entered from any thread anyway), which §shmem_finalize makes
-    /// undefined behaviour. It is destroyed rather than leaked, so no
-    /// worker or endpoint outlives finalize (design §2):
+    /// For a PRIVATE context that is one the program left alive at
+    /// SERIALIZED or MULTIPLE (at FUNNELED only the init thread calls the
+    /// library, so it created every context; a shareable or SERIALIZED
+    /// context may be entered from any thread anyway), which
+    /// §shmem_finalize makes undefined behaviour. It is destroyed rather
+    /// than leaked, so no worker or endpoint outlives finalize (design §2):
     ///
-    /// - No other thread is inside the library during finalize, and the
-    ///   program's own serialization (SERIALIZED's contract) orders the
-    ///   creator's last call before this one, so the access is not
-    ///   concurrent.
+    /// - No other thread is inside the library on that context during
+    ///   finalize: SERIALIZED's contract orders the creator's last call
+    ///   before this one; at MULTIPLE a creator still inside a call on a
+    ///   context finalize destroys is the program's error (the context
+    ///   is left alive, which §shmem_finalize makes undefined behaviour,
+    ///   and used during its destroy, which §shmem_ctx_destroy forbids).
+    ///   So the access is not concurrent in a valid program.
     /// - UCX: the context's worker is `ThreadMode::Single`. ucx-rs's
     ///   `StWorker` documents its last drop as belonging on the creating
     ///   thread (ucx-rs `src/worker/worker.rs`, the `StWorker` docs).
@@ -480,21 +492,25 @@ mod tests {
 
     #[test]
     fn options_map_to_the_worker_mode_table() {
-        use CtxThreading::{Serialized, Single};
+        use CtxThreading::{Multi, Serialized, Single};
         use ThreadLevel::{Funneled, Multiple, Serialized as LevelSer, Single as LevelSingle};
         let cases = [
             // (options, level, expected)
             (0, LevelSingle, Single),
             (0, Funneled, Single),
             (0, LevelSer, Serialized),
-            (0, Multiple, Serialized),
+            (0, Multiple, Multi),
             (CTX_SERIALIZED, Funneled, Serialized),
             (CTX_SERIALIZED, LevelSer, Serialized),
+            (CTX_SERIALIZED, Multiple, Serialized),
             (CTX_PRIVATE, Funneled, Single),
             (CTX_PRIVATE, LevelSer, Single),
+            (CTX_PRIVATE, Multiple, Single),
             (CTX_PRIVATE | CTX_SERIALIZED, LevelSer, Single),
+            (CTX_PRIVATE | CTX_SERIALIZED, Multiple, Single),
             (CTX_NOSTORE, Funneled, Single),
             (CTX_NOSTORE, LevelSer, Serialized),
+            (CTX_NOSTORE, Multiple, Multi),
             (CTX_NOSTORE | CTX_SERIALIZED, Funneled, Serialized),
         ];
         for (raw, level, expected) in cases {
