@@ -4860,6 +4860,56 @@ mod tests {
     /// Marks the child run of the silent-peer test.
     const SILENT_PEER_CHILD: &str = "OPENSHMEM_RS_TEST_SILENT_PEER_CHILD";
 
+    /// The progress thread's source at MULTIPLE is the `MultiWorker`
+    /// (`MultiWorker::progress`, no crate lock), never a context's worker
+    /// and never the Serialized `MtWorker`; at FUNNELED under the feature
+    /// it stays the `MtWorker`. A burst on another thread runs while this
+    /// thread's loopback puts and quiets complete.
+    #[cfg(feature = "progress-thread")]
+    #[test]
+    fn multi_progress_thread_drives_the_multiworker() {
+        use crate::progress::{ProgressSource, UcxProgress};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let funneled = UcxTransport::new(1).expect("FUNNELED transport");
+        assert!(matches!(
+            funneled.progress_handle(),
+            UcxProgress::Serialized(_)
+        ));
+        drop(funneled);
+        let Some(transport) = multi_transport("multi_progress_thread_drives_the_multiworker")
+        else {
+            return;
+        };
+        let source = transport.progress_handle();
+        assert!(matches!(source, UcxProgress::Multi(_)), "{source:?}");
+        let lb = loopback(transport);
+        let stop = AtomicBool::new(false);
+        let bursts = std::thread::scope(|scope| {
+            let progress = scope.spawn(|| {
+                let mut bursts = 0_u64;
+                while !stop.load(Ordering::SeqCst) {
+                    source.progress_burst();
+                    bursts += 1;
+                }
+                bursts
+            });
+            for round in 0..200_u8 {
+                lb.transport
+                    .put_blocking(&lb.peer, &[round; 8], SymAddr::heap(0))
+                    .expect("put while the progress source runs");
+                lb.transport.quiet(&[&lb.peer]).expect("quiet");
+            }
+            stop.store(true, Ordering::SeqCst);
+            progress.join().expect("progress source thread")
+        });
+        assert!(bursts > 0);
+        assert_eq!(&lb.target[..8], &[199_u8; 8]);
+        // The source's worker clone must go before the transport (and its
+        // UCX context): the same order `progress::stop` keeps.
+        drop(source);
+        drop(lb);
+    }
+
     /// Acceptance 2 at the transport layer (`threads_intro.tex` item 3):
     /// on the MULTIPLE default context, a thread blocked in `quiet` on an
     /// endpoint to a peer that is not progressing does not stop another
