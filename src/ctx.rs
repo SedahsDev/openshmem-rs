@@ -1264,14 +1264,18 @@ mod tests {
         ///   `MultiWorker` as the default context; a shareable context is
         ///   Multi (`MultiWorker`), a PRIVATE one `StWorker`;
         /// - two threads per PE each create a PRIVATE context and put to the
-        ///   successor PE at the same time: thread A runs eight rounds of a
-        ///   large nbi put (32 MiB) on its context and a `ctx_quiet` that
-        ///   waits for it; meanwhile thread B completes small `ctx_putmem` +
+        ///   successor PE at the same time: thread A runs three rounds of
+        ///   eight large nbi puts (32 MiB each, the same bytes to the same
+        ///   place) on its context and a `ctx_quiet` that waits for them;
+        ///   meanwhile thread B completes small `ctx_putmem` +
         ///   `ctx_quiet` rounds on its own context. At least one whole B
-        ///   round must start and finish inside one of A's quiets (a blocked
-        ///   quiet on ctx A does not stop a put on ctx B, `threads_intro.tex`
-        ///   item 3). Both threads first touch their peer before the
-        ///   measured rounds. Every quiet returns, under a deadlock bound;
+        ///   round must start and finish inside one of A's quiets, and B's
+        ///   slowest round must take under half of A's longest quiet (a
+        ///   lock held across A's wait would park a B round for about a
+        ///   whole A quiet): a blocked quiet on ctx A does not stop a put on
+        ///   ctx B, `threads_intro.tex` item 3. Both threads first touch
+        ///   their peer before the measured rounds. Every quiet returns,
+        ///   under a deadlock bound;
         /// - both threads then use the one shareable context at once;
         /// - after a barrier every word from the predecessor is there.
         ///
@@ -1288,7 +1292,8 @@ mod tests {
             use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
             use std::time::Instant;
             const BIG: usize = 32 << 20;
-            const BIG_ROUNDS: usize = 8;
+            const BIG_POSTS: usize = 8;
+            const BIG_ROUNDS: usize = 3;
             const SMALL_WORDS: usize = 64;
             require_discriminating_transport();
             let provided =
@@ -1331,7 +1336,7 @@ mod tests {
             let a_done = AtomicBool::new(false);
             let warmed = std::sync::Barrier::new(2);
             let started = Instant::now();
-            let inside = std::thread::scope(|scope| {
+            let (longest_a_quiet, (inside, slowest_b_round)) = std::thread::scope(|scope| {
                 let a = scope.spawn(|| {
                     let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE A");
                     assert!(
@@ -1344,19 +1349,26 @@ mod tests {
                     crate::rma::ctx_putmem(ctx, right, &[0_u8; 8], base).expect("A: warm-up");
                     crate::rma::ctx_quiet(ctx).expect("A: warm-up quiet");
                     warmed.wait();
+                    let mut longest = std::time::Duration::ZERO;
                     for _ in 0..BIG_ROUNDS {
-                        // SAFETY: `pattern` lives, unmodified, past the quiet.
-                        unsafe {
-                            crate::rma::ctx_putmem_nbi(ctx, right, pattern.as_ptr(), BIG, base)
+                        for _ in 0..BIG_POSTS {
+                            // SAFETY: `pattern` lives, unmodified, past the
+                            // quiet; every post writes the same bytes.
+                            unsafe {
+                                crate::rma::ctx_putmem_nbi(ctx, right, pattern.as_ptr(), BIG, base)
+                            }
+                            .expect("A: large nbi put");
                         }
-                        .expect("A: large nbi put");
                         let entered = epoch.load(AtomicOrdering::SeqCst) + 1;
                         epoch.store(entered, AtomicOrdering::SeqCst);
+                        let quiet_started = Instant::now();
                         crate::rma::ctx_quiet(ctx).expect("A: ctx quiet");
+                        longest = longest.max(quiet_started.elapsed());
                         epoch.store(entered + 1, AtomicOrdering::SeqCst);
                     }
                     a_done.store(true, AtomicOrdering::SeqCst);
                     ctx_destroy(ctx).expect("A: destroy");
+                    longest
                 });
                 let b = scope.spawn(|| {
                     let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE B");
@@ -1365,14 +1377,17 @@ mod tests {
                     warmed.wait();
                     let mut round = 0_u64;
                     let mut inside = 0_u64;
+                    let mut slowest = std::time::Duration::ZERO;
                     while !a_done.load(AtomicOrdering::SeqCst) {
                         assert!(started.elapsed() < MT_DEADLINE, "B: deadlock bound");
                         let before = epoch.load(AtomicOrdering::SeqCst);
+                        let round_started = Instant::now();
                         let word = 0xB000_0000_0000_0000_u64 | (me as u64) << 32 | round;
                         let at = small + 8 * (round as usize % SMALL_WORDS);
                         crate::rma::ctx_putmem(ctx, right, &word.to_ne_bytes(), at)
                             .expect("B: ctx put");
                         crate::rma::ctx_quiet(ctx).expect("B: ctx quiet");
+                        slowest = slowest.max(round_started.elapsed());
                         // The whole round ran inside one of A's quiets.
                         if before % 2 == 1 && epoch.load(AtomicOrdering::SeqCst) == before {
                             inside += 1;
@@ -1387,15 +1402,28 @@ mod tests {
                     }
                     crate::rma::ctx_quiet(ctx).expect("B: final quiet");
                     ctx_destroy(ctx).expect("B: destroy");
-                    inside
+                    (inside, slowest)
                 });
-                a.join().expect("thread A");
-                b.join().expect("thread B")
+                let longest = a.join().expect("thread A");
+                (longest, b.join().expect("thread B"))
             });
             assert!(started.elapsed() < MT_DEADLINE, "deadlock bound");
+            eprintln!(
+                "PE{me}: {inside} B rounds inside A's quiets; slowest B round {slowest_b_round:?}, \
+                 longest A quiet {longest_a_quiet:?}; {:?} total",
+                started.elapsed()
+            );
             assert!(
                 inside > 0,
                 "PE{me}: no B round started and finished while A was blocked in ctx_quiet"
+            );
+            // A lock held across A's quiet would park the B round that
+            // meets A's longest quiet for about that whole quiet; B's rounds
+            // stay far shorter than it.
+            assert!(
+                slowest_b_round * 2 < longest_a_quiet,
+                "PE{me}: a B round took {slowest_b_round:?}, against A's longest quiet \
+                 {longest_a_quiet:?}: B was held up by A's wait"
             );
             // Both threads on the one shareable context at once.
             std::thread::scope(|scope| {
@@ -1440,10 +1468,6 @@ mod tests {
                     "shareable-context word of thread {thread} from PE{left}"
                 );
             }
-            eprintln!(
-                "PE{me}: {inside} B rounds inside A's quiet, {:?} total",
-                started.elapsed()
-            );
             crate::barrier::barrier_all().expect("barrier 2");
             ctx_destroy(shareable).expect("destroy shareable");
             crate::init::finalize().expect("finalize");
