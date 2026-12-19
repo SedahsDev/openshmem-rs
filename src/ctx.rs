@@ -1251,6 +1251,204 @@ mod tests {
             crate::init::finalize().expect("finalize");
         }
 
+        /// How long [`dvm_ctx_multiple_private_contexts_run_concurrently`]
+        /// waits for its threads before calling the run a deadlock.
+        #[cfg(feature = "ucx")]
+        const MT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+        /// Acceptance (#150, slice 25), UCX on a UCX built with
+        /// `--enable-mt`, `UCX_TLS=tcp` (or `tcp,self`), np >= 2; the
+        /// discriminating row runs the `progress-thread` build.
+        ///
+        /// - `init_thread(MULTIPLE)` provides MULTIPLE and publishes ucx-rs
+        ///   `MultiWorker` as the default context; a shareable context is
+        ///   Multi (`MultiWorker`), a PRIVATE one `StWorker`;
+        /// - two threads per PE each create a PRIVATE context and put to the
+        ///   successor PE at the same time: thread A runs eight rounds of a
+        ///   large nbi put (32 MiB) on its context and a `ctx_quiet` that
+        ///   waits for it; meanwhile thread B completes small `ctx_putmem` +
+        ///   `ctx_quiet` rounds on its own context. At least one whole B
+        ///   round must start and finish inside one of A's quiets (a blocked
+        ///   quiet on ctx A does not stop a put on ctx B, `threads_intro.tex`
+        ///   item 3). Both threads first touch their peer before the
+        ///   measured rounds. Every quiet returns, under a deadlock bound;
+        /// - both threads then use the one shareable context at once;
+        /// - after a barrier every word from the predecessor is there.
+        ///
+        /// Red on main: `init_thread(MULTIPLE)` provides SERIALIZED there
+        /// (the first assert). A mutant that holds one crate mutex across
+        /// every context call (a mutex is not MULTIPLE) fails the window
+        /// count. What it does not show: the window on shared memory
+        /// (the large put lands in-call there, so it refuses any
+        /// `UCX_TLS` but tcp / tcp,self).
+        #[cfg(feature = "ucx")]
+        #[test]
+        #[ignore = "requires a PMIx DVM, an --enable-mt UCX and UCX_TLS=tcp"]
+        fn dvm_ctx_multiple_private_contexts_run_concurrently() {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+            use std::time::Instant;
+            const BIG: usize = 32 << 20;
+            const BIG_ROUNDS: usize = 8;
+            const SMALL_WORDS: usize = 64;
+            require_discriminating_transport();
+            let provided =
+                crate::init::init_thread(ThreadLevel::Multiple).expect("init_thread(MULTIPLE)");
+            assert_eq!(
+                provided,
+                ThreadLevel::Multiple,
+                "MULTIPLE provided (needs an --enable-mt UCX first in LD_LIBRARY_PATH)"
+            );
+            assert!(
+                crate::init::with_hot(|hot| Ok(hot.transport.uses_multi_worker())).expect("hot"),
+                "init_thread(MULTIPLE) publishes MultiWorker as the default context"
+            );
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            let right = (me + 1) % n;
+            let left = (me + n - 1) % n;
+            let shareable = ctx_create(0).expect("shareable");
+            assert_eq!(threading_of(shareable), CtxThreading::Multi);
+            assert!(
+                with_ctx(shareable, |object| Ok(object
+                    .resources()
+                    .uses_multi_worker()))
+                .expect("live"),
+                "a shareable context at MULTIPLE is MultiWorker"
+            );
+            // Layout: [BIG bytes for A][SMALL_WORDS words for B][2 words for
+            // the shareable context's two threads].
+            let big = crate::symheap::malloc(BIG + 8 * (SMALL_WORDS + 2)).expect("buffers");
+            let base = heap_offset(big);
+            let small = base + BIG;
+            let shared_words = small + 8 * SMALL_WORDS;
+            zero_words(big, (BIG + 8 * (SMALL_WORDS + 2)) / 8);
+            crate::barrier::barrier_all().expect("barrier 0");
+
+            let pattern: Vec<u8> = (0..BIG).map(|i| (i as u8) ^ (me as u8)).collect();
+            // A's quiet epoch: odd while A is inside a ctx_quiet. Written by
+            // A only (load + store, no RMW), read by B.
+            let epoch = AtomicU64::new(0);
+            let a_done = AtomicBool::new(false);
+            let warmed = std::sync::Barrier::new(2);
+            let started = Instant::now();
+            let inside = std::thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE A");
+                    assert!(
+                        with_ctx(ctx, |object| Ok(object.resources().uses_st_worker()))
+                            .expect("live"),
+                        "PRIVATE stays StWorker at MULTIPLE"
+                    );
+                    // First touch (the context's wireup to `right`) before
+                    // the measured rounds.
+                    crate::rma::ctx_putmem(ctx, right, &[0_u8; 8], base).expect("A: warm-up");
+                    crate::rma::ctx_quiet(ctx).expect("A: warm-up quiet");
+                    warmed.wait();
+                    for _ in 0..BIG_ROUNDS {
+                        // SAFETY: `pattern` lives, unmodified, past the quiet.
+                        unsafe {
+                            crate::rma::ctx_putmem_nbi(ctx, right, pattern.as_ptr(), BIG, base)
+                        }
+                        .expect("A: large nbi put");
+                        let entered = epoch.load(AtomicOrdering::SeqCst) + 1;
+                        epoch.store(entered, AtomicOrdering::SeqCst);
+                        crate::rma::ctx_quiet(ctx).expect("A: ctx quiet");
+                        epoch.store(entered + 1, AtomicOrdering::SeqCst);
+                    }
+                    a_done.store(true, AtomicOrdering::SeqCst);
+                    ctx_destroy(ctx).expect("A: destroy");
+                });
+                let b = scope.spawn(|| {
+                    let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE B");
+                    crate::rma::ctx_putmem(ctx, right, &[0_u8; 8], small).expect("B: warm-up");
+                    crate::rma::ctx_quiet(ctx).expect("B: warm-up quiet");
+                    warmed.wait();
+                    let mut round = 0_u64;
+                    let mut inside = 0_u64;
+                    while !a_done.load(AtomicOrdering::SeqCst) {
+                        assert!(started.elapsed() < MT_DEADLINE, "B: deadlock bound");
+                        let before = epoch.load(AtomicOrdering::SeqCst);
+                        let word = 0xB000_0000_0000_0000_u64 | (me as u64) << 32 | round;
+                        let at = small + 8 * (round as usize % SMALL_WORDS);
+                        crate::rma::ctx_putmem(ctx, right, &word.to_ne_bytes(), at)
+                            .expect("B: ctx put");
+                        crate::rma::ctx_quiet(ctx).expect("B: ctx quiet");
+                        // The whole round ran inside one of A's quiets.
+                        if before % 2 == 1 && epoch.load(AtomicOrdering::SeqCst) == before {
+                            inside += 1;
+                        }
+                        round += 1;
+                    }
+                    // Fill every slot with a final, known word.
+                    for slot in 0..SMALL_WORDS {
+                        let word = 0xBF00_0000_0000_0000_u64 | (me as u64) << 32 | slot as u64;
+                        crate::rma::ctx_putmem(ctx, right, &word.to_ne_bytes(), small + 8 * slot)
+                            .expect("B: final put");
+                    }
+                    crate::rma::ctx_quiet(ctx).expect("B: final quiet");
+                    ctx_destroy(ctx).expect("B: destroy");
+                    inside
+                });
+                a.join().expect("thread A");
+                b.join().expect("thread B")
+            });
+            assert!(started.elapsed() < MT_DEADLINE, "deadlock bound");
+            assert!(
+                inside > 0,
+                "PE{me}: no B round started and finished while A was blocked in ctx_quiet"
+            );
+            // Both threads on the one shareable context at once.
+            std::thread::scope(|scope| {
+                for thread in 0..2_u64 {
+                    scope.spawn(move || {
+                        let word = 0x5C00_0000_0000_0000_u64 | (me as u64) << 8 | thread;
+                        for _ in 0..100 {
+                            crate::rma::ctx_putmem(
+                                shareable,
+                                right,
+                                &word.to_ne_bytes(),
+                                shared_words + 8 * thread as usize,
+                            )
+                            .expect("shareable put");
+                            crate::rma::ctx_quiet(shareable).expect("shareable quiet");
+                        }
+                    });
+                }
+            });
+            crate::barrier::barrier_all().expect("barrier 1");
+            let local = crate::symheap::malloc_local_ptr(big).expect("local") as *const u8;
+            // SAFETY: the allocation holds BIG bytes, written by the left
+            // PE's completed (quieted) put before barrier 1.
+            let landed = unsafe { std::slice::from_raw_parts(local, BIG) };
+            let wrong = landed
+                .iter()
+                .enumerate()
+                .filter(|(i, byte)| **byte != (*i as u8) ^ (left as u8))
+                .count();
+            assert_eq!(wrong, 0, "A's large put from PE{left}");
+            for slot in 0..SMALL_WORDS {
+                assert_eq!(
+                    local_u64(big, BIG / 8 + slot),
+                    0xBF00_0000_0000_0000_u64 | (left as u64) << 32 | slot as u64,
+                    "B's word {slot} from PE{left}"
+                );
+            }
+            for thread in 0..2 {
+                assert_eq!(
+                    local_u64(big, BIG / 8 + SMALL_WORDS + thread),
+                    0x5C00_0000_0000_0000_u64 | (left as u64) << 8 | thread as u64,
+                    "shareable-context word of thread {thread} from PE{left}"
+                );
+            }
+            eprintln!(
+                "PE{me}: {inside} B rounds inside A's quiet, {:?} total",
+                started.elapsed()
+            );
+            crate::barrier::barrier_all().expect("barrier 2");
+            ctx_destroy(shareable).expect("destroy shareable");
+            crate::init::finalize().expect("finalize");
+        }
+
         /// How many contexts [`dvm_ctx_many_contexts_created_and_used`]
         /// keeps live per PE: past the 48 that libfabric `tcp;ofi_rxm` 1.22
         /// allowed while every counter had a wait object (#176).
