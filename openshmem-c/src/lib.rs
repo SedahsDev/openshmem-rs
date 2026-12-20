@@ -43,7 +43,9 @@
 //! `SHMEM_THREAD_FUNNELED` otherwise, still returning 0. At SERIALIZED
 //! another thread may call while the first is outside the library, not
 //! concurrently. `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` returns 0 and
-//! provides that same level, never `SHMEM_THREAD_MULTIPLE`.
+//! provides `SHMEM_THREAD_MULTIPLE` on UCX when UCX grants the worker
+//! `ThreadMode::Multi` (a UCX built `--enable-mt`, #150), and that same
+//! SERIALIZED-or-FUNNELED level otherwise (a non-MT UCX, and libfabric).
 //! `shmem_query_thread` reports exactly the level that was provided.
 //! The `progress-thread` feature does not raise the advertised level.
 
@@ -211,7 +213,9 @@ fn register_implicit_finalize() {
 /// `SERIALIZED` provides `SERIALIZED` when the transport's grant supports
 /// it (UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
 /// `FI_THREAD_SAFE` domain) and `FUNNELED` otherwise. `MULTIPLE`
-/// provides that same level, never `MULTIPLE`. The `progress-thread`
+/// provides `MULTIPLE` on UCX when UCX grants the worker
+/// `ThreadMode::Multi` (a UCX built `--enable-mt`), and the `SERIALIZED`
+/// answer otherwise (a non-MT UCX, and libfabric). The `progress-thread`
 /// feature does not raise the level. Nonzero is a real
 /// init failure or a `requested`/`provided` the spec does not allow;
 /// the library is left uninitialized and `*provided` is not written.
