@@ -133,7 +133,11 @@ if [ "$osh_lf" -eq 0 ]; then
         [ "$OSH_EXPECT_MULTIPLE" = 1 ] && mul_expect=3
         mul_why="OSH_EXPECT_MULTIPLE=$OSH_EXPECT_MULTIPLE"
     elif [ -x "$ucx_info_bin" ]; then
-        if "$ucx_info_bin" -b | grep -q 'define ENABLE_MT *1'; then
+        # Read the whole build config first: `ucx_info -b | grep -q` under
+        # pipefail fails whenever grep exits before ucx_info finished
+        # writing (SIGPIPE), which read as "not --enable-mt" at random.
+        ucx_build=$("$ucx_info_bin" -b 2>&1)
+        if grep -q 'define ENABLE_MT *1' <<< "$ucx_build"; then
             mul_expect=3
             mul_why="$ucp_lib is --enable-mt"
         else
