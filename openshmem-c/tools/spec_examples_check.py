@@ -332,6 +332,20 @@ def shmem_ctx_pipelined_reduce(np, out, src):
     return []
 
 
+def shmem_ctx(np, out, src):
+    # The §Thread support / §shmem_ctx_create example (v1.4
+    # example_code/shmem_ctx.c): init_thread(MULTIPLE) (shmem_global_exit(1)
+    # when it is not provided), an OpenMP region in which every thread
+    # creates a SHMEM_CTX_PRIVATE context and shmem_atomic_fetch_inc's task
+    # counters on every PE through it, then shmem_long_sum_to_all. It prints
+    # only on an error path ("<pe>: Error creating context (<ret>)", followed
+    # by shmem_global_exit(2)), so the output check is "no stdout at all";
+    # main returns 0 exactly when the reduced task count equals ntasks *
+    # npes, which the table's rc 0 checks. Run only under
+    # THREAD_LEVEL=MULTIPLE (conformance_run.sh M1/M3, #152).
+    return []
+
+
 def shmem_lock_example_14(np, out, src):
     # §shmem_set_lock: each PE, holding the lock, reads count on PE 0, prints
     # it and puts the incremented value back. A correct run prints each PE
@@ -432,9 +446,9 @@ CHECKERS = {
 # (`old = shmem_add(...)`), which no conforming shmem.h compiles, so it
 # is never built or run (see spec/ignored-examples.txt).
 
-# v1.4 examples the FUNNELED run actually executes. The deferred shmem_ctx
-# has no checker: the harness does not call one unless the program ran.
-# shmem_ctx_pipelined_reduce links once the context RMA routines are
+# v1.4 examples. shmem_ctx (thread column MULTIPLE) is DEFERred by the
+# default FUNNELED run, so its checker runs only under THREAD_LEVEL=MULTIPLE
+# (#152). shmem_ctx_pipelined_reduce links once the context RMA routines are
 # exported (#146). The six
 # shmem_atomic_* examples run once the non-ctx names exist (#133); their
 # checkers are the 1.3 routines where the printed text is unchanged.
@@ -455,6 +469,7 @@ CHECKERS_14 = {
     "shmem_barrierall_example": shmem_barrierall_example,
     "shmem_broadcast_example": shmem_broadcast_example,
     "shmem_collect_example": shmem_collect_example_14,
+    "shmem_ctx": shmem_ctx,
     "shmem_ctx_pipelined_reduce": shmem_ctx_pipelined_reduce,
     "shmem_fence_example": shmem_fence_example,
     "shmem_finalize_example": shmem_finalize_example,

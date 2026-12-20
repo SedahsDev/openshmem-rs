@@ -1,0 +1,17 @@
+# Sandia OpenSHMEM v1.4.5 needs-multiple C tests (test/unit and
+# test/spec-example, spec/sos145-scope.txt) that do not pass yet, for
+# `SOS_SUITE=multiple145 tools/sos_tests.sh` (#152, slice 27). Same format
+# and discipline as spec/expected-fail-sos.txt: <test> <stage> <reason>,
+# stage = compile | link | run | flaky. A listed test that passes (stale), an
+# unlisted failure, or a listed name that is not one of this suite's tests
+# FAILS the run.
+#
+# This list is the MULTIPLE configurations' own (conformance_run.sh M1, M3).
+# It is not expected-fail-sos145.txt: a MULTIPLE failure must not xfail the
+# FUNNELED unit145 run, and a FUNNELED entry must not hide a MULTIPLE
+# failure. An entry needs the command that reproduced the failure in its
+# reason (or the PR that recorded it).
+#
+# Empty: all eight programs (mt_a2a, mt_contention, mt_lock_test, mt_membar,
+# threading, thread_wait, web, shmem_ctx) pass at np 2 3 4 on M1 and M3 (see
+# the #152 PR).

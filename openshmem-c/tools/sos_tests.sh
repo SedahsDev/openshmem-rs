@@ -4,7 +4,7 @@
 # conformance gate, #83; second evidence leg of #58 next to
 # tools/spec_examples.sh).
 #
-# Usage: [SOS_SUITE=unit|spec-example|unit145] openshmem-c/tools/sos_tests.sh [np ...]
+# Usage: [SOS_SUITE=unit|spec-example|unit145|multiple145] openshmem-c/tools/sos_tests.sh [np ...]
 #        (default suite: unit; default nps: 2 3 4)
 #
 # Suites (SOS_SUITE), each with its own pinned archive, table and list:
@@ -38,6 +38,28 @@
 #                 query_thread_funneled_CFLAGS); the plain query_thread target
 #                 is not built. A stale expected-fail line fails the run, as
 #                 for the other suites.
+#   multiple145   the needs-multiple class of the same scope file, across
+#                 test/unit AND test/spec-example of that v1.4.5 tarball (#152,
+#                 slice 27): mt_a2a, mt_contention, mt_lock_test (linked with
+#                 mt_lock.c, which has no main()), mt_membar, threading,
+#                 thread_wait, web, and spec-example/shmem_ctx.c. Every program
+#                 calls shmem_init_thread(SHMEM_THREAD_MULTIPLE) and exits
+#                 nonzero when that is not provided, so this suite only means
+#                 something in a configuration whose transport grants
+#                 MULTIPLE (conformance_run.sh M1/M3; it never runs in the
+#                 FUNNELED configurations). Both directories must be listed
+#                 exactly and every file sha256-verified; SOS's
+#                 test/include/pthread_barrier.h and uthash.h (pinned below)
+#                 are the only other files read. Compiles with
+#                 -DSHMEM_NO_DEPRECATION_WARNINGS -pthread -I<those headers>
+#                 and links with -pthread. A source holding `#pragma omp` is
+#                 compiled and linked with -fopenmp as well (SOS:
+#                 shmem_ctx_CFLAGS = $(AM_OPENMP_CFLAGS)); the compiler must
+#                 define _OPENMP under -fopenmp (exit 2 otherwise) and the
+#                 binary must load libgomp, so an OpenMP program cannot run
+#                 single-threaded by accident. List
+#                 spec/expected-fail-sos-multiple145.txt: a MULTIPLE failure
+#                 never xfails a FUNNELED suite.
 # The suite's GitHub tag archive is downloaded once into $SOS_CACHE (default
 # ~/.cache/openshmem-rs/sos-<tag>) and its sha256 is verified on EVERY run, as
 # is the commit id git-archive embedded in it; a mismatch stops the run before
@@ -120,15 +142,24 @@ case $suite in
         table_default=$here/spec/sos145-scope.txt
         xfail_default=$here/spec/expected-fail-sos145.txt
         out_default=${TMPDIR:-/tmp}/oshmem-c-sos-tests-unit145 ;;
+    multiple145)
+        tag=v1.4.5
+        commit=1f89a0f04f1e303c09b3f482d1476adab1c21691
+        tar_sha256=f30b5740e10b3758e5fc5ef081270f213e90f7e09567752be97287676d2b5fd6
+        table_default=$here/spec/sos145-scope.txt
+        xfail_default=$here/spec/expected-fail-sos-multiple145.txt
+        out_default=${TMPDIR:-/tmp}/oshmem-c-sos-tests-multiple145 ;;
     *)
-        echo "FAIL: SOS_SUITE='$suite' (want unit, spec-example or unit145)"; exit 2 ;;
+        echo "FAIL: SOS_SUITE='$suite' (want unit, spec-example, unit145 or multiple145)"; exit 2 ;;
 esac
 # unit145 reads test/unit of the v1.4.5 tarball, not a test/unit145 directory.
-if [ "$suite" = unit145 ]; then
-    dir=test/unit
-else
-    dir=test/$suite
-fi
+# multiple145 reads test/unit and test/spec-example; its file keys are
+# relative to test/ (unit/mt_a2a.c, spec-example/shmem_ctx.c).
+case $suite in
+    unit145) dir=test/unit ;;
+    multiple145) dir=test ;;
+    *) dir=test/$suite ;;
+esac
 url=https://github.com/Sandia-OpenSHMEM/SOS/archive/refs/tags/$tag.tar.gz
 prefix=SOS-${tag#v}/$dir
 table=${TABLE:-$table_default}
@@ -198,6 +229,58 @@ if [ "$suite" = unit145 ]; then
     echo "unit145: file list is $scope_file ($ngen unit files; only in-scope will be built)"
 fi
 
+# multiple145's file list is the scope file too, both directories, keyed by
+# the path under test/. Only needs-multiple programs are built. mt_lock.c is
+# needs-multiple but has no main(): it is a source of mt_lock_test
+# (Makefile.am: mt_lock_test_SOURCES = mt_lock_test.c mt_lock.c mt_lock.h), so
+# it is an out row here and copied, with mt_lock.h, as a support file.
+# fail_re: every program prints "Init failed" when MULTIPLE is not provided
+# (its job status is nonzero then as well). spec-example/shmem_ctx.c falls
+# back to SHMEM_CTX_DEFAULT with "Warning, unable to create context" when a
+# PRIVATE context cannot be created and still exits 0, so that line is a
+# failure: the PRIVATE contexts are what the program is about.
+declare -A extra_src
+support_files=()
+if [ "$suite" = multiple145 ]; then
+    scope_file=$here/spec/sos145-scope.txt
+    [ -f "$scope_file" ] || { echo "FAIL: $scope_file does not exist"; exit 2; }
+    gen=$out/multiple145.tsv
+    : > "$gen"
+    declare -A seenm
+    ngen=0 nmult=0
+    while read -r path sum cls reason; do
+        case $path in ''|'#'*) continue ;; esac
+        case $path in
+            unit/*|spec-example/*) ;;
+            *) echo "FAIL: sos145-scope.txt line '$path' is not under unit/ or spec-example/"; exit 2 ;;
+        esac
+        if [ -n "${seenm[$path]:-}" ]; then
+            echo "FAIL: sos145-scope.txt lists $path twice"; exit 2
+        fi
+        seenm[$path]=1
+        ngen=$((ngen + 1))
+        [ -n "$reason" ] || { echo "FAIL: sos145-scope.txt $path gives no reason"; exit 2; }
+        if [ "$cls" = needs-multiple ] && [ "$path" = unit/mt_lock.c ]; then
+            printf '%s %s out support: no main(), linked into mt_lock_test\n' "$path" "$sum" >> "$gen"
+        elif [ "$cls" = needs-multiple ]; then
+            nmult=$((nmult + 1))
+            case $path in
+                spec-example/shmem_ctx.c)
+                    printf '%s %s %s\n' "$path" "$sum" "2+ 120 0 Init.failed|unable.to.create.context|Error:" >> "$gen" ;;
+                *) printf '%s %s %s\n' "$path" "$sum" "2+ 120 0 Init.failed" >> "$gen" ;;
+            esac
+        else
+            printf '%s %s out %s: %s\n' "$path" "$sum" "$cls" "$reason" >> "$gen"
+        fi
+    done < "$scope_file"
+    [ "$nmult" -gt 0 ] || { echo "FAIL: $scope_file has no needs-multiple lines"; exit 2; }
+    support_files=(unit/mt_lock.c unit/mt_lock.h)
+    extra_src[mt_lock_test]=mt_lock.c
+    table=$gen
+    tname=sos145-scope.txt
+    echo "multiple145: file list is $scope_file ($ngen unit + spec-example files; only needs-multiple will be built)"
+fi
+
 # ------------------------------------------------------------ the tarball
 tarball=${SOS_TARBALL:-$cache/SOS-$tag.tar.gz}
 if [ ! -f "$tarball" ]; then
@@ -227,7 +310,7 @@ echo "sos: $tag @ ${commit:0:7} $dir ($tarball, sha256 verified)"
 
 # --------------------------------------------------------------- the table
 names=() files=() rules=() timeouts=() rcs=() fres=()
-declare -A in_table sum_of scope
+declare -A in_table sum_of scope file_of
 while read -r file sum rule rest; do
     case $file in ''|'#'*) continue ;; esac
     if [ -n "${in_table[$file]:-}" ]; then
@@ -246,12 +329,25 @@ while read -r file sum rule rest; do
     fi
     case $file in *.c) ;; *) echo "FAIL: in-scope row $file is not a C file"; exit 2 ;; esac
     scope[$file]=in
-    names+=("${file%.c}") files+=("$file") rules+=("$rule") timeouts+=("$tmo")
+    # A test's name is its file's stem (multiple145 keys files by
+    # <dir>/<file>; the other suites' keys have no directory part).
+    base=${file##*/}
+    if [ -n "${file_of[${base%.c}]:-}" ]; then
+        echo "FAIL: $tname has two in-scope files named ${base%.c} (${file_of[${base%.c}]}, $file)"; exit 2
+    fi
+    file_of[${base%.c}]=$file
+    names+=("${base%.c}") files+=("$file") rules+=("$rule") timeouts+=("$tmo")
     rcs+=("$rc") fres+=("$fre")
 done < "$table"
 
-# The table must cover exactly the files $dir/ holds at the pinned commit.
-sos_files=$(tar -tzf "$tarball" "$prefix/" 2>/dev/null | sed -n "s|^$prefix/||p" | grep -v '/' | grep -v '^$' | sort)
+# The table must cover exactly the files $dir/ holds at the pinned commit
+# (multiple145: exactly the files test/unit/ and test/spec-example/ hold).
+if [ "$suite" = multiple145 ]; then
+    sos_files=$(tar -tzf "$tarball" "$prefix/unit/" "$prefix/spec-example/" 2>/dev/null |
+        sed -n "s|^$prefix/||p" | grep -E '^[^/]+/[^/]+$' | sort)
+else
+    sos_files=$(tar -tzf "$tarball" "$prefix/" 2>/dev/null | sed -n "s|^$prefix/||p" | grep -v '/' | grep -v '^$' | sort)
+fi
 table_files=$(printf '%s\n' "${!in_table[@]}" | sort)
 if [ "$sos_files" != "$table_files" ]; then
     echo "FAIL: $tname does not list exactly the files in $dir/:"
@@ -273,10 +369,47 @@ for f in "${!in_table[@]}"; do
         echo "FAIL: $dir/$f sha256 $got does not match the inspected ${sum_of[$f]}; refusing to build"
         exit 2
     fi
-    [ "${scope[$f]}" = in ] && cp "$out/extract/$prefix/$f" "$out/src/$f"
+    [ "${scope[$f]}" = in ] && cp "$out/extract/$prefix/$f" "$out/src/${f##*/}"
+done
+for f in "${support_files[@]}"; do
+    [ -n "${in_table[$f]:-}" ] || { echo "FAIL: support file $f is not in $tname"; exit 2; }
+    cp "$out/extract/$prefix/$f" "$out/src/${f##*/}"
 done
 nout=$(printf '%s\n' "${scope[@]}" | grep -c '^out$')
 echo "verified ${#in_table[@]} $dir files against $tname: ${#names[@]} in scope, $nout out of scope"
+
+# multiple145 also needs two headers from SOS's test/include/ (mt_a2a,
+# mt_membar and threading include "pthread_barrier.h", mt_lock.c includes
+# "uthash.h"). They are pinned here, read from the same verified tarball and
+# checked before any compiler sees them.
+inc_flags=()
+if [ "$suite" = multiple145 ]; then
+    inc_pins=(
+        "pthread_barrier.h cff5116f3874ce29ce3368a14aac6187fe575c2b0c3bc212443bfee8feb37911"
+        "uthash.h 4df586c18fda6b0206c0c92a3a0584740edd3123f5bcfd2435d273d537b4e935"
+    )
+    mkdir -p "$out/src/include"
+    for pin in "${inc_pins[@]}"; do
+        read -r h hsum <<< "$pin"
+        tar -xzf "$tarball" -C "$out/extract" --no-same-owner --no-same-permissions "$prefix/include/$h" || {
+            echo "FAIL: cannot extract test/include/$h from $tarball"; exit 2; }
+        got=$(sha256sum "$out/extract/$prefix/include/$h" | cut -d' ' -f1)
+        if [ "$got" != "$hsum" ]; then
+            echo "FAIL: test/include/$h sha256 $got does not match the inspected $hsum; refusing to build"
+            exit 2
+        fi
+        cp "$out/extract/$prefix/include/$h" "$out/src/include/$h"
+    done
+    inc_flags=(-I"$out/src/include")
+    echo "verified test/include/{pthread_barrier.h,uthash.h} against their pins"
+    # An OpenMP program built without OpenMP ignores its pragmas and runs on
+    # one thread: refuse to run rather than pass that vacuously.
+    omp_macros=$("$here/bin/oshcc" -fopenmp -dM -E -x c /dev/null 2>/dev/null)
+    if ! grep -q '^#define _OPENMP ' <<< "$omp_macros"; then
+        echo "FAIL: oshcc -fopenmp does not define _OPENMP; the OpenMP programs would run single-threaded"
+        exit 2
+    fi
+fi
 
 # The c11_test_* programs are empty unless the default dialect is C11+.
 stdc=$("$here/bin/oshcc" -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define __STDC_VERSION__ \([0-9]*\)L$/\1/p')
@@ -304,14 +437,14 @@ done < "$xfail_file"
 
 fail=0
 for name in "${!xstage[@]}"; do
-    if [ "${scope[$name.c]:-}" != in ]; then
+    if [ -z "${file_of[$name]:-}" ]; then
         echo "FAIL: $xname lists '$name', which is not an in-scope SOS $suite test"
         fail=1
     fi
 done
 if [ -n "$only" ]; then
     for name in $only; do
-        if [ "${scope[$name.c]:-}" != in ]; then
+        if [ -z "${file_of[$name]:-}" ]; then
             echo "FAIL: ONLY names '$name', which is not an in-scope SOS $suite test"; exit 2
         fi
     done
@@ -348,7 +481,7 @@ launch() {
 declare -A outcome stage detail
 linked_reported=0
 for i in "${!names[@]}"; do
-    name=${names[$i]} src=$out/src/${files[$i]} bin=$out/bin/${names[$i]}
+    name=${names[$i]} src=$out/src/${files[$i]##*/} bin=$out/bin/${names[$i]}
     if [ -n "$only" ] && ! [[ " $only " == *" $name "* ]]; then
         outcome[$name]=unselected
         continue
@@ -356,23 +489,52 @@ for i in "${!names[@]}"; do
     clog=$out/log/$name.compile.log llog=$out/log/$name.link.log
     # unit and spec-example stay `oshcc -O2 -c`. unit145 adds the D3 opt-out,
     # and builds query_thread as SOS's query_thread_funneled target.
+    # multiple145 adds the opt-out, -pthread, SOS's test/include and, for a
+    # source with an OpenMP pragma, -fopenmp; extra_src names the other
+    # sources a program links (mt_lock_test: mt_lock.c).
     cflags=(-O2)
+    ldflags=(-lm)
     if [ "$suite" = unit145 ]; then
         cflags+=(-DSHMEM_NO_DEPRECATION_WARNINGS)
         [ "$name" = query_thread ] && cflags+=(-DENABLE_THREADS)
     fi
+    omp=0
+    if [ "$suite" = multiple145 ]; then
+        cflags+=(-DSHMEM_NO_DEPRECATION_WARNINGS -pthread "${inc_flags[@]}")
+        ldflags+=(-pthread)
+        if grep -q '^[[:space:]]*#[[:space:]]*pragma[[:space:]]\+omp' "$src"; then
+            omp=1 cflags+=(-fopenmp) ldflags+=(-fopenmp)
+        fi
+    fi
+    objs=("$out/obj/$name.o")
+    cc_ok=1
     if ! "$here/bin/oshcc" "${cflags[@]}" -c -o "$out/obj/$name.o" "$src" > "$clog" 2>&1; then
+        cc_ok=0
+    fi
+    for x in ${extra_src[$name]:-}; do
+        objs+=("$out/obj/$name.${x%.c}.o")
+        "$here/bin/oshcc" "${cflags[@]}" -c -o "$out/obj/$name.${x%.c}.o" "$out/src/$x" >> "$clog" 2>&1 || cc_ok=0
+    done
+    if [ "$cc_ok" -eq 0 ]; then
         outcome[$name]=fail stage[$name]=compile
         detail[$name]=$(grep -m1 -E "error:" "$clog" | sed 's/^[^:]*:[0-9]*:[0-9]*: //')
         printf '%-6s %-22s %s (%s)\n' CCFAIL "$name" "compile: ${detail[$name]}" "$clog"
         continue
     fi
-    if ! "$here/bin/oshcc" -O2 -o "$bin" "$out/obj/$name.o" -lm > "$llog" 2>&1; then
+    if ! "$here/bin/oshcc" -O2 -o "$bin" "${objs[@]}" "${ldflags[@]}" > "$llog" 2>&1; then
         outcome[$name]=fail stage[$name]=link
         detail[$name]=$(grep -o "undefined reference to \`[^']*'" "$llog" |
             sed "s/undefined reference to \`//; s/'\$//" | sort -u | tr '\n' ' ')
         printf '%-6s %-22s %s (%s)\n' LDFAIL "$name" "link: undefined ${detail[$name]:-?}" "$llog"
         continue
+    fi
+    if [ "$omp" -eq 1 ]; then
+        deps=$(ldd "$bin" 2>&1)
+        if ! grep -q 'libgomp' <<< "$deps"; then
+            outcome[$name]=fail stage[$name]=link detail[$name]="built with -fopenmp but does not load libgomp"
+            printf '%-6s %-22s %s (%s)\n' LDFAIL "$name" "link: ${detail[$name]}" "$llog"
+            continue
+        fi
     fi
     if [ "$linked_reported" -eq 0 ]; then
         # Which libopenshmem the binaries run against (RUNPATH + resolution).
