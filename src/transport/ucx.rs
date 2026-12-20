@@ -4877,8 +4877,15 @@ mod tests {
     /// The progress thread's source at MULTIPLE is the `MultiWorker`
     /// (`MultiWorker::progress`, no crate lock), never a context's worker
     /// and never the Serialized `MtWorker`; at FUNNELED under the feature
-    /// it stays the `MtWorker`. A burst on another thread runs while this
-    /// thread's loopback puts and quiets complete.
+    /// it stays the `MtWorker`. The other thread's burst loop is running
+    /// (its first burst done) before this thread's loopback puts and
+    /// quiets start, and keeps running until they complete.
+    ///
+    /// `source` is declared after `lb`, so it drops first on every path,
+    /// unwinding included: its worker clone must go before the transport
+    /// and its UCX context (the order `progress::stop` keeps). With the
+    /// opposite declaration order a failed assert destroyed the worker on
+    /// a freed context (SIGSEGV in `ucp_worker_destroy`).
     #[cfg(feature = "progress-thread")]
     #[test]
     fn multi_progress_thread_drives_the_multiworker() {
@@ -4894,19 +4901,28 @@ mod tests {
         else {
             return;
         };
-        let source = transport.progress_handle();
-        assert!(matches!(source, UcxProgress::Multi(_)), "{source:?}");
         let lb = loopback(transport);
+        let source = lb.transport.progress_handle();
+        assert!(matches!(source, UcxProgress::Multi(_)), "{source:?}");
         let stop = AtomicBool::new(false);
+        let running = AtomicBool::new(false);
         let bursts = std::thread::scope(|scope| {
             let progress = scope.spawn(|| {
                 let mut bursts = 0_u64;
-                while !stop.load(Ordering::SeqCst) {
+                loop {
                     source.progress_burst();
                     bursts += 1;
+                    running.store(true, Ordering::SeqCst);
+                    if stop.load(Ordering::SeqCst) {
+                        break bursts;
+                    }
                 }
-                bursts
             });
+            // Under load the spawned thread may not have run yet; the puts
+            // below must overlap its loop, not precede it.
+            while !running.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             for round in 0..200_u8 {
                 lb.transport
                     .put_blocking(&lb.peer, &[round; 8], SymAddr::heap(0))
@@ -4918,8 +4934,6 @@ mod tests {
         });
         assert!(bursts > 0);
         assert_eq!(&lb.target[..8], &[199_u8; 8]);
-        // The source's worker clone must go before the transport (and its
-        // UCX context): the same order `progress::stop` keeps.
         drop(source);
         drop(lb);
     }
