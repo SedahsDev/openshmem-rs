@@ -1235,6 +1235,343 @@ mod tests {
             crate::init::finalize().expect("finalize");
         }
 
+        /// How long the libfabric MULTIPLE DVM tests wait for their threads
+        /// before calling the run a deadlock.
+        #[cfg(feature = "libfabric")]
+        const LF_MT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+        /// The libfabric lane kind of a live context (`"raw"`,
+        /// `"safe-single"`, `"safe-shared"`).
+        #[cfg(feature = "libfabric")]
+        fn lf_kind(handle: CtxHandle) -> &'static str {
+            with_ctx(handle, |object| Ok(object.resources().kind())).expect("live context")
+        }
+
+        /// Acceptance (#151, slice 26): libfabric `tcp;ofi_rxm` with manual
+        /// data progress, np >= 2, with and without the `progress-thread`
+        /// feature.
+        ///
+        /// - `init_thread(MULTIPLE)` provides MULTIPLE (the provider grants
+        ///   `FI_THREAD_SAFE`), and the default context is the
+        ///   `SafeDomain` stack; PRIVATE contexts are one-thread lanes on
+        ///   `SafeDomain` handles, a shareable one a `Shareable` lane;
+        /// - on PE0 two threads each create a PRIVATE context: thread A
+        ///   posts an nbi put to the last PE, which then makes no library
+        ///   call for [`STALL`], and blocks in `ctx_quiet` on it; meanwhile
+        ///   thread B completes `ctx_putmem` + `ctx_quiet` rounds to PE0
+        ///   itself on its own context (their completion needs PE0's
+        ///   default endpoint progressed, which every context wait does).
+        ///   Without `progress-thread` A's quiet must take at least
+        ///   [`FAST`] (else the run did not discriminate), at least one
+        ///   whole B round must start and finish inside it, and no B round
+        ///   may take [`FAST`]: a blocked quiet on context A does not stop
+        ///   a put on context B (`threads_intro.tex` item 3). With the
+        ///   progress thread the stalled PE still progresses, so A's quiet
+        ///   is short and only the data is checked. Both threads touch
+        ///   their peer first; every wait is bounded by [`LF_MT_DEADLINE`];
+        /// - then two threads on every PE use the one shareable context at
+        ///   once, and the default context at once (puts, fetch-adds,
+        ///   quiets);
+        /// - every word and every count lands.
+        ///
+        /// Red on main: `init_thread(MULTIPLE)` provides SERIALIZED there
+        /// (the first assert). A mutant that holds one crate mutex across
+        /// every context call (a mutex is not MULTIPLE) fails the window
+        /// count. What it does not show: progress of a PRIVATE nbi that its
+        /// creator abandons while blocked outside the library (design §3;
+        /// slice 27 checks the SOS `mt_*` tests for it).
+        #[cfg(feature = "libfabric")]
+        #[test]
+        #[ignore = "requires a PMIx DVM with >= 2 PEs and FI_PROVIDER=tcp;ofi_rxm"]
+        fn dvm_lf_multiple_private_contexts_run_concurrently() {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+            use std::time::Instant;
+            const SMALL_WORDS: usize = 64;
+            const SHARED_ROUNDS: u64 = 100;
+            require_discriminating_transport();
+            let provided =
+                crate::init::init_thread(ThreadLevel::Multiple).expect("init_thread(MULTIPLE)");
+            assert_eq!(
+                provided,
+                ThreadLevel::Multiple,
+                "MULTIPLE provided on tcp;ofi_rxm (an FI_THREAD_SAFE grant)"
+            );
+            assert_eq!(
+                crate::init::query_thread().expect("query"),
+                ThreadLevel::Multiple
+            );
+            assert!(
+                crate::init::with_hot(|hot| Ok(hot.transport.uses_safe_domain())).expect("hot"),
+                "init_thread(MULTIPLE) publishes the SafeDomain stack"
+            );
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            let right = (me + 1) % n;
+            let left = (me + n - 1) % n;
+            let shareable = ctx_create(0).expect("shareable");
+            assert_eq!(lf_kind(shareable), "safe-shared");
+            assert!(n >= 2, "needs at least 2 PEs (saw {n})");
+            let stalled = n - 1;
+            // Words: [0] A's warm-up, [1] A's put to the stalled PE,
+            // [2..2 + SMALL_WORDS] B's words, then 2 for the shareable
+            // context's threads, 2 for the default context's, 1 counter.
+            const WORDS: usize = 2 + SMALL_WORDS + 2 + 2 + 1;
+            let words = crate::symheap::malloc(8 * WORDS).expect("buffers");
+            let base = heap_offset(words);
+            let small = base + 16;
+            let shared_words = small + 8 * SMALL_WORDS;
+            let default_words = shared_words + 16;
+            let counter = default_words + 16;
+            let value_a: u64 = 0xA0A0_A0A0_0000_0151;
+            zero_words(words, WORDS);
+            crate::barrier::barrier_all().expect("barrier 0");
+
+            // The window, on PE0 only: thread A blocks in a ctx_quiet on a
+            // put to the stalled PE (which makes no library call for
+            // STALL), while thread B completes put + quiet rounds to PE0
+            // itself on its own PRIVATE context. A's quiet epoch is odd
+            // while A is inside it (written by A only: load + store, no RMW).
+            let epoch = AtomicU64::new(0);
+            let a_done = AtomicBool::new(false);
+            let started = Instant::now();
+            if me == 0 {
+                let warmed = std::sync::Barrier::new(3);
+                let go = std::sync::Barrier::new(3);
+                let (quiet_a, (inside, slowest_b_round, rounds)) = std::thread::scope(|scope| {
+                    let a = scope.spawn(|| {
+                        let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE A");
+                        assert_eq!(lf_kind(ctx), "safe-single", "PRIVATE is a one-thread lane");
+                        // Warm-up while the stalled PE still progresses
+                        // (it waits in barrier 1).
+                        crate::rma::ctx_putmem(ctx, stalled, &1_u64.to_ne_bytes(), base)
+                            .expect("A: warm-up");
+                        crate::rma::ctx_quiet(ctx).expect("A: warm-up quiet");
+                        warmed.wait();
+                        go.wait();
+                        let source = value_a.to_ne_bytes();
+                        // SAFETY: `source` lives, unmodified, past the quiet.
+                        unsafe {
+                            crate::rma::ctx_putmem_nbi(ctx, stalled, source.as_ptr(), 8, base + 8)
+                        }
+                        .expect("A: nbi put to the stalled PE");
+                        epoch.store(1, AtomicOrdering::SeqCst);
+                        let quiet_started = Instant::now();
+                        crate::rma::ctx_quiet(ctx).expect("A: ctx quiet");
+                        let quiet = quiet_started.elapsed();
+                        epoch.store(2, AtomicOrdering::SeqCst);
+                        a_done.store(true, AtomicOrdering::SeqCst);
+                        ctx_destroy(ctx).expect("A: destroy");
+                        quiet
+                    });
+                    let b = scope.spawn(|| {
+                        let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE B");
+                        assert_eq!(lf_kind(ctx), "safe-single");
+                        crate::rma::ctx_putmem(ctx, 0, &[0_u8; 8], small).expect("B: warm-up");
+                        crate::rma::ctx_quiet(ctx).expect("B: warm-up quiet");
+                        warmed.wait();
+                        go.wait();
+                        let mut round = 0_u64;
+                        let mut inside = 0_u64;
+                        let mut slowest = std::time::Duration::ZERO;
+                        while !a_done.load(AtomicOrdering::SeqCst) {
+                            assert!(started.elapsed() < LF_MT_DEADLINE, "B: deadlock bound");
+                            let before = epoch.load(AtomicOrdering::SeqCst);
+                            let round_started = Instant::now();
+                            let word = 0xB000_0000_0000_0000_u64 | round;
+                            let at = small + 8 * (round as usize % SMALL_WORDS);
+                            crate::rma::ctx_putmem(ctx, 0, &word.to_ne_bytes(), at)
+                                .expect("B: ctx put");
+                            crate::rma::ctx_quiet(ctx).expect("B: ctx quiet");
+                            slowest = slowest.max(round_started.elapsed());
+                            // The whole round ran inside A's quiet.
+                            if before == 1 && epoch.load(AtomicOrdering::SeqCst) == 1 {
+                                inside += 1;
+                            }
+                            round += 1;
+                        }
+                        for slot in 0..SMALL_WORDS {
+                            let word = 0xBF00_0000_0000_0000_u64 | slot as u64;
+                            crate::rma::ctx_putmem(ctx, 0, &word.to_ne_bytes(), small + 8 * slot)
+                                .expect("B: final put");
+                        }
+                        crate::rma::ctx_quiet(ctx).expect("B: final quiet");
+                        ctx_destroy(ctx).expect("B: destroy");
+                        (inside, slowest, round)
+                    });
+                    warmed.wait();
+                    crate::barrier::barrier_all().expect("barrier 1");
+                    // Let the stalled PE leave the barrier and stop progressing.
+                    std::thread::sleep(PROGRESS_WINDOW);
+                    go.wait();
+                    let quiet = a.join().expect("thread A");
+                    (quiet, b.join().expect("thread B"))
+                });
+                eprintln!(
+                    "PE0: quiet(A) on the stalled PE {quiet_a:?}; {rounds} B rounds, {inside} \
+                     inside it, slowest {slowest_b_round:?}"
+                );
+                #[cfg(not(feature = "progress-thread"))]
+                {
+                    assert!(
+                        quiet_a >= FAST,
+                        "quiet(A) took only {quiet_a:?}: A's put was not outstanding, so this \
+                         run did not discriminate (is progress manual?)"
+                    );
+                    assert!(
+                        inside > 0,
+                        "no B round started and finished while A was blocked in ctx_quiet"
+                    );
+                    assert!(
+                        slowest_b_round < FAST,
+                        "a B round took {slowest_b_round:?}: B was held up by A's wait"
+                    );
+                }
+                for slot in 0..SMALL_WORDS {
+                    assert_eq!(
+                        local_u64(words, 2 + slot),
+                        0xBF00_0000_0000_0000_u64 | slot as u64,
+                        "B's slot {slot}"
+                    );
+                }
+                crate::barrier::barrier_all().expect("barrier 2");
+            } else if me == stalled {
+                crate::barrier::barrier_all().expect("barrier 1");
+                // No library call: this PE's default endpoint does not
+                // progress (without the progress thread).
+                std::thread::sleep(STALL);
+                crate::barrier::barrier_all().expect("barrier 2");
+                assert_eq!(
+                    local_u64(words, 1),
+                    value_a,
+                    "A's put landed after its quiet"
+                );
+            } else {
+                crate::barrier::barrier_all().expect("barrier 1");
+                crate::barrier::barrier_all().expect("barrier 2");
+            }
+            assert!(started.elapsed() < LF_MT_DEADLINE, "deadlock bound");
+            // Both threads on the one shareable context, and on the default
+            // context, at once.
+            std::thread::scope(|scope| {
+                for thread in 0..2_u64 {
+                    scope.spawn(move || {
+                        let word = 0x5C00_0000_0000_0000_u64 | (me as u64) << 8 | thread;
+                        for _ in 0..SHARED_ROUNDS {
+                            assert!(started.elapsed() < LF_MT_DEADLINE, "shared: deadlock bound");
+                            crate::rma::ctx_putmem(
+                                shareable,
+                                right,
+                                &word.to_ne_bytes(),
+                                shared_words + 8 * thread as usize,
+                            )
+                            .expect("shareable put");
+                            crate::rma::ctx_quiet(shareable).expect("shareable quiet");
+                            crate::rma::putmem(
+                                right,
+                                &(word ^ 0xD).to_ne_bytes(),
+                                default_words + 8 * thread as usize,
+                            )
+                            .expect("default put");
+                            crate::rma::atomic_fadd::<u64>(right, counter, 1)
+                                .expect("default fetch-add");
+                            crate::rma::quiet().expect("default quiet");
+                        }
+                    });
+                }
+            });
+            crate::barrier::barrier_all().expect("barrier 3");
+            for thread in 0..2_u64 {
+                let word = 0x5C00_0000_0000_0000_u64 | (left as u64) << 8 | thread;
+                assert_eq!(
+                    local_u64(words, 2 + SMALL_WORDS + thread as usize),
+                    word,
+                    "PE{me}: shareable word {thread} from PE{left}"
+                );
+                assert_eq!(
+                    local_u64(words, 2 + SMALL_WORDS + 2 + thread as usize),
+                    word ^ 0xD,
+                    "PE{me}: default word {thread} from PE{left}"
+                );
+            }
+            assert_eq!(
+                local_u64(words, 2 + SMALL_WORDS + 4),
+                2 * SHARED_ROUNDS,
+                "PE{me}: every fetch-add from PE{left}'s two threads"
+            );
+            ctx_destroy(shareable).expect("destroy shareable");
+            crate::init::finalize().expect("finalize");
+        }
+
+        /// Acceptance (#151): a domain grant that is not `FI_THREAD_SAFE`
+        /// makes `init_thread(MULTIPLE)` return a lower level (Ok, which the
+        /// C shim maps to 0), and the library keeps working (`my_pe`,
+        /// `n_pes`, a put + barrier, a context). Two launches, chosen by the
+        /// test-build-only knobs `FiConfig::from_env` reads:
+        ///
+        /// - `FI_PROVIDER=sockets OPENSHMEM_RS_TEST_FI_FORCE_HINT=domain`:
+        ///   sockets grants exactly `FI_THREAD_DOMAIN`, libfabric-rs's
+        ///   `SafeDomain::new` refuses it (a real grant, a real refusal),
+        ///   and SERIALIZED is provided;
+        /// - `FI_PROVIDER='tcp;ofi_rxm' OPENSHMEM_RS_TEST_FI_FAKE_GRANT=fid`:
+        ///   the level decision sees FID, the wrap is skipped, and
+        ///   FUNNELED is provided.
+        ///
+        /// Red on a mutant that ignores the grant and always wraps (the
+        /// sockets launch opens the SafeDomain stack, first assert).
+        #[cfg(feature = "libfabric")]
+        #[test]
+        #[ignore = "requires a PMIx DVM and the env described in the doc comment"]
+        fn dvm_lf_multiple_on_a_grant_that_is_not_safe_provides_a_lower_level() {
+            let forced = std::env::var(crate::transport::libfabric::TEST_ENV_FORCE_HINT).ok();
+            let faked = std::env::var(crate::transport::libfabric::TEST_ENV_FAKE_GRANT).ok();
+            let expect = match (forced.as_deref(), faked.as_deref()) {
+                (Some("domain"), None) => ThreadLevel::Serialized,
+                (None, Some("fid")) => ThreadLevel::Funneled,
+                other => panic!(
+                    "set OPENSHMEM_RS_TEST_FI_FORCE_HINT=domain (with FI_PROVIDER=sockets) or \
+                     OPENSHMEM_RS_TEST_FI_FAKE_GRANT=fid; saw {other:?}"
+                ),
+            };
+            let provided = crate::init::init_thread(ThreadLevel::Multiple)
+                .expect("a grant that is not SAFE must not fail init");
+            assert!(
+                !crate::init::with_hot(|hot| Ok(hot.transport.uses_safe_domain())).expect("hot"),
+                "no SafeDomain stack without a SAFE grant"
+            );
+            assert_eq!(provided, expect);
+            assert_ne!(provided, ThreadLevel::Multiple);
+            assert_eq!(crate::init::query_thread().expect("query"), expect);
+            let me = crate::init::my_pe().expect("my_pe after a lower level") as usize;
+            let n = crate::init::n_pes().expect("n_pes");
+            assert!(me < n);
+            let right = (me + 1) % n;
+            let left = (me + n - 1) % n;
+            let slots = crate::symheap::malloc(16).expect("slots");
+            zero_words(slots, 2);
+            crate::barrier::barrier_all().expect("barrier 0");
+            let word = 0x10E0_0000_0000_0000_u64 | me as u64;
+            crate::rma::putmem(right, &word.to_ne_bytes(), heap_offset(slots)).expect("put");
+            let ctx = ctx_create(0).expect("context at the lower level");
+            assert_eq!(lf_kind(ctx), "raw");
+            crate::rma::ctx_putmem(
+                ctx,
+                right,
+                &(word ^ 1).to_ne_bytes(),
+                heap_offset(slots) + 8,
+            )
+            .expect("ctx put");
+            crate::rma::ctx_quiet(ctx).expect("ctx quiet");
+            crate::barrier::barrier_all().expect("barrier 1");
+            assert_eq!(local_u64(slots, 0), 0x10E0_0000_0000_0000_u64 | left as u64);
+            assert_eq!(
+                local_u64(slots, 1),
+                (0x10E0_0000_0000_0000_u64 | left as u64) ^ 1
+            );
+            println!("lf-multiple-lower: PE{me} provided={}", provided.as_str());
+            ctx_destroy(ctx).expect("destroy");
+            crate::init::finalize().expect("finalize");
+        }
+
         /// How many contexts [`dvm_ctx_many_contexts_created_and_used`]
         /// keeps live per PE: past the 48 that libfabric `tcp;ofi_rxm` 1.22
         /// allowed while every counter had a wait object (#176).
