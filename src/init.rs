@@ -56,7 +56,12 @@
 //! call while the first is outside the library, and calls must not
 //! overlap. `init` and `finalize` stay on the same thread. A SERIALIZED
 //! or MULTIPLE request that the grant cannot support is reported as
-//! FUNNELED, and init still succeeds. MULTIPLE is never provided. Both
+//! a lower level, and init still succeeds. MULTIPLE is provided only on
+//! libfabric with a GRANTED `FI_THREAD_SAFE` domain (`tcp;ofi_rxm`
+//! grants it): init then builds the default context, and every context,
+//! on libfabric-rs's `SafeDomain` handles with `Shareable` state (#151,
+//! slice 26); any other grant answers SERIALIZED or FUNNELED, and UCX
+//! answers SERIALIZED (slice 25 wires its MULTIPLE). Both
 //! transports answer through `Transport::provided_thread_level` and
 //! [`crate::thread::ThreadLevel::granted`]. The `progress-thread` feature
 //! keeps the UCX worker Serialized (libfabric: `FI_THREAD_SAFE`)
@@ -69,11 +74,13 @@
 //! Per-context bookkeeping (UCX's released-nbi count and endpoint slots;
 //! libfabric's posted / drained counts, completion inbox and read-fence
 //! tables) is typed by a state model (`crate::transport::state`):
-//! `OneThread` (`Cell` / `RefCell` / `OnceCell`) for every context this
-//! build creates, including the default one, and `Shareable` (atomics, a
-//! per-context mutex, `OnceLock`) for the shareable contexts MULTIPLE
-//! will publish. The model is a type parameter, so FUNNELED pays no lock
-//! and no atomic read-modify-write for it. No data-plane wait runs with
+//! `OneThread` (`Cell` / `RefCell` / `OnceCell`) for every context a
+//! FUNNELED or SERIALIZED init creates, including the default one, and
+//! `Shareable` (atomics, a per-context mutex, `OnceLock`, a per-epoch
+//! completion ledger) for the libfabric MULTIPLE default context and its
+//! shareable contexts. The model is a type parameter chosen at init, so
+//! FUNNELED pays no lock and no atomic read-modify-write for it. No
+//! data-plane wait runs with
 //! the lifecycle mutex held (malloc/free and `ctx_destroy` release it
 //! first; test builds check every wait, `assert_lifecycle_released`).
 
@@ -162,13 +169,15 @@ pub(crate) struct ShmemState {
 // This impl
 // is the consumer-boundary assertion for that contract; it is NOT a
 // license to touch the PE's state concurrently, and there is deliberately
-// no `Sync` impl — none of the statics in this crate require it. MULTIPLE
-// is not provided. The per-context state a MULTIPLE surface needs exists
-// (`crate::transport::state`: a `Shareable` context's counts are atomics
-// and its tables sit behind a per-context mutex that is never held
-// across a remote wait), but every context this build publishes is
-// `OneThread`. When slices 25/26 publish a shareable context, this impl
-// and the worker-mode request must be re-audited.
+// no `Sync` impl — none of the statics in this crate require it.
+// MULTIPLE (libfabric, a granted FI_THREAD_SAFE domain, #151): several
+// threads then enter at once, but only through the immutable hot snapshot
+// (its transport's `SafeDomain` stack is `Sync`: libfabric-rs's
+// `SafeEp`/`SafeCq`/`SafeCntr`, `Shareable` ledgers, both pinned at
+// compile time in transport/libfabric.rs) and through `crate::ctx`'s
+// table; the `!Sync` `Cell`/`RefCell` fields of `FiTransport` (heap
+// record, address list, auto-progress state) are written at init only and
+// read under the lifecycle mutex. Slice 25 must re-audit this for UCX.
 unsafe impl Send for ShmemState {}
 
 /// Everything the post-init API surface needs, immutable until `finalize`.
@@ -446,8 +455,10 @@ pub fn init() -> Result<()> {
 /// transport's grant supports it (UCX: a Serialized worker; libfabric: a
 /// `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain). A grant that does not
 /// is reported as [`crate::thread::ThreadLevel::Funneled`]; init still
-/// succeeds. [`crate::thread::ThreadLevel::Multiple`] is not provided:
-/// the same SERIALIZED-or-FUNNELED answer is reported, never MULTIPLE.
+/// succeeds. [`crate::thread::ThreadLevel::Multiple`] is provided on
+/// libfabric when the domain grant is `FI_THREAD_SAFE` (the `SafeDomain`
+/// stack, #151); any other grant, and UCX, get the SERIALIZED-or-FUNNELED
+/// answer above.
 /// The `progress-thread` feature does not raise the level. A second call
 /// returns [`Error::AlreadyInitialized`] and does not change the level
 /// the first call provided.
@@ -652,7 +663,8 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
     // Serialized worker's mutex or the libfabric DOMAIN/SAFE grant covers
     // the backend handles, and the program's non-concurrent calls order
     // the crate's own state. The last drop is `finalize`, on the init
-    // thread. MULTIPLE is not provided.
+    // thread. At MULTIPLE (libfabric, SAFE grant) concurrent threads reach
+    // only the transport's `Sync` SafeDomain stack (see `ShmemState`).
     #[allow(clippy::arc_with_non_send_sync)]
     let transport = Arc::new(transport);
     // The opt-in progress thread (#61; libfabric since #59) starts once
@@ -2244,7 +2256,8 @@ mod tests {
     /// - `ctx_destroy`'s implicit quiet runs after the mutex is released.
     ///
     /// What it does not show: that another THREAD could run while this
-    /// one waits (no MULTIPLE in this slice; slices 25/26 add that test),
+    /// one waits (this test is FUNNELED; the libfabric MULTIPLE window is
+    /// `ctx::tests::dvm::dvm_lf_multiple_private_contexts_run_concurrently`),
     /// or that the context's put was still in flight at the lock release
     /// (shared memory completes puts inline).
     #[test]

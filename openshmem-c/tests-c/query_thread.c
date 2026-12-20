@@ -9,8 +9,10 @@
  *               (#141, Serialized worker) and on libfabric (#142,
  *               FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). Absent argv[2]
  *               expects FUNNELED, the pre-slice level.
- *   multiple    init_thread(MULTIPLE) returns 0 and provides the same
- *               level as serialized (never MULTIPLE).
+ *   multiple    init_thread(MULTIPLE) returns 0 and provides argv[2]
+ *               (dvm_smoke passes it): MULTIPLE on libfabric with an
+ *               FI_THREAD_SAFE grant (#151), SERIALIZED on UCX. Absent
+ *               argv[2] expects FUNNELED.
  *   bad         init_thread(99) and a NULL provided return nonzero, do not
  *               write *provided, and do not initialize. The follow-up
  *               init_thread(SINGLE) is therefore the first init and
@@ -120,10 +122,6 @@ int main(int argc, char **argv) {
     } else if (strcmp(mode, "multiple") == 0) {
         requested = SHMEM_THREAD_MULTIPLE;
         expect = argc > 2 ? atoi(argv[2]) : SHMEM_THREAD_FUNNELED;
-        if (expect == SHMEM_THREAD_MULTIPLE) {
-            fprintf(stderr, "query_thread: multiple must not expect MULTIPLE\n");
-            return 2;
-        }
     } else {
         fprintf(stderr, "query_thread: unknown mode %s\n", mode);
         return 2;

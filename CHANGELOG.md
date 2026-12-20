@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **libfabric: `init_thread(MULTIPLE)` provides MULTIPLE on an
+  `FI_THREAD_SAFE` grant (#151, slice 26).** A MULTIPLE request hints
+  `FI_THREAD_SAFE`; when the domain grant is SAFE (`tcp;ofi_rxm` on Beast)
+  init wraps it in libfabric-rs's `SafeDomain` and builds the default
+  context and every context on its `Sync` handles (`SafeEp`, `SafeCq`,
+  `SafeCntr`, `SafeAv`), with no crate lock. The default context and the
+  shareable contexts are `Shareable` lanes (atomic counts, per-context
+  tables, and a per-epoch completion ledger, so a quiet waits for exactly
+  the operations posted before it even when another thread's later post
+  completes first); a PRIVATE context is a one-thread lane on `SafeDomain`
+  handles, entered only by its creator. Every context wait also reads the
+  default RX counter, so blocking calls on any context progress the
+  default endpoint; the progress thread reads that `Sync` counter. A
+  grant that is not SAFE (`SafeDomain::new` refuses it) keeps the raw
+  stack and provides SERIALIZED (DOMAIN) or FUNNELED, and init succeeds.
+  `shmem_init` and `init_thread(SINGLE|FUNNELED|SERIALIZED)` keep the raw
+  one-thread stack unchanged (zero-sized ledger and rounds; no lock, no
+  atomic RMW). `ThreadLevel::granted` now answers MULTIPLE only on a
+  MULTIPLE ceiling, which only the libfabric `SafeDomain` stack reports;
+  UCX still answers SERIALIZED (slice 25). Tests: libfabric unit tests
+  (SafeDomain stack data path, four threads on shareable lanes, the epoch
+  ledger, non-SAFE fallbacks incl. a real sockets DOMAIN grant), the DVM
+  tests `dvm_lf_multiple_private_contexts_run_concurrently` (thread B's
+  PRIVATE-context rounds complete while thread A is blocked in
+  `ctx_quiet` on a stalled PE) and
+  `dvm_lf_multiple_on_a_grant_that_is_not_safe_provides_a_lower_level`,
+  and `dvm_smoke.sh` rows `query_thread/multiple` (expects MULTIPLE on
+  libfabric) and `lf_thread_level/multiple` (two PRIVATE-context threads
+  per PE in C).
+
 ### Fixed
 
 - **libfabric: contexts no longer stop at 48 per PE (#176).** Every

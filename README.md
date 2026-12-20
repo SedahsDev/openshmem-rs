@@ -8,7 +8,9 @@ The Rust API is OpenSHMEM-*style*: one job-wide team and no communication
 contexts. `init` provides FUNNELED. `init_thread(SERIALIZED)` provides
 SERIALIZED when the transport's grant supports it (UCX: a Serialized worker;
 libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain) and FUNNELED
-otherwise; `MULTIPLE` is never provided (see the threading bullet in
+otherwise. `init_thread(MULTIPLE)` provides `MULTIPLE` on libfabric when the
+domain grant is `FI_THREAD_SAFE` (`tcp;ofi_rxm`; the `SafeDomain` stack, #151)
+and the SERIALIZED-or-FUNNELED answer on any other grant and on UCX (see the threading bullet in
 `docs/CONFORMANCE.md`). `query_thread` reports the level provided. It makes no
 claim of conformance to any OpenSHMEM version. The conformance claim belongs
 to the C library, and it is for OpenSHMEM **1.3**. Teams, contexts, and the

@@ -217,7 +217,11 @@ document. Each is specified in full in
   supports it — UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN`
   or `FI_THREAD_SAFE` domain (`tcp;ofi_rxm` grants SAFE) — and FUNNELED
   otherwise, without failing init. At SERIALIZED another thread may call,
-  not concurrently. MULTIPLE is not advertised. The opt-in progress
+  not concurrently. Exception (#151): on libfabric a GRANTED
+  `FI_THREAD_SAFE` domain makes `init_thread(MULTIPLE)` provide MULTIPLE,
+  on libfabric-rs's `SafeDomain` handles with no crate lock; UCX does not
+  advertise MULTIPLE yet (slice 25). This is behaviour, not a claim: the
+  MULTIPLE claim tests are slice 27. The opt-in progress
   thread is internal and does not raise the advertised level.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its
@@ -311,7 +315,8 @@ context RMA entries `rma::ctx_putmem` / `ctx_getmem_into` / `ctx_putmem_nbi`
 / `ctx_getmem_nbi` (#146), and one context AMO entry per operation,
 `rma::ctx_atomic_*` (#147). `init` provides FUNNELED;
 `init_thread` and `query_thread` follow the **Threading** bullet above
-(SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
+(SERIALIZED when the transport grants it; MULTIPLE on libfabric with an
+`FI_THREAD_SAFE` grant). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked
 separately (#32).
 
