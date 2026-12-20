@@ -18,17 +18,20 @@
 #     multiple, bad), at every np. serialized expects SERIALIZED on both
 #     transports: UCX (#141, Serialized worker) and libfabric (#142,
 #     FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). multiple expects MULTIPLE
-#     on UCX when the loaded libucp is --enable-mt (#150), else SERIALIZED
-#     (OSH_EXPECT_MULTIPLE=0|1 overrides the ucx_info probe). CI only links
-#     tests-c; this is the DVM run.
+#     on UCX when the loaded libucp is --enable-mt (#150), else SERIALIZED,
+#     and on libfabric when the provider is tcp;ofi_rxm (#151, an
+#     FI_THREAD_SAFE grant: the SafeDomain stack), else SERIALIZED
+#     (OSH_EXPECT_MULTIPLE=0|1 overrides the probe on either transport).
+#     CI only links tests-c; this is the DVM run.
 #   * tests-c/init_serialized.c (#141, #142), every build: init_thread
 #     (SERIALIZED) provides SERIALIZED, and a second thread's put + quiet +
 #     get complete and deliver while the first is outside the library.
 #   * tests-c/init_multiple.c (#150), every build: init_thread(MULTIPLE)
 #     provides the level above; at MULTIPLE, two threads per PE at once on
 #     PRIVATE contexts, the default context and a shareable context.
-#   * tests-c/lf_thread_level.c (#142), libfabric build only: the level rows
-#     plus the grant debug line (tcp;ofi_rxm took the SAFE path).
+#   * tests-c/lf_thread_level.c (#142, #151), libfabric build only: the
+#     level rows plus the grant debug line (tcp;ofi_rxm took the SAFE path);
+#     multiple runs two PRIVATE-context threads per PE at once.
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
 #   * tests-c/atomic_ns.c (#133) at every np: every non-ctx 1.4 AMO name
 #     this slice exports, one OK line per PE.
@@ -107,7 +110,8 @@ done
 # init_thread(SINGLE), so a secret FUNNELED init fails inside the binary
 # (rc != 0), not only in this grep. Both transports provide SERIALIZED for
 # serialized (one provided-level path, Transport::provided_thread_level);
-# multiple is MULTIPLE or SERIALIZED as probed below.
+# multiple is MULTIPLE or SERIALIZED as probed below (UCX: the loaded
+# libucp's ENABLE_MT, #150; libfabric: the provider, #151).
 # The linked library is still detected: the libfabric-only rows below need it.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
     "$here/tests-c/query_thread.c"; then
@@ -120,19 +124,30 @@ if [ -n "$osh_lib" ] && ldd "$osh_lib" | grep -q 'libfabric\.so'; then
     osh_lf=1
 fi
 ser_expect=2
-# init_thread(MULTIPLE) (#150): MULTIPLE on UCX exactly when the libucp
-# this run loads was built --enable-mt (its ucx_info -b says ENABLE_MT 1:
-# UCX then grants ThreadMode::Multi); SERIALIZED on a non-MT UCX and on
-# libfabric (#151 not landed). OSH_EXPECT_MULTIPLE=0|1 overrides the probe.
-mul_expect=2
-mul_why="libfabric build"
-if [ "$osh_lf" -eq 0 ]; then
+# init_thread(MULTIPLE):
+# - UCX (#150): MULTIPLE exactly when the libucp this run loads was built
+#   --enable-mt (its ucx_info -b says ENABLE_MT 1: UCX then grants
+#   ThreadMode::Multi); SERIALIZED on a non-MT UCX.
+# - libfabric (#151): MULTIPLE on tcp;ofi_rxm (FI_PROVIDER unset defaults
+#   to it), which grants FI_THREAD_SAFE: the SafeDomain stack; SERIALIZED
+#   expected on any other provider.
+# OSH_EXPECT_MULTIPLE=0|1 overrides the probe on either transport.
+mul_expect=$ser_expect
+if [ -n "${OSH_EXPECT_MULTIPLE:-}" ]; then
+    [ "$OSH_EXPECT_MULTIPLE" = 1 ] && mul_expect=3
+    mul_why="OSH_EXPECT_MULTIPLE=$OSH_EXPECT_MULTIPLE"
+elif [ "$osh_lf" -eq 1 ]; then
+    fi_prov=${FI_PROVIDER:-tcp;ofi_rxm}
+    if [ "$fi_prov" = "tcp;ofi_rxm" ]; then
+        mul_expect=3
+        mul_why="libfabric build, provider $fi_prov (FI_THREAD_SAFE grant)"
+    else
+        mul_why="libfabric build, provider $fi_prov (not tcp;ofi_rxm; set OSH_EXPECT_MULTIPLE=1 if it grants FI_THREAD_SAFE)"
+    fi
+else
     ucp_lib=$(ldd "$osh_lib" | sed -n 's/.*libucp\.so[^ ]* => \([^ ]*\).*/\1/p' | head -1)
     ucx_info_bin="$(dirname "$ucp_lib")/../bin/ucx_info"
-    if [ -n "${OSH_EXPECT_MULTIPLE:-}" ]; then
-        [ "$OSH_EXPECT_MULTIPLE" = 1 ] && mul_expect=3
-        mul_why="OSH_EXPECT_MULTIPLE=$OSH_EXPECT_MULTIPLE"
-    elif [ -x "$ucx_info_bin" ]; then
+    if [ -x "$ucx_info_bin" ]; then
         # Read the whole build config first: `ucx_info -b | grep -q` under
         # pipefail fails whenever grep exits before ucx_info finished
         # writing (SIGPIPE), which read as "not --enable-mt" at random.
@@ -235,7 +250,7 @@ done
 # test's fake grant covers that branch, and a sockets child covers the real
 # grant when that provider opens.
 if [ "$osh_lf" -eq 1 ]; then
-    if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/lf_thread_level" \
+    if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -pthread -o "$out/lf_thread_level" \
         "$here/tests-c/lf_thread_level.c"; then
         echo "BUILD FAIL lf_thread_level"
         exit 1
@@ -254,13 +269,15 @@ if [ "$osh_lf" -eq 1 ]; then
                 verdict=FAIL
                 fail=1
             fi
-            if [ "$mode" = serialized ] && [ "$grant" -eq 0 ]; then
+            if { [ "$mode" = serialized ] || [ "$mode" = multiple ]; } && [ "$grant" -eq 0 ]; then
                 verdict=FAIL
                 fail=1
             fi
             note=""
             if [ "$mode" = serialized ]; then
                 note=" grant=FI_THREAD_SAFE (tcp;ofi_rxm raised a DOMAIN request; sockets unit test covers a real DOMAIN grant)"
+            elif [ "$mode" = multiple ]; then
+                note=" grant=FI_THREAD_SAFE, MULTIPLE: two PRIVATE-context threads per PE (#151)"
             fi
             printf '%-4s np%-2s %-24s rc=%-3s lines=%s safe=%s%s  (%s)\n' \
                 "$verdict" "$np" "$name" "$rc" "$got" "$grant" "$note" "$log"

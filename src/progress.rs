@@ -184,6 +184,16 @@ impl ProgressSource for libfabric_rs::ProgressHandle<'static> {
     }
 }
 
+/// The libfabric backend's source: the raw stack's `ProgressHandle`, or
+/// at MULTIPLE the `SafeDomain` stack's `Sync` RX counter. The same one
+/// `fi_cntr_read` per burst either way.
+#[cfg(feature = "libfabric")]
+impl ProgressSource for crate::transport::libfabric::FiProgress {
+    fn progress_burst(&self) {
+        self.progress();
+    }
+}
+
 /// The thread configuration read from the environment at init.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Config {

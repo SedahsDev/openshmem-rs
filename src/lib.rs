@@ -140,15 +140,22 @@
 //! worker; libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain):
 //! another thread may call while the first is outside the library, not
 //! concurrently. Otherwise it provides FUNNELED and init still succeeds.
-//! `init_thread(MULTIPLE)` provides MULTIPLE on UCX when UCX grants
-//! `ThreadMode::Multi` (a UCX built `--enable-mt`): the default context
-//! is ucx-rs `MultiWorker` (no crate mutex) and any threads may call at
-//! once. Without that grant, and on libfabric (#151), it gets the
-//! SERIALIZED-or-FUNNELED answer. A
-//! `FI_THREAD_SAFE` grant is not a reason to advertise MULTIPLE: the
-//! libfabric `Cell`/`RefCell` hot state stays, ordered by the program's
-//! serialization. The no-ctx put/get path does not load the level and
-//! does not take a lock of its own.
+//! `init_thread(MULTIPLE)` provides MULTIPLE on both transports when
+//! the transport's grant implements it without a crate mutex, and any
+//! threads may then call at once:
+//! - UCX: when UCX grants `ThreadMode::Multi` (a UCX built
+//!   `--enable-mt`), the default context is ucx-rs `MultiWorker` (#150).
+//! - libfabric: when the domain grant is `FI_THREAD_SAFE`
+//!   (`tcp;ofi_rxm`), init builds the default context and every context
+//!   on libfabric-rs's `SafeDomain` handles with `Shareable` state,
+//!   chosen at init (#151).
+//!
+//! Without that grant (a non-MT UCX, a libfabric grant that is not SAFE)
+//! a MULTIPLE request gets the SERIALIZED-or-FUNNELED answer above. A
+//! FUNNELED or SERIALIZED init keeps the one-thread stack and its
+//! `Cell`/`RefCell` hot state, ordered by the program's serialization.
+//! The no-ctx put/get path does not load the level and does not take a
+//! lock of its own.
 //!
 //! Under the Single-mode worker the contract is LOAD-BEARING: **every
 //! library interaction — posts, gets, quiet, held non-blocking request

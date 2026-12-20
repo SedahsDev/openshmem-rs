@@ -12,8 +12,9 @@
  *   multiple    init_thread(MULTIPLE) returns 0 and provides argv[2]
  *               (dvm_smoke passes it): MULTIPLE on UCX when the loaded
  *               UCX was built --enable-mt (a ThreadMode::Multi grant,
- *               #150), otherwise SERIALIZED (a non-MT UCX, and libfabric
- *               until #151). Absent argv[2] expects FUNNELED.
+ *               #150) and on libfabric with an FI_THREAD_SAFE grant
+ *               (#151), otherwise SERIALIZED (a non-MT UCX). Absent
+ *               argv[2] expects FUNNELED.
  *   bad         init_thread(99) and a NULL provided return nonzero, do not
  *               write *provided, and do not initialize. The follow-up
  *               init_thread(SINGLE) is therefore the first init and

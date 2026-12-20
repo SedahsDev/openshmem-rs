@@ -44,8 +44,10 @@
 //! another thread may call while the first is outside the library, not
 //! concurrently. `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` returns 0 and
 //! provides `SHMEM_THREAD_MULTIPLE` on UCX when UCX grants the worker
-//! `ThreadMode::Multi` (a UCX built `--enable-mt`, #150), and that same
-//! SERIALIZED-or-FUNNELED level otherwise (a non-MT UCX, and libfabric).
+//! `ThreadMode::Multi` (a UCX built `--enable-mt`, #150) and on libfabric
+//! when the domain grant is `FI_THREAD_SAFE` (the `SafeDomain` stack,
+//! #151), and that same SERIALIZED-or-FUNNELED level otherwise (a non-MT
+//! UCX, any other libfabric grant).
 //! `shmem_query_thread` reports exactly the level that was provided.
 //! The `progress-thread` feature does not raise the advertised level.
 
@@ -214,9 +216,10 @@ fn register_implicit_finalize() {
 /// it (UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
 /// `FI_THREAD_SAFE` domain) and `FUNNELED` otherwise. `MULTIPLE`
 /// provides `MULTIPLE` on UCX when UCX grants the worker
-/// `ThreadMode::Multi` (a UCX built `--enable-mt`), and the `SERIALIZED`
-/// answer otherwise (a non-MT UCX, and libfabric). The `progress-thread`
-/// feature does not raise the level. Nonzero is a real
+/// `ThreadMode::Multi` (a UCX built `--enable-mt`) and on libfabric with
+/// an `FI_THREAD_SAFE` grant (#151), and the `SERIALIZED`-or-`FUNNELED`
+/// answer otherwise (a non-MT UCX, any other libfabric grant). The
+/// `progress-thread` feature does not raise the level. Nonzero is a real
 /// init failure or a `requested`/`provided` the spec does not allow;
 /// the library is left uninitialized and `*provided` is not written.
 /// A second init is the current `AlreadyInitialized` no-op: return 0
