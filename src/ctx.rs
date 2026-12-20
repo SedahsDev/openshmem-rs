@@ -1511,7 +1511,10 @@ mod tests {
         /// - `FI_PROVIDER=sockets OPENSHMEM_RS_TEST_FI_FORCE_HINT=domain`:
         ///   sockets grants exactly `FI_THREAD_DOMAIN`, libfabric-rs's
         ///   `SafeDomain::new` refuses it (a real grant, a real refusal),
-        ///   and SERIALIZED is provided;
+        ///   and SERIALIZED is provided. A `progress-thread` build also
+        ///   needs `OPENSHMEM_RS_PROGRESS_THREAD=0` here: with the thread
+        ///   on, init refuses any grant that is not SAFE (#59, unchanged
+        ///   here; no progress handle exists for the thread);
         /// - `FI_PROVIDER='tcp;ofi_rxm' OPENSHMEM_RS_TEST_FI_FAKE_GRANT=fid`:
         ///   the level decision sees FID, the wrap is skipped, and
         ///   FUNNELED is provided.
