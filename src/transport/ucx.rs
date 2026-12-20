@@ -173,6 +173,17 @@ enum WorkerHandle {
     Multi(MultiWorker),
 }
 
+/// [`WorkerHandle::with`]'s Multi arm: `operation` on the Multi worker, no
+/// crate lock. `#[inline(never)]` keeps the closure's third copy out of
+/// the callers' bodies (see the call site).
+#[inline(never)]
+fn with_multi<F, T>(worker: &MultiWorker, operation: F) -> T
+where
+    F: FnOnce(&ucx_sys::worker::Worker) -> T,
+{
+    worker.with_worker(operation)
+}
+
 impl WorkerHandle {
     #[inline]
     fn with<F, T>(&self, operation: F) -> T
@@ -183,8 +194,11 @@ impl WorkerHandle {
             // No lock, no atomic. This is the arm `shmem_init` publishes.
             Self::Single(worker) => worker.with(operation),
             Self::Serialized(worker) => worker.with(operation),
-            // No crate lock (UCX's own lock is per call).
-            Self::Multi(worker) => worker.with_worker(operation),
+            // No crate lock (UCX's own lock is per call). Out of line, like
+            // the Serialized arm's `MtWorker::with_worker`, so the closure
+            // body is not inlined a third time into every caller: callers
+            // keep main's inlining shape on the FUNNELED path.
+            Self::Multi(worker) => with_multi(worker, operation),
         }
     }
 
