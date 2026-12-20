@@ -991,28 +991,6 @@ impl CqOps for SafeCq<'static> {
     }
 }
 
-/// A counter read (`fi_cntr_read`) on either flavor: the unit tests'
-/// TX-counter check (the MULTIPLE stack's default RX counter is read
-/// through `SafeCntr`'s own method, [`SafeCtxRounds`]).
-trait CntrOps: 'static {
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn read(&self) -> u64;
-}
-
-impl CntrOps for Cntr<'static> {
-    #[inline(always)]
-    fn read(&self) -> u64 {
-        Cntr::read(self)
-    }
-}
-
-impl CntrOps for SafeCntr<'static> {
-    #[inline(always)]
-    fn read(&self) -> u64 {
-        SafeCntr::read(self)
-    }
-}
-
 /// The endpoint data operations a lane posts. Every method keeps the
 /// unsafe CONTRACT of the libfabric-rs operation of the same name (the
 /// buffers stay valid until the completion with that context is read).
@@ -1075,12 +1053,6 @@ trait EpOps: 'static {
         mr_key: u64,
         context: *mut c_void,
     ) -> std::result::Result<(), FiError>;
-    // Read by the unit tests' bitwise validity probe only.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn fetch_atomic_valid<T: AtomicElem>(
-        &self,
-        op: FetchAtomicOp,
-    ) -> std::result::Result<usize, FiError>;
 }
 
 /// One `EpOps` impl per endpoint type: each method forwards to the
@@ -1181,14 +1153,6 @@ macro_rules! forward_ep_ops {
                     )
                 }
             }
-
-            #[inline(always)]
-            fn fetch_atomic_valid<T: AtomicElem>(
-                &self,
-                op: FetchAtomicOp,
-            ) -> std::result::Result<usize, FiError> {
-                <$ty>::fetch_atomic_valid::<T>(self, op)
-            }
         }
     };
 }
@@ -1221,7 +1185,7 @@ trait Flavor: Sized + 'static {
     type Av: 'static;
     type Ep: EpOps;
     type Cq: CqOps;
-    type Cntr: CntrOps;
+    type Cntr: 'static;
     /// Open one lane's TX/RX CQs and counters (every counter polled,
     /// [`polled_cntr_attr`]) and an enabled endpoint bound to them and
     /// to `av`, from the negotiated record `info`.
@@ -4840,9 +4804,39 @@ impl FiTransport {
         op: FetchAtomicOp,
         width: AmoWidth,
     ) -> std::result::Result<usize, FiError> {
-        match width {
-            AmoWidth::W32 => self.lane.ep.fetch_atomic_valid::<u32>(op),
-            AmoWidth::W64 => self.lane.ep.fetch_atomic_valid::<u64>(op),
+        on_stack!(self, stack => match width {
+            AmoWidth::W32 => stack.lane.ep.fetch_atomic_valid::<u32>(op),
+            AmoWidth::W64 => stack.lane.ep.fetch_atomic_valid::<u64>(op),
+        })
+    }
+
+    /// The raw default stack (unit tests that drive the FUNNELED /
+    /// SERIALIZED stack's lane directly). Panics on the `SafeDomain`
+    /// stack.
+    fn raw(&self) -> &Stack<Raw, OneThread> {
+        match &self.stack {
+            FiStack::Raw(stack) => stack,
+            FiStack::Safe(_) => panic!("the default stack is the SafeDomain one, not raw"),
+        }
+    }
+
+    /// The `SafeDomain` default stack (unit tests). Panics on the raw
+    /// stack.
+    fn safe(&self) -> &Stack<Safe, Shareable> {
+        match &self.stack {
+            FiStack::Safe(stack) => stack,
+            FiStack::Raw(_) => panic!("the default stack is the raw one, not SafeDomain"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl FiCtx {
+    /// A raw-stack context's core (unit tests). Panics on any other kind.
+    fn raw(&self) -> &CtxCore<OneThread, Raw> {
+        match &self.core {
+            CtxKind::Raw(core) => core,
+            _ => panic!("not a raw-stack context"),
         }
     }
 }
@@ -5304,8 +5298,8 @@ mod tests {
                 )
             }
             .expect("post nbi put");
-            let outstanding =
-                lb.transport.lane.posted.get() - lb.transport.lane.shared.completed.get();
+            let outstanding = lb.transport.raw().lane.posted.get()
+                - lb.transport.raw().lane.shared.completed.get();
             assert!(
                 outstanding <= crate::transport::NBI_OUTSTANDING_BOUND as u64,
                 "{outstanding} transmits outstanding after nbi put {i}"
@@ -5357,6 +5351,7 @@ mod tests {
             thread_safe: cfg!(feature = "progress-thread"),
             requested: crate::thread::ThreadLevel::Funneled,
             fake_grant: None,
+            force_hint: None,
         }
     }
 
@@ -5441,7 +5436,9 @@ mod tests {
     /// reach SERIALIZED, everything else stays FUNNELED. Composed with the
     /// shared [`crate::thread::ThreadLevel::granted`], a mutant that
     /// returns the requested level, or that treats only SAFE as
-    /// SERIALIZED, fails here. MULTIPLE is never the answer.
+    /// SERIALIZED, fails here. MULTIPLE is never the raw stack's answer:
+    /// only the `SafeDomain` stack reports a MULTIPLE ceiling
+    /// (`multiple_on_a_safe_grant_publishes_the_safe_domain_stack`).
     #[test]
     fn thread_ceiling_is_serialized_for_domain_or_safe_only() {
         use crate::thread::ThreadLevel::{Funneled, Multiple, Serialized, Single};
@@ -5488,8 +5485,9 @@ mod tests {
         assert_eq!(threading_hint(&cfg), None);
         cfg.requested = crate::thread::ThreadLevel::Serialized;
         assert_eq!(threading_hint(&cfg), Some(Threading::Domain));
+        // MULTIPLE needs the SafeDomain stack, which needs a SAFE grant.
         cfg.requested = crate::thread::ThreadLevel::Multiple;
-        assert_eq!(threading_hint(&cfg), Some(Threading::Domain));
+        assert_eq!(threading_hint(&cfg), Some(Threading::Safe));
         cfg.thread_safe = true;
         assert_eq!(threading_hint(&cfg), Some(Threading::Safe));
     }
@@ -5513,7 +5511,7 @@ mod tests {
         if !on_rxm(&lb.transport) {
             return;
         }
-        assert_eq!(lb.transport.domain.threading(), Threading::Safe);
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Safe);
         assert_eq!(lb.transport.level_grant, Threading::Safe);
         assert_eq!(
             lb.transport
@@ -5538,7 +5536,7 @@ mod tests {
         );
         if on_rxm(&lb.transport) {
             assert_eq!(
-                lb.transport.domain.threading(),
+                lb.transport.raw().domain.threading(),
                 Threading::Safe,
                 "the fake must not rewrite the opened domain"
             );
@@ -5560,22 +5558,350 @@ mod tests {
         );
     }
 
-    /// MULTIPLE is not wired. A grant that allows SERIALIZED provides
-    /// SERIALIZED, not MULTIPLE.
+    /// A MULTIPLE request on a grant that is not `FI_THREAD_SAFE` keeps
+    /// the raw stack and provides what the grant supports: SERIALIZED on
+    /// DOMAIN, FUNNELED on FID. Init succeeds and the data path still
+    /// works. (The real rxm grant is SAFE, so a mutant that ignores the
+    /// fake opens the SafeDomain stack and fails the first assert; the
+    /// real refusal by `SafeDomain::new` is the sockets child below.)
     #[test]
-    fn multiple_provides_serialized_when_the_grant_allows() {
-        let mut cfg = serialized_config(Some(Threading::Safe));
-        cfg.requested = crate::thread::ThreadLevel::Multiple;
-        let lb = loopback_with(cfg, 4096).expect("MULTIPLE must not fail init");
-        assert_eq!(
-            lb.transport.thread_ceiling,
-            crate::thread::ThreadLevel::Serialized
+    fn multiple_on_a_grant_that_is_not_safe_keeps_the_raw_stack() {
+        use crate::thread::ThreadLevel::{Funneled, Multiple, Serialized};
+        for (fake, expect) in [(Threading::Domain, Serialized), (Threading::Fid, Funneled)] {
+            let mut cfg = serialized_config(Some(fake));
+            cfg.requested = Multiple;
+            let lb = loopback_with(cfg, 4096).expect("MULTIPLE must not fail init");
+            assert!(!lb.transport.uses_safe_domain(), "{fake:?}: raw stack");
+            assert_eq!(lb.transport.level_grant, fake);
+            let provided = lb.transport.provided_thread_level(Multiple);
+            assert_eq!(provided, expect, "{fake:?}");
+            assert_ne!(provided, Multiple, "{fake:?}");
+            lb.transport
+                .put_blocking(&lb.peer, &[0x7E; 8], SymAddr::heap(0))
+                .expect("put");
+            lb.transport.quiet(&[&lb.peer]).expect("quiet");
+            assert_eq!(heap_u64(&lb, 0), u64::from_ne_bytes([0x7E; 8]));
+        }
+    }
+
+    /// Acceptance (#151, unit half): `init_thread(MULTIPLE)` on a GRANTED
+    /// `FI_THREAD_SAFE` (Beast's `tcp;ofi_rxm`) opens the `SafeDomain`
+    /// stack: the ceiling and the provided level are MULTIPLE, the
+    /// default lane runs every data operation (blocking, nb, nbi, AMOs,
+    /// quiet, the worker's progress), a PRIVATE context is a one-thread
+    /// lane on `SafeDomain` handles and a shareable (`Serialized`) one is
+    /// a `Shareable` lane. On main the provided level is SERIALIZED
+    /// (`multiple_provides_serialized_when_the_grant_allows`, deleted
+    /// here).
+    #[test]
+    fn multiple_on_a_safe_grant_publishes_the_safe_domain_stack() {
+        use crate::thread::ThreadLevel::Multiple;
+        use crate::transport::PutOpHandle;
+        let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+        cfg.requested = Multiple;
+        let lb = loopback_with(cfg, 64 * 1024).expect("MULTIPLE init");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        let t = &lb.transport;
+        assert!(
+            t.uses_safe_domain(),
+            "a SAFE grant opens the SafeDomain stack"
         );
-        let provided = lb
-            .transport
-            .provided_thread_level(crate::thread::ThreadLevel::Multiple);
-        assert_eq!(provided, crate::thread::ThreadLevel::Serialized);
-        assert_ne!(provided, crate::thread::ThreadLevel::Multiple);
+        assert_eq!(t.safe().domain.threading(), Threading::Safe);
+        assert_eq!(t.thread_ceiling, Multiple);
+        assert_eq!(t.provided_thread_level(Multiple), Multiple);
+
+        t.put_blocking(&lb.peer, &[0x11; 8], SymAddr::heap(0))
+            .expect("put");
+        let mut back = [0_u8; 8];
+        t.get_blocking(&lb.peer, &mut back, SymAddr::heap(0))
+            .expect("get");
+        assert_eq!(back, [0x11; 8]);
+        t.amo_post(
+            &lb.peer,
+            AmoPostOp::Add,
+            AmoWidth::W64,
+            5,
+            SymAddr::heap(64),
+        )
+        .expect("posted add");
+        t.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(heap_u64(&lb, 64), 5);
+        t.amo(&lb.peer, AmoOp::Add, AmoWidth::W32, 2, SymAddr::heap(96))
+            .expect("strict add");
+        assert_eq!(
+            t.amo_fetch(
+                &lb.peer,
+                FetchAmoOp::Add,
+                AmoWidth::W64,
+                1,
+                SymAddr::heap(64)
+            )
+            .expect("fetch add"),
+            5
+        );
+        assert_eq!(
+            t.amo_cswap(&lb.peer, AmoWidth::W64, 6, 9, SymAddr::heap(64))
+                .expect("cswap"),
+            6
+        );
+        let word = 0xC0FF_EE00_u64;
+        // SAFETY: `word` lives, unmodified, past the quiet below.
+        unsafe {
+            t.put_nbi(
+                &lb.peer,
+                std::ptr::from_ref(&word).cast(),
+                8,
+                SymAddr::heap(192),
+            )
+        }
+        .expect("nbi put");
+        t.fence().expect("fence");
+        t.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(heap_u64(&lb, 64), 9);
+        assert_eq!(heap_u64(&lb, 192), word);
+        let mut put = t
+            .put_nb(&lb.peer, vec![0x22; 16], SymAddr::heap(128))
+            .expect("nb put");
+        while !put.poll().expect("poll put") {}
+        let mut get = t.get_nb(&lb.peer, 16, SymAddr::heap(128)).expect("nb get");
+        let fetched = loop {
+            if let Some(bytes) = get.poll().expect("poll get") {
+                break bytes;
+            }
+        };
+        assert_eq!(fetched, vec![0x22; 16]);
+        t.with_worker(|worker| worker.progress());
+
+        let private = t
+            .ctx_create(CtxThreading::Single, self_directory(&lb))
+            .expect("PRIVATE context");
+        assert_eq!(private.kind(), "safe-single");
+        let shared = t
+            .ctx_create(CtxThreading::Serialized, self_directory(&lb))
+            .expect("shareable context");
+        assert_eq!(shared.kind(), "safe-shared");
+        for (ctx, at) in [(&private, 256), (&shared, 320)] {
+            t.ctx_put_blocking(ctx, 0, &(at as u64).to_ne_bytes(), SymAddr::heap(at))
+                .expect("ctx put");
+            t.ctx_amo_post(
+                ctx,
+                0,
+                AmoPostOp::Add,
+                AmoWidth::W64,
+                3,
+                SymAddr::heap(at + 8),
+            )
+            .expect("ctx posted add");
+            t.ctx_quiet(ctx).expect("ctx quiet");
+            assert_eq!(heap_u64(&lb, at), at as u64);
+            assert_eq!(
+                t.ctx_amo_fetch(
+                    ctx,
+                    0,
+                    FetchAmoOp::Add,
+                    AmoWidth::W64,
+                    0,
+                    SymAddr::heap(at + 8)
+                )
+                .expect("ctx fetch"),
+                3
+            );
+            assert_eq!(ctx.connected_peers(), 1);
+        }
+        t.ctx_destroy(private).expect("destroy PRIVATE");
+        t.ctx_destroy(shared).expect("destroy shareable");
+    }
+
+    /// The `SafeDomain` stack's shareable lanes under real concurrency:
+    /// four threads at once post blocking puts, posted AMOs and quiets on
+    /// the default lane, and strict AMOs, nbi puts and quiets on one
+    /// shareable context, with no crate lock around any of it (the lanes
+    /// are `Sync`; pinned at compile time). Every count and every word
+    /// lands, and every ledger drains. A thread's quiet waits only for
+    /// what was posted before it (the epoch ledger), so the other threads'
+    /// continuous posting cannot starve it.
+    #[test]
+    fn safe_domain_lanes_take_concurrent_threads() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 200;
+        let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+        cfg.requested = crate::thread::ThreadLevel::Multiple;
+        let lb = loopback_with(cfg, 64 * 1024).expect("MULTIPLE init");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        let t = &lb.transport;
+        let stack = t.safe();
+        let shared = t
+            .ctx_create(CtxThreading::Serialized, self_directory(&lb))
+            .expect("shareable context");
+        let CtxKind::Shared(core) = &shared.core else {
+            panic!("a shareable context at MULTIPLE is a Shareable lane");
+        };
+        let rounds = stack.ctx_rounds();
+        let peer = lb.peer;
+        let ctx_peer = core.peer(0).expect("first touch");
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let rounds = &rounds;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let word = (thread as u64) << 32 | round as u64;
+                        stack
+                            .lane
+                            .put_blocking(
+                                &OwnRounds,
+                                &peer,
+                                &word.to_ne_bytes(),
+                                SymAddr::heap(8 * thread),
+                            )
+                            .expect("default put");
+                        stack
+                            .lane
+                            .amo_post(
+                                &OwnRounds,
+                                &peer,
+                                AmoPostOp::Add,
+                                AmoWidth::W64,
+                                1,
+                                SymAddr::heap(1024),
+                            )
+                            .expect("default posted add");
+                        core.lane
+                            .amo(
+                                rounds,
+                                &ctx_peer,
+                                AmoOp::Add,
+                                AmoWidth::W64,
+                                1,
+                                SymAddr::heap(2048),
+                            )
+                            .expect("context add");
+                        // SAFETY: `word` lives, unmodified, past the
+                        // context quiet right after.
+                        unsafe {
+                            core.lane.put_nbi(
+                                rounds,
+                                &ctx_peer,
+                                std::ptr::from_ref(&word).cast(),
+                                8,
+                                SymAddr::heap(4096 + 8 * thread),
+                            )
+                        }
+                        .expect("context nbi put");
+                        core.lane.complete_remote(rounds).expect("context quiet");
+                        stack
+                            .lane
+                            .complete_remote(&OwnRounds)
+                            .expect("default quiet");
+                    }
+                });
+            }
+        });
+        let total = (THREADS * ROUNDS) as u64;
+        assert_eq!(heap_u64(&lb, 1024), total, "every default posted add");
+        assert_eq!(heap_u64(&lb, 2048), total, "every context add");
+        for thread in 0..THREADS {
+            let last = (thread as u64) << 32 | (ROUNDS - 1) as u64;
+            assert_eq!(heap_u64(&lb, 8 * thread), last, "default slot {thread}");
+            assert_eq!(
+                heap_u64(&lb, 4096 + 8 * thread),
+                last,
+                "context slot {thread}"
+            );
+        }
+        assert_eq!(stack.lane.outstanding(), 0);
+        assert_eq!(core.lane.outstanding(), 0);
+        t.ctx_destroy(shared).expect("destroy");
+    }
+
+    /// The shareable completion ledger is per epoch, not a count: with
+    /// two threads on one lane the provider may complete a later post
+    /// first, and "the drain saw as many completions as were posted when
+    /// I started" then holds while an earlier post is still in flight.
+    /// Here `a` and `b` are posted, a quiet marks, `c` is posted after
+    /// the mark, and `c` and `b` complete first: the count comparison
+    /// ([`NoEpochs`], the one-thread ledger) says done; the epoch ledger
+    /// waits for `a`. A refused post leaves its epoch drainable.
+    #[test]
+    fn epoch_ledger_is_not_fooled_by_a_later_post_completing_first() {
+        let book = EpochBook::new();
+        let a = book.detached();
+        let b = book.correlated();
+        let mark = book.mark(2);
+        let c = book.detached();
+        // SAFETY: each context is this ledger's and completes once.
+        unsafe {
+            assert!(!book.completed(c), "a detached op is not claimed");
+            assert!(book.completed(b), "a correlated op goes to the inbox");
+        }
+        assert!(
+            NoEpochs.reached(NoEpochs.mark(2), 2),
+            "the count comparison would return here"
+        );
+        assert!(
+            !book.reached(mark, 2),
+            "`a`, posted before the mark, is in flight"
+        );
+        // SAFETY: as above.
+        unsafe { book.completed(a) };
+        assert!(book.reached(mark, 3));
+        let later = book.mark(3);
+        assert!(book.reached(later, 3), "`c`'s epoch drained too");
+        // SAFETY: `b` was claimed above; released once.
+        unsafe { EpochBook::release(b) };
+
+        let d = book.correlated();
+        let mark = book.mark(0);
+        assert!(!book.reached(mark, 0), "`d` counts until it is refused");
+        // SAFETY: `d` is this ledger's; its post was never queued.
+        unsafe { book.refused(d) };
+        assert!(book.reached(mark, 0));
+        // SAFETY: a refused correlated context stays with its caller.
+        unsafe { EpochBook::release(d) };
+    }
+
+    /// FUNNELED (and SINGLE, SERIALIZED) never pay for MULTIPLE: on the
+    /// same SAFE grant they publish the raw stack and its one-thread lane,
+    /// whose ledger half and default rounds are zero-sized (the code the
+    /// no-ctx path ran before slice 26: no lock, no atomic, no epoch).
+    #[test]
+    fn funneled_publishes_the_raw_one_thread_stack() {
+        use crate::thread::ThreadLevel::{Funneled, Serialized, Single};
+        for level in [Single, Funneled, Serialized] {
+            let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+            cfg.requested = level;
+            let lb = loopback_with(cfg, 4096).expect("loopback");
+            assert!(!lb.transport.uses_safe_domain(), "{level:?}: raw stack");
+            let _: &Stack<Raw, OneThread> = lb.transport.raw();
+            assert_ne!(
+                lb.transport.thread_ceiling,
+                crate::thread::ThreadLevel::Multiple,
+                "{level:?}"
+            );
+        }
+        assert_eq!(std::mem::size_of::<NoEpochs>(), 0);
+        assert_eq!(std::mem::size_of::<OwnRounds>(), 0);
+    }
+
+    /// The one-thread lanes and every context type are not `Sync` (the
+    /// shareable ones are pinned `Sync` at compile time next to their
+    /// definitions): safe code cannot share a PRIVATE context's lane.
+    #[test]
+    fn one_thread_lanes_are_not_sync() {
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        struct IsSync;
+        impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
+        <Lane<OneThread, Raw> as AmbiguousIfSync<_>>::check();
+        <Lane<OneThread, Safe> as AmbiguousIfSync<_>>::check();
+        <CtxCore<OneThread, Safe> as AmbiguousIfSync<_>>::check();
+        <FiCtx as AmbiguousIfSync<_>>::check();
+        <FiTransport as AmbiguousIfSync<_>>::check();
     }
 
     /// sockets grants FI_THREAD_DOMAIN for a DOMAIN hint (probed 1.22.0).
@@ -5602,7 +5928,10 @@ mod tests {
         assert!(
             out.status.success()
                 && stdout.contains("sockets-domain: grant=Domain provided=SERIALIZED")
-                && stdout.contains("sockets-domain: trait new_with_thread_level grant="),
+                && stdout.contains("sockets-domain: trait new_with_thread_level grant=")
+                && stdout.contains(
+                    "sockets-domain: multiple grant=Domain stack=raw provided=SERIALIZED"
+                ),
             "sockets DOMAIN child failed or did not run:\n{stdout}\n{stderr}"
         );
     }
@@ -5621,7 +5950,7 @@ mod tests {
         );
         let lb = loopback_with(serialized_config(None), 4096)
             .expect("sockets must open under a DOMAIN hint");
-        assert_eq!(lb.transport.domain.threading(), Threading::Domain);
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Domain);
         assert_eq!(lb.transport.level_grant, Threading::Domain);
         assert_eq!(
             lb.transport
@@ -5648,14 +5977,14 @@ mod tests {
             crate::thread::ThreadLevel::Serialized,
         )
         .expect("trait constructor at SERIALIZED");
-        assert_eq!(via_trait.domain.threading(), expect_trait_grant);
+        assert_eq!(via_trait.raw().domain.threading(), expect_trait_grant);
         assert_eq!(
             via_trait.provided_thread_level(crate::thread::ThreadLevel::Serialized),
             crate::thread::ThreadLevel::Serialized
         );
         let unhinted = <FiTransport as Transport>::new(1).expect("FUNNELED constructor");
         assert_ne!(
-            unhinted.domain.threading(),
+            unhinted.raw().domain.threading(),
             Threading::Domain,
             "sockets unhinted must not already be DOMAIN, or the trait check above has no teeth"
         );
@@ -5665,9 +5994,29 @@ mod tests {
         );
         println!(
             "sockets-domain: trait new_with_thread_level grant={:?}, new grant={:?}",
-            via_trait.domain.threading(),
-            unhinted.domain.threading()
+            via_trait.raw().domain.threading(),
+            unhinted.raw().domain.threading()
         );
+        // MULTIPLE through a grant libfabric-rs's `SafeDomain::new` really
+        // refuses: the hint is forced to DOMAIN (sockets grants exactly
+        // that), the domain is DOMAIN, the wrap hands it back, and init
+        // keeps the raw stack and provides SERIALIZED. No fake grant.
+        let mut multiple = serialized_config(None);
+        multiple.requested = crate::thread::ThreadLevel::Multiple;
+        multiple.force_hint = Some(Threading::Domain);
+        let lb = loopback_with(multiple, 4096).expect("MULTIPLE on a real DOMAIN grant");
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Domain);
+        assert!(!lb.transport.uses_safe_domain());
+        assert_eq!(
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Multiple),
+            crate::thread::ThreadLevel::Serialized
+        );
+        lb.transport
+            .put_blocking(&lb.peer, &[0x3D; 8], SymAddr::heap(0))
+            .expect("put after the refused wrap");
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        println!("sockets-domain: multiple grant=Domain stack=raw provided=SERIALIZED");
     }
 
     /// FUNNELED keeps today's grant and does not upgrade when the
@@ -5679,7 +6028,7 @@ mod tests {
         if !on_rxm(&lb.transport) {
             return;
         }
-        assert_eq!(lb.transport.domain.threading(), Threading::Safe);
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Safe);
         // The ceiling allows SERIALIZED, and FUNNELED is still FUNNELED.
         assert_eq!(
             lb.transport.thread_ceiling,
@@ -5823,7 +6172,7 @@ mod tests {
             return;
         }
         assert_eq!(dc.quiet_mode(), QuietMode::DeliveryComplete);
-        assert_eq!(dc.domain.data_progress(), Progress::Manual);
+        assert_eq!(dc.raw().domain.data_progress(), Progress::Manual);
         assert!(!dc.auto_progress_verified());
         let fence =
             FiTransport::with_config(1, config(DataProgress::Manual, QuietRequest::ReadFence))
@@ -5841,8 +6190,12 @@ mod tests {
         let lb = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
             .expect("loopback");
         let t = &lb.transport;
-        let before = t.lane.posted.get();
-        assert_eq!(t.lane.tx_cntr.read(), before, "only counted posts so far");
+        let before = t.raw().lane.posted.get();
+        assert_eq!(
+            t.raw().lane.tx_cntr.read(),
+            before,
+            "only counted posts so far"
+        );
         t.put_blocking(&lb.peer, &[7; 64], SymAddr::heap(0))
             .expect("put");
         let mut buf = [0_u8; 64];
@@ -5882,10 +6235,10 @@ mod tests {
         }
         .expect("nbi");
         t.quiet(&[&lb.peer]).expect("quiet");
-        let posted = t.lane.posted.get();
+        let posted = t.raw().lane.posted.get();
         assert_eq!(posted - before, 9, "nine operations posted");
         assert_eq!(
-            t.lane.tx_cntr.read(),
+            t.raw().lane.tx_cntr.read(),
             posted,
             "the TX counter must count every RMA and AMO the endpoint initiated"
         );
@@ -5921,26 +6274,30 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("posted amo");
-        assert_eq!(t.lane.dirty_list(), vec![index as u32]);
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
-        let before = t.lane.posted.get();
+        assert_eq!(t.raw().lane.dirty_list(), vec![index as u32]);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
+        let before = t.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("quiet");
         assert_eq!(
-            t.lane.posted.get() - before,
+            t.raw().lane.posted.get() - before,
             2,
             "one RMA read and one atomic read"
         );
-        assert!(t.lane.dirty_list().is_empty());
-        assert_eq!(t.lane.dirty_bits(index), 0);
+        assert!(t.raw().lane.dirty_list().is_empty());
+        assert_eq!(t.raw().lane.dirty_bits(index), 0);
         let base = lb.heap.local_base() as usize;
         // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
         unsafe {
             assert_eq!(std::ptr::read_volatile((base + 128) as *const u8), 0xA5);
             assert_eq!(std::ptr::read_volatile((base + 256) as *const u64), 3);
         }
-        let before = t.lane.posted.get();
+        let before = t.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("clean quiet");
-        assert_eq!(t.lane.posted.get(), before, "nothing dirty, nothing fenced");
+        assert_eq!(
+            t.raw().lane.posted.get(),
+            before,
+            "nothing dirty, nothing fenced"
+        );
         // A get or a fetching AMO needs no fence.
         let mut buf = [0_u8; 8];
         t.get_blocking(&lb.peer, &mut buf, SymAddr::heap(0))
@@ -5953,13 +6310,17 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("fetch");
-        assert!(t.lane.dirty_list().is_empty());
+        assert!(t.raw().lane.dirty_list().is_empty());
         // fence = the full quiet here.
         t.put_blocking(&lb.peer, &[1; 8], SymAddr::heap(512))
             .expect("put");
-        let before = t.lane.posted.get();
+        let before = t.raw().lane.posted.get();
         t.fence().expect("fence");
-        assert_eq!(t.lane.posted.get() - before, 1, "fence posts the RMA read");
+        assert_eq!(
+            t.raw().lane.posted.get() - before,
+            1,
+            "fence posts the RMA read"
+        );
 
         // Delivery complete marks nothing.
         let dc = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
@@ -5967,7 +6328,7 @@ mod tests {
         dc.transport
             .put_blocking(&dc.peer, &[1; 8], SymAddr::heap(0))
             .expect("put");
-        assert!(dc.transport.lane.dirty_list().is_empty());
+        assert!(dc.transport.raw().lane.dirty_list().is_empty());
     }
 
     /// A read fence whose drain-count wait fails must leave its peers
@@ -6003,35 +6364,38 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("posted amo");
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
 
-        t.lane.fail_next_fence_wait.set(true);
-        let before = t.lane.posted.get();
+        t.raw().lane.fail_next_fence_wait.set(true);
+        let before = t.raw().lane.posted.get();
         let failed = t.quiet(&[&lb.peer]);
-        assert!(!t.lane.fail_next_fence_wait.get(), "the fence wait ran");
+        assert!(
+            !t.raw().lane.fail_next_fence_wait.get(),
+            "the fence wait ran"
+        );
         assert!(failed.is_err(), "the injected fence-wait error surfaces");
         assert_eq!(
-            t.lane.posted.get() - before,
+            t.raw().lane.posted.get() - before,
             2,
             "both fence reads were posted"
         );
         assert_eq!(
-            t.lane.dirty_list(),
+            t.raw().lane.dirty_list(),
             vec![index as u32],
             "a failed fence wait must re-mark the peer"
         );
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
 
         // The retry re-fences.
-        let before = t.lane.posted.get();
+        let before = t.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("retried quiet");
         assert_eq!(
-            t.lane.posted.get() - before,
+            t.raw().lane.posted.get() - before,
             2,
             "the retried quiet must post the RMA read and the atomic read again"
         );
-        assert!(t.lane.dirty_list().is_empty());
-        assert_eq!(t.lane.dirty_bits(index), 0);
+        assert!(t.raw().lane.dirty_list().is_empty());
+        assert_eq!(t.raw().lane.dirty_bits(index), 0);
         let base = lb.heap.local_base() as usize;
         // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
         unsafe {
@@ -6063,9 +6427,12 @@ mod tests {
         assert!(t.close_peers(Vec::new()).is_empty(), "nothing to complete");
         t.put_blocking(&lb.peer, &[0x5A; 16], SymAddr::heap(128))
             .expect("put");
-        t.lane.fail_next_fence_wait.set(true);
+        t.raw().lane.fail_next_fence_wait.set(true);
         let failures = t.close_peers(Vec::new());
-        assert!(!t.lane.fail_next_fence_wait.get(), "the fence wait ran");
+        assert!(
+            !t.raw().lane.fail_next_fence_wait.get(),
+            "the fence wait ran"
+        );
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             matches!(failures[0].error, Error::Internal(_)),
@@ -6109,7 +6476,7 @@ mod tests {
         if !on_rxm(&lb.transport) {
             return;
         }
-        assert_eq!(lb.transport.domain.data_progress(), Progress::Auto);
+        assert_eq!(lb.transport.raw().domain.data_progress(), Progress::Auto);
         assert!(lb.transport.auto_progress_verified());
         // SAFETY: the heap's first word; the self-test restored it to 0.
         let word = unsafe { std::ptr::read_volatile(lb.heap.local_base() as *const u64) };
@@ -6459,13 +6826,13 @@ mod tests {
             .ctx_create(CtxThreading::Single, self_directory(&lb))
             .expect("ctx_create");
         assert_eq!(ctx.connected_peers(), 0, "no peer is touched at create");
-        let default_before = t.lane.posted.get();
+        let default_before = t.raw().lane.posted.get();
 
         t.ctx_put_blocking(&ctx, 0, &7_u64.to_ne_bytes(), SymAddr::heap(0))
             .expect("ctx put");
         assert_eq!(ctx.connected_peers(), 1);
         assert_eq!(
-            ctx.peers[0].get().expect("resolved").fi_addr,
+            ctx.raw().peers[0].get().expect("resolved").fi_addr,
             lb.peer.fi_addr,
             "the context reuses the init-time AV entry"
         );
@@ -6532,15 +6899,15 @@ mod tests {
         t.ctx_fence(&ctx).expect("ctx fence");
         assert_eq!(heap_u64(&lb, 128), 99);
 
-        let posted = ctx.lane.posted.get();
+        let posted = ctx.raw().lane.posted.get();
         assert!(posted >= 8, "eight data operations posted on the context");
         assert_eq!(
-            ctx.lane.tx_cntr.read(),
+            ctx.raw().lane.tx_cntr.read(),
             posted,
             "the context's TX counter counts every RMA and AMO it initiated"
         );
         assert_eq!(
-            t.lane.posted.get(),
+            t.raw().lane.posted.get(),
             default_before,
             "no context operation is posted on, or waited for on, the default lane"
         );
@@ -6682,11 +7049,11 @@ mod tests {
                 "{what}: fi_cntr_wait must be refused (FI_WAIT_NONE counter)"
             );
         };
-        refuses_wait(&t.lane.tx_cntr, "default TX counter");
-        refuses_wait(t.rx_cntr, "default RX counter");
+        refuses_wait(&t.raw().lane.tx_cntr, "default TX counter");
+        refuses_wait(t.raw().rx_cntr, "default RX counter");
         for ctx in &contexts {
-            refuses_wait(&ctx.lane.tx_cntr, "context TX counter");
-            refuses_wait(&ctx.rx_cntr, "context RX counter");
+            refuses_wait(&ctx.raw().lane.tx_cntr, "context TX counter");
+            refuses_wait(&ctx.raw().rx_cntr, "context RX counter");
         }
 
         for ctx in contexts {
@@ -6717,7 +7084,7 @@ mod tests {
         )
         .expect("loopback");
         let t = &lb.transport;
-        assert_eq!(t.lane.quiet, QuietMode::ReadFence);
+        assert_eq!(t.raw().lane.quiet, QuietMode::ReadFence);
         let a = t
             .ctx_create(CtxThreading::Single, self_directory(&lb))
             .expect("A");
@@ -6725,7 +7092,7 @@ mod tests {
             .ctx_create(CtxThreading::Serialized, self_directory(&lb))
             .expect("B");
         assert_eq!(
-            a.lane.quiet,
+            a.raw().lane.quiet,
             QuietMode::ReadFence,
             "the mode is per endpoint, unchanged"
         );
@@ -6733,18 +7100,26 @@ mod tests {
         // Post on B: only B's peer is dirty.
         t.ctx_put_blocking(&b, 0, &[0xB; 8], SymAddr::heap(0))
             .expect("put on B");
-        assert_eq!(b.lane.dirty_list(), vec![0]);
-        assert_eq!(b.lane.dirty_bits(0), DIRTY_RMA);
-        assert!(a.lane.dirty_list().is_empty());
-        assert!(t.lane.dirty_list().is_empty());
+        assert_eq!(b.raw().lane.dirty_list(), vec![0]);
+        assert_eq!(b.raw().lane.dirty_bits(0), DIRTY_RMA);
+        assert!(a.raw().lane.dirty_list().is_empty());
+        assert!(t.raw().lane.dirty_list().is_empty());
 
         // Quiet A (A clean): no fence read anywhere; B still dirty.
-        let (a_before, b_before) = (a.lane.posted.get(), b.lane.posted.get());
+        let (a_before, b_before) = (a.raw().lane.posted.get(), b.raw().lane.posted.get());
         t.ctx_quiet(&a).expect("quiet A");
-        assert_eq!(a.lane.posted.get(), a_before, "A had nothing to fence");
-        assert_eq!(b.lane.posted.get(), b_before, "quiet A posted nothing on B");
-        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
-        assert_eq!(b.lane.dirty_bits(0), DIRTY_RMA);
+        assert_eq!(
+            a.raw().lane.posted.get(),
+            a_before,
+            "A had nothing to fence"
+        );
+        assert_eq!(
+            b.raw().lane.posted.get(),
+            b_before,
+            "quiet A posted nothing on B"
+        );
+        assert_eq!(b.raw().lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert_eq!(b.raw().lane.dirty_bits(0), DIRTY_RMA);
 
         // Dirty A and the default too; quiet A fences A's peer only.
         t.ctx_amo_post(&a, 0, AmoPostOp::Add, AmoWidth::W64, 1, SymAddr::heap(64))
@@ -6752,44 +7127,52 @@ mod tests {
         t.put_blocking(&lb.peer, &[0xD; 8], SymAddr::heap(128))
             .expect("default put");
         let index = lb.peer.index as usize;
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA);
         let (a_before, b_before, d_before) = (
-            a.lane.posted.get(),
-            b.lane.posted.get(),
-            t.lane.posted.get(),
+            a.raw().lane.posted.get(),
+            b.raw().lane.posted.get(),
+            t.raw().lane.posted.get(),
         );
         t.ctx_quiet(&a).expect("quiet A");
         assert_eq!(
-            a.lane.posted.get() - a_before,
+            a.raw().lane.posted.get() - a_before,
             1,
             "A's one atomic fence read"
         );
-        assert!(a.lane.dirty_list().is_empty());
-        assert_eq!(b.lane.posted.get(), b_before);
-        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert!(a.raw().lane.dirty_list().is_empty());
+        assert_eq!(b.raw().lane.posted.get(), b_before);
+        assert_eq!(b.raw().lane.dirty_list(), vec![0], "B's peer still dirty");
         assert_eq!(
-            t.lane.posted.get(),
+            t.raw().lane.posted.get(),
             d_before,
             "no fence on the default lane"
         );
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA, "default still dirty");
+        assert_eq!(
+            t.raw().lane.dirty_bits(index),
+            DIRTY_RMA,
+            "default still dirty"
+        );
 
         // The default quiet fences the default's peer only.
-        let b_before = b.lane.posted.get();
+        let b_before = b.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("default quiet");
         assert_eq!(
-            t.lane.posted.get() - d_before,
+            t.raw().lane.posted.get() - d_before,
             1,
             "the default's RMA fence read"
         );
-        assert!(t.lane.dirty_list().is_empty());
-        assert_eq!(b.lane.posted.get(), b_before);
-        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert!(t.raw().lane.dirty_list().is_empty());
+        assert_eq!(b.raw().lane.posted.get(), b_before);
+        assert_eq!(b.raw().lane.dirty_list(), vec![0], "B's peer still dirty");
 
         // B's own fence (ctx_fence = completion) cleans B.
         t.ctx_fence(&b).expect("fence B");
-        assert_eq!(b.lane.posted.get() - b_before, 1, "B's RMA fence read");
-        assert!(b.lane.dirty_list().is_empty());
+        assert_eq!(
+            b.raw().lane.posted.get() - b_before,
+            1,
+            "B's RMA fence read"
+        );
+        assert!(b.raw().lane.dirty_list().is_empty());
         assert_eq!(heap_u64(&lb, 0), u64::from_ne_bytes([0xB; 8]));
         assert_eq!(heap_u64(&lb, 64), 1);
         t.ctx_destroy(a).expect("destroy A");
@@ -6819,7 +7202,7 @@ mod tests {
                 .ctx_put_blocking(&ctx, 0, &[1; 8], SymAddr::heap(0))
                 .expect_err(label);
             assert!(matches!(error, Error::Internal(_)), "{label}: {error:?}");
-            assert_eq!(ctx.lane.posted.get(), 0, "{label}: nothing posted");
+            assert_eq!(ctx.raw().lane.posted.get(), 0, "{label}: nothing posted");
             assert_eq!(ctx.connected_peers(), 0, "{label}: nothing cached");
             t.ctx_destroy(ctx).expect("destroy");
         }
@@ -6864,18 +7247,18 @@ mod tests {
             }
             .expect("A nbi put");
         }
-        assert_eq!(a.lane.posted.get(), 6, "A counts its own posts");
-        assert_eq!(b.lane.posted.get(), 0, "B does not see A's posts");
+        assert_eq!(a.raw().lane.posted.get(), 6, "A counts its own posts");
+        assert_eq!(b.raw().lane.posted.get(), 0, "B does not see A's posts");
         t.ctx_quiet(&b).expect("quiet B");
         t.quiet(&[&lb.peer]).expect("default quiet");
-        assert_eq!(b.lane.outstanding(), 0);
+        assert_eq!(b.raw().lane.outstanding(), 0);
         assert_eq!(
-            a.lane.posted.get(),
+            a.raw().lane.posted.get(),
             6,
             "other quiets do not touch A's ledger"
         );
         t.ctx_quiet(&a).expect("quiet A");
-        assert_eq!(a.lane.outstanding(), 0, "A's quiet drains A");
+        assert_eq!(a.raw().lane.outstanding(), 0, "A's quiet drains A");
         for (i, word) in words.iter().enumerate() {
             assert_eq!(heap_u64(&lb, i * 8), *word);
         }
@@ -6883,9 +7266,15 @@ mod tests {
         t.ctx_destroy(b).expect("destroy B");
 
         // Shareable lanes over the same generic code.
-        let rounds = t.ctx_rounds();
-        let (sa, sa_rx) = t.open_lane::<Shareable>(1).expect("shareable A");
-        let (sb, sb_rx) = t.open_lane::<Shareable>(1).expect("shareable B");
+        let rounds = t.raw().ctx_rounds();
+        let (sa, sa_rx) = t
+            .raw()
+            .open_lane::<Shareable>(&t.info, 1)
+            .expect("shareable A");
+        let (sb, sb_rx) = t
+            .raw()
+            .open_lane::<Shareable>(&t.info, 1)
+            .expect("shareable B");
         for (i, word) in words.iter().enumerate() {
             // SAFETY: as above.
             unsafe {
@@ -6931,8 +7320,11 @@ mod tests {
         )
         .expect("loopback");
         let t = &lb.transport;
-        let rounds = t.ctx_rounds();
-        let (lane, rx) = t.open_lane::<Shareable>(1).expect("shareable lane");
+        let rounds = t.raw().ctx_rounds();
+        let (lane, rx) = t
+            .raw()
+            .open_lane::<Shareable>(&t.info, 1)
+            .expect("shareable lane");
         let peer = FiPeerEndpoint {
             index: 0,
             ..lb.peer
