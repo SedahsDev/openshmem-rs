@@ -15,11 +15,14 @@
 //! | first-touch slots ([`StateModel::Once`]) | `OnceCell<T>` | `OnceLock<T>` |
 //! | `Sync` | no (pinned below) | yes (pinned below) |
 //!
-//! Every context that exists in this build is [`OneThread`]: MULTIPLE is
-//! not provided (slices 25 and 26 wire the Multi worker / `SafeDomain`
-//! handles, and are the first to instantiate [`Shareable`] outside the
-//! unit tests). The default context (the transport itself) is
-//! [`OneThread`] too, so the no-ctx path `shmem_init` publishes compiles
+//! Below MULTIPLE every context is [`OneThread`]. At MULTIPLE on UCX
+//! (#150) a shareable context is [`Shareable`] (`UcxContext::Shareable`,
+//! its own `MultiWorker`), and the default transport's released-nbi
+//! count on the Multi handle is the separate [`Shareable`] field
+//! `nbi_released_multi`; PRIVATE and `SHMEM_CTX_SERIALIZED` contexts stay
+//! [`OneThread`]. libfabric (slice 26, #151) does not yet instantiate
+//! [`Shareable`] outside the unit tests. The default context below
+//! MULTIPLE is [`OneThread`] too, so the no-ctx path `shmem_init` publishes compiles
 //! to the same `Cell` loads and stores it did before this module existed:
 //! no atomic read-modify-write, no lock, no thread-level load, no branch
 //! on the flavor (the type parameter is resolved at compile time).
@@ -41,7 +44,7 @@
 //! the code the [`Shareable`] lanes run (it is the same generic code).
 //! Release builds compile the count and the check away.
 //!
-//! ## What slices 25 and 26 still owe before publishing a shareable context
+//! ## What slice 26 still owes before publishing a shareable context
 //!
 //! - **The libfabric drain-count wait.** `Lane::wait_posted` snapshots the
 //!   posted count and waits for the drained count to reach it. With two
@@ -50,14 +53,15 @@
 //!   snapshot's own posts are done. Slice 26 must wait on something
 //!   per-snapshot (for example, per-thread posted counts or a completion
 //!   epoch) before a lane is shared.
-//! - **The default context's state type.** The default transports hold
-//!   `OneThread` state (`UcxTransport::nbi_released`, `FiTransport`'s
-//!   lane). A MULTIPLE default context has to be built with [`Shareable`]
-//!   state chosen at init (`init_thread(MULTIPLE)`), never by a branch on
-//!   the FUNNELED path.
+//! - **The default context's state type.** `FiTransport`'s lane holds
+//!   `OneThread` state. A MULTIPLE default context has to be built with
+//!   [`Shareable`] state chosen at init (`init_thread(MULTIPLE)`), never
+//!   by a branch on the FUNNELED path. UCX did this in slice 25 (#150):
+//!   `UcxTransport::nbi_released_multi` is used only on the Multi handle.
 //! - **The nbi bound under concurrency.** The released-nbi count is a pool
 //!   bound, not a completion mechanism: with N threads posting on one
-//!   shareable context it may overshoot by up to N.
+//!   shareable context it may overshoot by up to N. UCX's shareable
+//!   contexts and Multi default context accept that overshoot (slice 25).
 
 // Each backend uses a subset of the model (UCX: counts and first-touch
 // slots, no table to lock; libfabric: counts and tables, its first-touch

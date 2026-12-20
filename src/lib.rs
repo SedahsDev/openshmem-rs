@@ -140,7 +140,11 @@
 //! worker; libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain):
 //! another thread may call while the first is outside the library, not
 //! concurrently. Otherwise it provides FUNNELED and init still succeeds.
-//! `init_thread(MULTIPLE)` gets that same answer, never MULTIPLE. A
+//! `init_thread(MULTIPLE)` provides MULTIPLE on UCX when UCX grants
+//! `ThreadMode::Multi` (a UCX built `--enable-mt`): the default context
+//! is ucx-rs `MultiWorker` (no crate mutex) and any threads may call at
+//! once. Without that grant, and on libfabric (#151), it gets the
+//! SERIALIZED-or-FUNNELED answer. A
 //! `FI_THREAD_SAFE` grant is not a reason to advertise MULTIPLE: the
 //! libfabric `Cell`/`RefCell` hot state stays, ordered by the program's
 //! serialization. The no-ctx put/get path does not load the level and

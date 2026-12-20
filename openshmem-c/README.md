@@ -515,9 +515,11 @@ on any of these:
   `shmem_init_thread(SHMEM_THREAD_SERIALIZED)` provides `SERIALIZED` when
   the transport's grant supports it (UCX: a Serialized worker; libfabric:
   a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain) and `FUNNELED`
-  otherwise; `MULTIPLE` requests get the same answer and `MULTIPLE` is
-  never provided (see `docs/CONFORMANCE.md`, **Threading**). The 1.3
-  claim does not cover the thread API (slice 22).
+  otherwise. `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` provides
+  `MULTIPLE` on UCX when UCX grants the worker `ThreadMode::Multi` (a UCX
+  built with `--enable-mt`, #150) and the same answer as `SERIALIZED`
+  otherwise, including on libfabric (see `docs/CONFORMANCE.md`,
+  **Threading**). The 1.3 claim does not cover the thread API (slice 22).
 - **Communication contexts** (1.4, #145). `shmem_ctx_create`,
   `shmem_ctx_destroy`, `shmem_ctx_quiet`, `shmem_ctx_fence` and
   `SHMEM_CTX_DEFAULT` are exported; the context RMA and AMO routines are

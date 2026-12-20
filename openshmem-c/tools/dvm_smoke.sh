@@ -15,13 +15,18 @@
 #     exited improperly / endpoint close drain timed out) — the
 #     openshmem-dvm-gates criterion.
 #   * tests-c/query_thread.c, every mode (init, single, funneled, serialized,
-#     multiple, bad), at every np. serialized/multiple expect SERIALIZED on
-#     both transports: UCX (#141, Serialized worker) and libfabric (#142,
-#     FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). CI only links tests-c;
-#     this is the DVM run.
+#     multiple, bad), at every np. serialized expects SERIALIZED on both
+#     transports: UCX (#141, Serialized worker) and libfabric (#142,
+#     FI_THREAD_DOMAIN or FI_THREAD_SAFE grant). multiple expects MULTIPLE
+#     on UCX when the loaded libucp is --enable-mt (#150), else SERIALIZED
+#     (OSH_EXPECT_MULTIPLE=0|1 overrides the ucx_info probe). CI only links
+#     tests-c; this is the DVM run.
 #   * tests-c/init_serialized.c (#141, #142), every build: init_thread
 #     (SERIALIZED) provides SERIALIZED, and a second thread's put + quiet +
 #     get complete and deliver while the first is outside the library.
+#   * tests-c/init_multiple.c (#150), every build: init_thread(MULTIPLE)
+#     provides the level above; at MULTIPLE, two threads per PE at once on
+#     PRIVATE contexts, the default context and a shareable context.
 #   * tests-c/lf_thread_level.c (#142), libfabric build only: the level rows
 #     plus the grant debug line (tcp;ofi_rxm took the SAFE path).
 #   * tests-c/test_wait.c (#136): every point-to-point type, at every np.
@@ -101,7 +106,8 @@ done
 # provided=<level>" and exits 0. The bad mode's follow-up is
 # init_thread(SINGLE), so a secret FUNNELED init fails inside the binary
 # (rc != 0), not only in this grep. Both transports provide SERIALIZED for
-# serialized/multiple (one provided-level path, Transport::provided_thread_level).
+# serialized (one provided-level path, Transport::provided_thread_level);
+# multiple is MULTIPLE or SERIALIZED as probed below.
 # The linked library is still detected: the libfabric-only rows below need it.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/query_thread" \
     "$here/tests-c/query_thread.c"; then
@@ -114,14 +120,45 @@ if [ -n "$osh_lib" ] && ldd "$osh_lib" | grep -q 'libfabric\.so'; then
     osh_lf=1
 fi
 ser_expect=2
+# init_thread(MULTIPLE) (#150): MULTIPLE on UCX exactly when the libucp
+# this run loads was built --enable-mt (its ucx_info -b says ENABLE_MT 1:
+# UCX then grants ThreadMode::Multi); SERIALIZED on a non-MT UCX and on
+# libfabric (#151 not landed). OSH_EXPECT_MULTIPLE=0|1 overrides the probe.
+mul_expect=2
+mul_why="libfabric build"
+if [ "$osh_lf" -eq 0 ]; then
+    ucp_lib=$(ldd "$osh_lib" | sed -n 's/.*libucp\.so[^ ]* => \([^ ]*\).*/\1/p' | head -1)
+    ucx_info_bin="$(dirname "$ucp_lib")/../bin/ucx_info"
+    if [ -n "${OSH_EXPECT_MULTIPLE:-}" ]; then
+        [ "$OSH_EXPECT_MULTIPLE" = 1 ] && mul_expect=3
+        mul_why="OSH_EXPECT_MULTIPLE=$OSH_EXPECT_MULTIPLE"
+    elif [ -x "$ucx_info_bin" ]; then
+        # Read the whole build config first: `ucx_info -b | grep -q` under
+        # pipefail fails whenever grep exits before ucx_info finished
+        # writing (SIGPIPE), which read as "not --enable-mt" at random.
+        ucx_build=$("$ucx_info_bin" -b 2>&1)
+        if grep -q 'define ENABLE_MT *1' <<< "$ucx_build"; then
+            mul_expect=3
+            mul_why="$ucp_lib is --enable-mt"
+        else
+            mul_why="$ucp_lib is not --enable-mt"
+        fi
+    else
+        echo "FAIL cannot tell whether $ucp_lib is --enable-mt (no $ucx_info_bin); set OSH_EXPECT_MULTIPLE=0|1"
+        exit 1
+    fi
+fi
+echo "init_thread(MULTIPLE) expects provided=$mul_expect ($mul_why)"
 qt_modes=(init single funneled serialized multiple bad)
 for np in "${nps[@]}"; do
     for mode in "${qt_modes[@]}"; do
         name="query_thread/$mode"
         log="$out/query_thread.$mode.np$np.log"
         extra=()
-        if [ "$mode" = serialized ] || [ "$mode" = multiple ]; then
+        if [ "$mode" = serialized ]; then
             extra=("$ser_expect")
+        elif [ "$mode" = multiple ]; then
+            extra=("$mul_expect")
         fi
         timeout 120 "$here/bin/oshrun" -np "$np" "$out/query_thread" "$mode" "${extra[@]}" \
             > "$log" 2>&1 < /dev/null
@@ -160,6 +197,35 @@ for np in "${nps[@]}"; do
     fi
     printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s  (%s)\n' \
         "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$log"
+done
+
+# init_multiple.c (#150): every build. init_thread(MULTIPLE) provides
+# $mul_expect; at MULTIPLE two threads per PE run PRIVATE-context puts +
+# ctx_quiet, default-context fetch-adds and shareable-context puts at once,
+# and every word and the counter land. At SERIALIZED it checks the level
+# only.
+if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+    -o "$out/init_multiple" "$here/tests-c/init_multiple.c"; then
+    echo "BUILD FAIL init_multiple"
+    exit 1
+fi
+mul_line="init_multiple ok pe="
+[ "$mul_expect" -eq 3 ] || mul_line="init_multiple serialized pe="
+for np in "${nps[@]}"; do
+    name="init_multiple"
+    log="$out/init_multiple.np$np.log"
+    timeout 120 "$here/bin/oshrun" -np "$np" "$out/init_multiple" "$mul_expect" \
+        > "$log" 2>&1 < /dev/null
+    rc=$?
+    noise=$(grep -c -E "endpoint close failed|Connection reset|exited improperly|endpoint close drain timed out" "$log")
+    got=$(grep -c "$mul_line" "$log")
+    verdict=PASS
+    if [ "$rc" -ne 0 ] || [ "$noise" -ne 0 ] || [ "$got" -ne "$np" ]; then
+        verdict=FAIL
+        fail=1
+    fi
+    printf '%-4s np%-2s %-24s rc=%-3s noise=%-3s lines=%s provided=%s  (%s)\n' \
+        "$verdict" "$np" "$name" "$rc" "$noise" "$got" "$mul_expect" "$log"
 done
 
 # lf_thread_level.c (#142): libfabric only. init_thread(SERIALIZED) provides

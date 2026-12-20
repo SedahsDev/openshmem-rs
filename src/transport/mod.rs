@@ -267,8 +267,9 @@ impl PeerRecord {
 /// How a non-default context's backend resources may be entered.
 ///
 /// Chosen by `crate::ctx` from the context options and the thread level
-/// init already provided. Never `Multi` here: MULTIPLE is not provided
-/// (slice 25 adds that arm).
+/// init already provided. `Multi` only when that level is MULTIPLE,
+/// which only a backend that can build a `Multi` context provides (UCX,
+/// slice 25); a backend that never provides MULTIPLE never sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtxThreading {
     /// One thread enters: the creator for `SHMEM_CTX_PRIVATE`, the init
@@ -282,6 +283,11 @@ pub(crate) enum CtxThreading {
     /// same endpoint as `Single`, no lock, on a domain granted
     /// `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (refused otherwise).
     Serialized,
+    /// Several threads at once: a shareable context when the library
+    /// provides MULTIPLE. UCX: a worker UCX granted `ThreadMode::Multi`,
+    /// behind ucx-rs `MultiWorker` (no crate mutex), with the
+    /// `Shareable` state model (`crate::transport::state`).
+    Multi,
 }
 
 /// A posted, ownership-transferring non-blocking put (the handle behind

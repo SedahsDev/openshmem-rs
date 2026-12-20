@@ -212,13 +212,20 @@ document. Each is specified in full in
   claim does not cover one (slice 22 rewrites the claim). The library
   exports `shmem_init_thread` and `shmem_query_thread`; `shmem_init`
   provides FUNNELED (only the init thread calls the library; that path's
-  UCX worker is `ThreadMode::Single`). `init_thread(SERIALIZED)` and
-  `init_thread(MULTIPLE)` provide SERIALIZED when the transport's grant
-  supports it — UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN`
-  or `FI_THREAD_SAFE` domain (`tcp;ofi_rxm` grants SAFE) — and FUNNELED
-  otherwise, without failing init. At SERIALIZED another thread may call,
-  not concurrently. MULTIPLE is not advertised. The opt-in progress
-  thread is internal and does not raise the advertised level.
+  UCX worker is `ThreadMode::Single`). `init_thread(SERIALIZED)` provides
+  SERIALIZED when the transport's grant supports it — UCX: a Serialized
+  worker; libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain
+  (`tcp;ofi_rxm` grants SAFE) — and FUNNELED otherwise, without failing
+  init. At SERIALIZED another thread may call, not concurrently.
+  `init_thread(MULTIPLE)` provides MULTIPLE on UCX when UCX grants the
+  worker `ThreadMode::Multi`, which needs a UCX built with `--enable-mt`
+  (#150; the default context is then a ucx-rs `MultiWorker`, shareable
+  contexts get `MultiWorker`s of their own, and PRIVATE contexts stay
+  `ThreadMode::Single` on their creator thread). Otherwise, and on
+  libfabric, it gets the SERIALIZED-or-FUNNELED answer above. This 1.3
+  claim's runs neither use nor measure MULTIPLE (the MULTIPLE rows are
+  slice 27). The opt-in progress thread is internal and does not raise
+  the advertised level.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its
   include guard `OPENSHMEM_RS_SHMEM_H`, the deprecation attribute macro
@@ -311,7 +318,8 @@ context RMA entries `rma::ctx_putmem` / `ctx_getmem_into` / `ctx_putmem_nbi`
 / `ctx_getmem_nbi` (#146), and one context AMO entry per operation,
 `rma::ctx_atomic_*` (#147). `init` provides FUNNELED;
 `init_thread` and `query_thread` follow the **Threading** bullet above
-(SERIALIZED when the transport grants it, never MULTIPLE). It makes no claim
+(SERIALIZED when the transport grants it; MULTIPLE only on UCX with a
+`ThreadMode::Multi` grant). It makes no claim
 of conformance to any OpenSHMEM version. Any future 1.4+ work is tracked
 separately (#32).
 

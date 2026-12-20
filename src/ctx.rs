@@ -42,9 +42,11 @@
 //! | `SERIALIZED` | any | Serialized |
 //! | none (shareable) | SINGLE / FUNNELED | Single (the init thread is the only caller) |
 //! | none (shareable) | SERIALIZED | Serialized |
+//! | none (shareable) | MULTIPLE | Multi (UCX `MultiWorker`, `Shareable` state; slice 25) |
 //!
-//! MULTIPLE is not provided by any init in this build, so no row maps to
-//! a Multi worker yet (slice 25). `NOSTORE` is recorded and changes
+//! Only a backend whose grant supports it provides MULTIPLE (UCX on a
+//! `ThreadMode::Multi` grant), so only there does a row map to Multi.
+//! `NOSTORE` is recorded and changes
 //! nothing: neither transport puts a CPU store fence inside quiet or
 //! fence, so there is nothing for it to relax. An unknown option bit is
 //! a recoverable [`Error::Usage`]: a future spec bit must not be
@@ -65,6 +67,10 @@
 //! - a Serialized context may be entered from any thread, never two at
 //!   once (`SHMEM_CTX_SERIALIZED` and `SHMEM_THREAD_SERIALIZED` are the
 //!   program's promise of exactly that);
+//! - a Multi context (a shareable context at MULTIPLE) may be entered
+//!   from several threads at once: its UCX worker was granted
+//!   `ThreadMode::Multi` (ucx-rs `MultiWorker`, no crate mutex) and its
+//!   bookkeeping is the `Shareable` state model (atomics, `OnceLock`);
 //! - destroying a context while another thread is still inside a call
 //!   on it is the program's error (§shmem_ctx_destroy: "It is the user's
 //!   responsibility to ensure that the context is not used after it has
@@ -182,8 +188,10 @@ impl CtxOptions {
     /// PRIVATE wins over SERIALIZED (the stricter contract). A shareable
     /// context follows the level: FUNNELED (and SINGLE) mean only the
     /// init thread calls, so a lock-free worker is enough; SERIALIZED
-    /// means any thread, never two at once. MULTIPLE is never provided
-    /// here; if it were, Serialized is the honest mode until slice 25.
+    /// means any thread, never two at once; MULTIPLE means several
+    /// threads at once (UCX: a `MultiWorker`, slice 25). A
+    /// `SHMEM_CTX_SERIALIZED` context stays Serialized at MULTIPLE: the
+    /// program promised not to enter it concurrently.
     pub(crate) fn threading(self, level: ThreadLevel) -> CtxThreading {
         if self.private() {
             CtxThreading::Single
@@ -192,7 +200,8 @@ impl CtxOptions {
         } else {
             match level {
                 ThreadLevel::Single | ThreadLevel::Funneled => CtxThreading::Single,
-                ThreadLevel::Serialized | ThreadLevel::Multiple => CtxThreading::Serialized,
+                ThreadLevel::Serialized => CtxThreading::Serialized,
+                ThreadLevel::Multiple => CtxThreading::Multi,
             }
         }
     }
@@ -276,17 +285,20 @@ impl CtxRegistry {
     /// the teardown fence.
     ///
     /// A context created by another thread is destroyed on this one.
-    /// That can only be a PRIVATE context the program left alive at
-    /// SERIALIZED (at FUNNELED only the init thread calls the library, so
-    /// it created every context; a shareable or SERIALIZED context may be
-    /// entered from any thread anyway), which §shmem_finalize makes
-    /// undefined behaviour. It is destroyed rather than leaked, so no
-    /// worker or endpoint outlives finalize (design §2):
+    /// For a PRIVATE context that is one the program left alive at
+    /// SERIALIZED or MULTIPLE (at FUNNELED only the init thread calls the
+    /// library, so it created every context; a shareable or SERIALIZED
+    /// context may be entered from any thread anyway), which
+    /// §shmem_finalize makes undefined behaviour. It is destroyed rather
+    /// than leaked, so no worker or endpoint outlives finalize (design §2):
     ///
-    /// - No other thread is inside the library during finalize, and the
-    ///   program's own serialization (SERIALIZED's contract) orders the
-    ///   creator's last call before this one, so the access is not
-    ///   concurrent.
+    /// - No other thread is inside the library on that context during
+    ///   finalize: SERIALIZED's contract orders the creator's last call
+    ///   before this one; at MULTIPLE a creator still inside a call on a
+    ///   context finalize destroys is the program's error (the context
+    ///   is left alive, which §shmem_finalize makes undefined behaviour,
+    ///   and used during its destroy, which §shmem_ctx_destroy forbids).
+    ///   So the access is not concurrent in a valid program.
     /// - UCX: the context's worker is `ThreadMode::Single`. ucx-rs's
     ///   `StWorker` documents its last drop as belonging on the creating
     ///   thread (ucx-rs `src/worker/worker.rs`, the `StWorker` docs).
@@ -480,21 +492,25 @@ mod tests {
 
     #[test]
     fn options_map_to_the_worker_mode_table() {
-        use CtxThreading::{Serialized, Single};
+        use CtxThreading::{Multi, Serialized, Single};
         use ThreadLevel::{Funneled, Multiple, Serialized as LevelSer, Single as LevelSingle};
         let cases = [
             // (options, level, expected)
             (0, LevelSingle, Single),
             (0, Funneled, Single),
             (0, LevelSer, Serialized),
-            (0, Multiple, Serialized),
+            (0, Multiple, Multi),
             (CTX_SERIALIZED, Funneled, Serialized),
             (CTX_SERIALIZED, LevelSer, Serialized),
+            (CTX_SERIALIZED, Multiple, Serialized),
             (CTX_PRIVATE, Funneled, Single),
             (CTX_PRIVATE, LevelSer, Single),
+            (CTX_PRIVATE, Multiple, Single),
             (CTX_PRIVATE | CTX_SERIALIZED, LevelSer, Single),
+            (CTX_PRIVATE | CTX_SERIALIZED, Multiple, Single),
             (CTX_NOSTORE, Funneled, Single),
             (CTX_NOSTORE, LevelSer, Serialized),
+            (CTX_NOSTORE, Multiple, Multi),
             (CTX_NOSTORE | CTX_SERIALIZED, Funneled, Serialized),
         ];
         for (raw, level, expected) in cases {
@@ -1231,6 +1247,228 @@ mod tests {
                 );
             }
             ctx_destroy(private).expect("destroy PRIVATE");
+            ctx_destroy(shareable).expect("destroy shareable");
+            crate::init::finalize().expect("finalize");
+        }
+
+        /// How long [`dvm_ctx_multiple_private_contexts_run_concurrently`]
+        /// waits for its threads before calling the run a deadlock.
+        #[cfg(feature = "ucx")]
+        const MT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+        /// Acceptance (#150, slice 25), UCX on a UCX built with
+        /// `--enable-mt`, `UCX_TLS=tcp` (or `tcp,self`), np >= 2; the
+        /// discriminating row runs the `progress-thread` build.
+        ///
+        /// - `init_thread(MULTIPLE)` provides MULTIPLE and publishes ucx-rs
+        ///   `MultiWorker` as the default context; a shareable context is
+        ///   Multi (`MultiWorker`), a PRIVATE one `StWorker`;
+        /// - two threads per PE each create a PRIVATE context and put to the
+        ///   successor PE at the same time: thread A runs three rounds of
+        ///   eight large nbi puts (32 MiB each, the same bytes to the same
+        ///   place) on its context and a `ctx_quiet` that waits for them;
+        ///   meanwhile thread B completes small `ctx_putmem` +
+        ///   `ctx_quiet` rounds on its own context. At least one whole B
+        ///   round must start and finish inside one of A's quiets, and B's
+        ///   slowest round must take under half of A's longest quiet (a
+        ///   lock held across A's wait would park a B round for about a
+        ///   whole A quiet): a blocked quiet on ctx A does not stop a put on
+        ///   ctx B, `threads_intro.tex` item 3. Both threads first touch
+        ///   their peer before the measured rounds. Every quiet returns,
+        ///   under a deadlock bound;
+        /// - both threads then use the one shareable context at once;
+        /// - after a barrier every word from the predecessor is there.
+        ///
+        /// Red on main: `init_thread(MULTIPLE)` provides SERIALIZED there
+        /// (the first assert). A mutant that holds one crate mutex across
+        /// every context call (a mutex is not MULTIPLE) fails the window
+        /// count. What it does not show: the window on shared memory
+        /// (the large put lands in-call there, so it refuses any
+        /// `UCX_TLS` but tcp / tcp,self).
+        #[cfg(feature = "ucx")]
+        #[test]
+        #[ignore = "requires a PMIx DVM, an --enable-mt UCX and UCX_TLS=tcp"]
+        fn dvm_ctx_multiple_private_contexts_run_concurrently() {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+            use std::time::Instant;
+            const BIG: usize = 32 << 20;
+            const BIG_POSTS: usize = 8;
+            const BIG_ROUNDS: usize = 3;
+            const SMALL_WORDS: usize = 64;
+            require_discriminating_transport();
+            let provided =
+                crate::init::init_thread(ThreadLevel::Multiple).expect("init_thread(MULTIPLE)");
+            assert_eq!(
+                provided,
+                ThreadLevel::Multiple,
+                "MULTIPLE provided (needs an --enable-mt UCX first in LD_LIBRARY_PATH)"
+            );
+            assert!(
+                crate::init::with_hot(|hot| Ok(hot.transport.uses_multi_worker())).expect("hot"),
+                "init_thread(MULTIPLE) publishes MultiWorker as the default context"
+            );
+            let me = crate::init::my_pe().expect("rank") as usize;
+            let n = crate::init::n_pes().expect("size");
+            let right = (me + 1) % n;
+            let left = (me + n - 1) % n;
+            let shareable = ctx_create(0).expect("shareable");
+            assert_eq!(threading_of(shareable), CtxThreading::Multi);
+            assert!(
+                with_ctx(shareable, |object| Ok(object
+                    .resources()
+                    .uses_multi_worker()))
+                .expect("live"),
+                "a shareable context at MULTIPLE is MultiWorker"
+            );
+            // Layout: [BIG bytes for A][SMALL_WORDS words for B][2 words for
+            // the shareable context's two threads].
+            let big = crate::symheap::malloc(BIG + 8 * (SMALL_WORDS + 2)).expect("buffers");
+            let base = heap_offset(big);
+            let small = base + BIG;
+            let shared_words = small + 8 * SMALL_WORDS;
+            zero_words(big, (BIG + 8 * (SMALL_WORDS + 2)) / 8);
+            crate::barrier::barrier_all().expect("barrier 0");
+
+            let pattern: Vec<u8> = (0..BIG).map(|i| (i as u8) ^ (me as u8)).collect();
+            // A's quiet epoch: odd while A is inside a ctx_quiet. Written by
+            // A only (load + store, no RMW), read by B.
+            let epoch = AtomicU64::new(0);
+            let a_done = AtomicBool::new(false);
+            let warmed = std::sync::Barrier::new(2);
+            let started = Instant::now();
+            let (longest_a_quiet, (inside, slowest_b_round)) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE A");
+                    assert!(
+                        with_ctx(ctx, |object| Ok(object.resources().uses_st_worker()))
+                            .expect("live"),
+                        "PRIVATE stays StWorker at MULTIPLE"
+                    );
+                    // First touch (the context's wireup to `right`) before
+                    // the measured rounds.
+                    crate::rma::ctx_putmem(ctx, right, &[0_u8; 8], base).expect("A: warm-up");
+                    crate::rma::ctx_quiet(ctx).expect("A: warm-up quiet");
+                    warmed.wait();
+                    let mut longest = std::time::Duration::ZERO;
+                    for _ in 0..BIG_ROUNDS {
+                        for _ in 0..BIG_POSTS {
+                            // SAFETY: `pattern` lives, unmodified, past the
+                            // quiet; every post writes the same bytes.
+                            unsafe {
+                                crate::rma::ctx_putmem_nbi(ctx, right, pattern.as_ptr(), BIG, base)
+                            }
+                            .expect("A: large nbi put");
+                        }
+                        let entered = epoch.load(AtomicOrdering::SeqCst) + 1;
+                        epoch.store(entered, AtomicOrdering::SeqCst);
+                        let quiet_started = Instant::now();
+                        crate::rma::ctx_quiet(ctx).expect("A: ctx quiet");
+                        longest = longest.max(quiet_started.elapsed());
+                        epoch.store(entered + 1, AtomicOrdering::SeqCst);
+                    }
+                    a_done.store(true, AtomicOrdering::SeqCst);
+                    ctx_destroy(ctx).expect("A: destroy");
+                    longest
+                });
+                let b = scope.spawn(|| {
+                    let ctx = ctx_create(CTX_PRIVATE).expect("PRIVATE B");
+                    crate::rma::ctx_putmem(ctx, right, &[0_u8; 8], small).expect("B: warm-up");
+                    crate::rma::ctx_quiet(ctx).expect("B: warm-up quiet");
+                    warmed.wait();
+                    let mut round = 0_u64;
+                    let mut inside = 0_u64;
+                    let mut slowest = std::time::Duration::ZERO;
+                    while !a_done.load(AtomicOrdering::SeqCst) {
+                        assert!(started.elapsed() < MT_DEADLINE, "B: deadlock bound");
+                        let before = epoch.load(AtomicOrdering::SeqCst);
+                        let round_started = Instant::now();
+                        let word = 0xB000_0000_0000_0000_u64 | (me as u64) << 32 | round;
+                        let at = small + 8 * (round as usize % SMALL_WORDS);
+                        crate::rma::ctx_putmem(ctx, right, &word.to_ne_bytes(), at)
+                            .expect("B: ctx put");
+                        crate::rma::ctx_quiet(ctx).expect("B: ctx quiet");
+                        slowest = slowest.max(round_started.elapsed());
+                        // The whole round ran inside one of A's quiets.
+                        if before % 2 == 1 && epoch.load(AtomicOrdering::SeqCst) == before {
+                            inside += 1;
+                        }
+                        round += 1;
+                    }
+                    // Fill every slot with a final, known word.
+                    for slot in 0..SMALL_WORDS {
+                        let word = 0xBF00_0000_0000_0000_u64 | (me as u64) << 32 | slot as u64;
+                        crate::rma::ctx_putmem(ctx, right, &word.to_ne_bytes(), small + 8 * slot)
+                            .expect("B: final put");
+                    }
+                    crate::rma::ctx_quiet(ctx).expect("B: final quiet");
+                    ctx_destroy(ctx).expect("B: destroy");
+                    (inside, slowest)
+                });
+                let longest = a.join().expect("thread A");
+                (longest, b.join().expect("thread B"))
+            });
+            assert!(started.elapsed() < MT_DEADLINE, "deadlock bound");
+            eprintln!(
+                "PE{me}: {inside} B rounds inside A's quiets; slowest B round {slowest_b_round:?}, \
+                 longest A quiet {longest_a_quiet:?}; {:?} total",
+                started.elapsed()
+            );
+            assert!(
+                inside > 0,
+                "PE{me}: no B round started and finished while A was blocked in ctx_quiet"
+            );
+            // A lock held across A's quiet would park the B round that
+            // meets A's longest quiet for about that whole quiet; B's rounds
+            // stay far shorter than it.
+            assert!(
+                slowest_b_round * 2 < longest_a_quiet,
+                "PE{me}: a B round took {slowest_b_round:?}, against A's longest quiet \
+                 {longest_a_quiet:?}: B was held up by A's wait"
+            );
+            // Both threads on the one shareable context at once.
+            std::thread::scope(|scope| {
+                for thread in 0..2_u64 {
+                    scope.spawn(move || {
+                        let word = 0x5C00_0000_0000_0000_u64 | (me as u64) << 8 | thread;
+                        for _ in 0..100 {
+                            crate::rma::ctx_putmem(
+                                shareable,
+                                right,
+                                &word.to_ne_bytes(),
+                                shared_words + 8 * thread as usize,
+                            )
+                            .expect("shareable put");
+                            crate::rma::ctx_quiet(shareable).expect("shareable quiet");
+                        }
+                    });
+                }
+            });
+            crate::barrier::barrier_all().expect("barrier 1");
+            let local = crate::symheap::malloc_local_ptr(big).expect("local") as *const u8;
+            // SAFETY: the allocation holds BIG bytes, written by the left
+            // PE's completed (quieted) put before barrier 1.
+            let landed = unsafe { std::slice::from_raw_parts(local, BIG) };
+            let wrong = landed
+                .iter()
+                .enumerate()
+                .filter(|(i, byte)| **byte != (*i as u8) ^ (left as u8))
+                .count();
+            assert_eq!(wrong, 0, "A's large put from PE{left}");
+            for slot in 0..SMALL_WORDS {
+                assert_eq!(
+                    local_u64(big, BIG / 8 + slot),
+                    0xBF00_0000_0000_0000_u64 | (left as u64) << 32 | slot as u64,
+                    "B's word {slot} from PE{left}"
+                );
+            }
+            for thread in 0..2 {
+                assert_eq!(
+                    local_u64(big, BIG / 8 + SMALL_WORDS + thread),
+                    0x5C00_0000_0000_0000_u64 | (left as u64) << 8 | thread as u64,
+                    "shareable-context word of thread {thread} from PE{left}"
+                );
+            }
+            crate::barrier::barrier_all().expect("barrier 2");
             ctx_destroy(shareable).expect("destroy shareable");
             crate::init::finalize().expect("finalize");
         }
