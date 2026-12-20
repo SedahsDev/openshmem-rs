@@ -281,6 +281,13 @@ pub(crate) enum CtxThreading {
     /// `ThreadMode::Serialized` behind the worker mutex. libfabric: the
     /// same endpoint as `Single`, no lock, on a domain granted
     /// `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (refused otherwise).
+    ///
+    /// Also what `crate::ctx` hands a shareable context when the library
+    /// provides MULTIPLE (no `Multi` arm here yet). libfabric provides
+    /// MULTIPLE only on its `SafeDomain` stack (slice 26) and builds every
+    /// `Serialized` context there as a `Shareable` lane on `Send + Sync`
+    /// handles, which several threads may enter at once: stronger than
+    /// the SERIALIZED promise, so `SHMEM_CTX_SERIALIZED` gets it too.
     Serialized,
 }
 
