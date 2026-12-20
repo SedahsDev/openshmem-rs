@@ -63,10 +63,14 @@
 //! Serialized worker behind the `LockedWorker` mutex; libfabric opens a
 //! `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain and takes no crate
 //! lock. Another thread may call when the first is outside the library,
-//! not concurrently. A lower grant is reported as FUNNELED. MULTIPLE is
-//! not advertised. The `progress-thread` feature keeps the UCX worker
-//! Serialized and the libfabric domain `FI_THREAD_SAFE` internally and
-//! does not raise the advertised level. The trait itself adds no
+//! not concurrently. A lower grant is reported as FUNNELED.
+//! `init_thread(MULTIPLE)` provides MULTIPLE on a grant the backend
+//! implements it on without a crate mutex (UCX: `ThreadMode::Multi`,
+//! ucx-rs `MultiWorker`; libfabric: `FI_THREAD_SAFE`, the `SafeDomain`
+//! stack), else the SERIALIZED-or-FUNNELED answer. The `progress-thread`
+//! feature keeps the UCX worker Serialized (Multi at MULTIPLE) and the
+//! libfabric domain `FI_THREAD_SAFE` internally and does not by itself
+//! raise the advertised level. The trait itself adds no
 //! synchronization. The no-ctx path does not load the thread level.
 //! The concrete types carry the `!Send`/`!Sync` pins.
 //!
@@ -267,8 +271,10 @@ impl PeerRecord {
 /// How a non-default context's backend resources may be entered.
 ///
 /// Chosen by `crate::ctx` from the context options and the thread level
-/// init already provided. Never `Multi` here: MULTIPLE is not provided
-/// (slice 25 adds that arm).
+/// init already provided. `Multi` only when that level is MULTIPLE,
+/// which only a backend that can build a `Multi` context provides (UCX,
+/// slice 25; libfabric on its `SafeDomain` stack, slice 26); a backend
+/// configuration that never provides MULTIPLE never sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtxThreading {
     /// One thread enters: the creator for `SHMEM_CTX_PRIVATE`, the init
@@ -281,7 +287,22 @@ pub(crate) enum CtxThreading {
     /// `ThreadMode::Serialized` behind the worker mutex. libfabric: the
     /// same endpoint as `Single`, no lock, on a domain granted
     /// `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` (refused otherwise).
+    ///
+    /// At MULTIPLE this is what `crate::ctx` hands a
+    /// `SHMEM_CTX_SERIALIZED` context (a shareable one gets `Multi`).
+    /// libfabric provides MULTIPLE only on its `SafeDomain` stack (slice
+    /// 26) and builds every `Serialized` context there as a `Shareable`
+    /// lane on `Send + Sync` handles, which several threads may enter at
+    /// once: stronger than the SERIALIZED promise. UCX keeps it a
+    /// Serialized worker.
     Serialized,
+    /// Several threads at once: a shareable context when the library
+    /// provides MULTIPLE. UCX: a worker UCX granted `ThreadMode::Multi`,
+    /// behind ucx-rs `MultiWorker` (no crate mutex), with the
+    /// `Shareable` state model (`crate::transport::state`). libfabric: a
+    /// `Shareable` lane on `SafeDomain` handles (the same lane as
+    /// `Serialized` there; refused on the raw stack).
+    Multi,
 }
 
 /// A posted, ownership-transferring non-blocking put (the handle behind
@@ -374,8 +395,8 @@ pub(crate) trait Transport: private::Sealed {
     /// Required, so no backend can silently ignore the request. UCX
     /// selects the worker mode from `requested` and the `progress-thread`
     /// feature. libfabric selects the `fi_getinfo` threading hint
-    /// (`FI_THREAD_DOMAIN` for SERIALIZED/MULTIPLE, `FI_THREAD_SAFE`
-    /// under `progress-thread`, none otherwise). A grant lower than the
+    /// (`FI_THREAD_DOMAIN` for SERIALIZED, `FI_THREAD_SAFE` for MULTIPLE
+    /// and under `progress-thread`, none otherwise). A grant lower than the
     /// request is not an error here; [`Self::provided_thread_level`]
     /// reports it.
     fn new_with_thread_level(
@@ -390,7 +411,8 @@ pub(crate) trait Transport: private::Sealed {
     /// Required. Both backends reduce their grant to a ceiling (UCX:
     /// the granted worker mode; libfabric: the granted domain threading
     /// model) and return [`crate::thread::ThreadLevel::granted`] of it,
-    /// so the SINGLE/FUNNELED/never-MULTIPLE rules live in one place.
+    /// so the SINGLE/FUNNELED rules and the MULTIPLE-only-on-a-MULTIPLE-
+    /// ceiling rule live in one place.
     /// Not a hot-path call.
     fn provided_thread_level(
         &self,

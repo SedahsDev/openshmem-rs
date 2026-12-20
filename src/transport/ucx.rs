@@ -26,6 +26,7 @@ use ucx_sys::context;
 use ucx_sys::context::Context;
 use ucx_sys::ep;
 use ucx_sys::ep::Ep;
+use ucx_sys::worker::MultiWorker;
 use ucx_sys::worker::RemoteWorkerAddress;
 use ucx_sys::worker::StWorker;
 use ucx_sys::{Completion, RequestParamBuilder};
@@ -33,7 +34,7 @@ use ucx_sys::{Completion, RequestParamBuilder};
 use crate::addr::{Segment, SymAddr};
 use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
-use crate::transport::state::{Counter, OnceSlot, OneThread, StateModel};
+use crate::transport::state::{Counter, OnceSlot, OneThread, Shareable, StateModel};
 use crate::transport::{
     AmoOp, AmoPostOp, AmoWidth, FetchAmoOp, HeapSegment, OutstandingRequests, PeerRecord,
     PeerSegment, PutOpHandle, Transport, TransportCapabilities, WorkerProgress,
@@ -50,38 +51,47 @@ const UCP_MEM_MAP_ALLOCATE: u32 = 2;
 /// transports without RDMA registration, via sysv/posix.
 const UCP_MEM_MAP_SYMMETRIC_RKEY: u32 = 8;
 
-/// True when this init must create a Serialized UCX worker.
+/// The UCX worker mode to request first for `requested`.
 ///
-/// `progress-thread` always does: its thread shares the worker, and
-/// Serialized mode plus [`LockedWorker`]'s mutex is how those two
-/// threads stay non-concurrent inside UCX. Without that feature, only
-/// a SERIALIZED or MULTIPLE request does. SINGLE, FUNNELED, and
-/// `shmem_init` stay on `ThreadMode::Single`. MULTIPLE is not requested
-/// from UCX here (slice 25): a non-MT UCX build grants Single when asked
-/// for Multi, and this slice must not advertise MULTIPLE.
-fn wants_serialized_worker(requested: crate::thread::ThreadLevel) -> bool {
-    if cfg!(feature = "progress-thread") {
-        return true;
+/// - MULTIPLE asks for [`ucx_sys::ThreadMode::Multi`] (slice 25), with or
+///   without `progress-thread`: the progress thread then calls
+///   `MultiWorker::progress`, which takes no crate lock. A UCX built
+///   without `--enable-mt` grants `Single` for that request;
+///   [`open_transport`] then asks again for `Serialized` (the honest
+///   lower level), so a non-MT UCX still provides SERIALIZED.
+/// - SERIALIZED asks for `Serialized` (published as [`locked::LockedWorker`]).
+/// - SINGLE, FUNNELED and `shmem_init` ask for `Single` (`StWorker`, no
+///   lock), unless `progress-thread` is on: its thread shares the
+///   worker, and Serialized mode plus [`locked::LockedWorker`]'s mutex is
+///   how those two threads stay non-concurrent inside UCX.
+fn ucx_mode_for(requested: crate::thread::ThreadLevel) -> ucx_sys::ThreadMode {
+    use crate::thread::ThreadLevel;
+    match requested {
+        ThreadLevel::Multiple => ucx_sys::ThreadMode::Multi,
+        ThreadLevel::Serialized => ucx_sys::ThreadMode::Serialized,
+        ThreadLevel::Single | ThreadLevel::Funneled => {
+            if cfg!(feature = "progress-thread") {
+                ucx_sys::ThreadMode::Serialized
+            } else {
+                ucx_sys::ThreadMode::Single
+            }
+        }
     }
-    matches!(
-        requested,
-        crate::thread::ThreadLevel::Serialized | crate::thread::ThreadLevel::Multiple
-    )
 }
 
-/// The UCX mode to request. Never [`ucx_sys::ThreadMode::Multi`].
-fn ucx_mode_for(requested: crate::thread::ThreadLevel) -> ucx_sys::ThreadMode {
-    if wants_serialized_worker(requested) {
-        ucx_sys::ThreadMode::Serialized
-    } else {
-        ucx_sys::ThreadMode::Single
-    }
+/// True when `requested` may be published on a threaded (Serialized or
+/// Multi) worker: SERIALIZED, MULTIPLE, and every level under
+/// `progress-thread`. A SINGLE/FUNNELED request outside that feature must
+/// get the lock-free `StWorker`.
+fn wants_threaded_worker(requested: crate::thread::ThreadLevel) -> bool {
+    !matches!(ucx_mode_for(requested), ucx_sys::ThreadMode::Single)
 }
 
 /// The Serialized-mode worker handle.
 ///
-/// Used by `init_thread(SERIALIZED)` / `init_thread(MULTIPLE)` and by
-/// every init when `progress-thread` is on. Not cfg-gated: decision D5
+/// Used by `init_thread(SERIALIZED)`, by `init_thread(MULTIPLE)` when UCX
+/// does not grant `ThreadMode::Multi`, and by every SINGLE/FUNNELED init
+/// when `progress-thread` is on. Not cfg-gated: decision D5
 /// is one binary, so the default build must be able to create this
 /// handle without a cargo feature.
 mod locked {
@@ -145,14 +155,33 @@ mod locked {
 /// One binary (D5). The variant is chosen once, in [`open_transport`],
 /// and the no-ctx path does not load the thread level to find it. `with`
 /// on [`Self::Single`] is [`StWorker::with`]: no lock and no atomic. A
-/// predicted match is the cost of keeping both handles in one type; it is
+/// predicted match is the cost of keeping the handles in one type; it is
 /// not a lock on the FUNNELED path. [`Self::Serialized`] is
 /// [`locked::LockedWorker`]: every `with` closure, including `quiet`'s
-/// flush, holds that mutex for the whole closure.
+/// flush, holds that mutex for the whole closure. [`Self::Multi`] is
+/// ucx-rs [`MultiWorker`] (slice 25): UCX granted `ThreadMode::Multi`,
+/// `with` takes no lock (UCX takes and releases its own worker lock
+/// inside each call), so several threads may be inside `with` at once;
+/// every wait here is a progress + poll loop the calling thread runs, so
+/// a waiting thread holds no lock between rounds. Never call
+/// `Worker::fence` inside a Multi `with` (UCX's strong fence waits while
+/// holding the worker lock); use [`MultiWorker::fence`].
 #[derive(Debug, Clone)]
 enum WorkerHandle {
     Single(StWorker),
     Serialized(locked::LockedWorker),
+    Multi(MultiWorker),
+}
+
+/// [`WorkerHandle::with`]'s Multi arm: `operation` on the Multi worker, no
+/// crate lock. `#[inline(never)]` keeps the closure's third copy out of
+/// the callers' bodies (see the call site).
+#[inline(never)]
+fn with_multi<F, T>(worker: &MultiWorker, operation: F) -> T
+where
+    F: FnOnce(&ucx_sys::worker::Worker) -> T,
+{
+    worker.with_worker(operation)
 }
 
 impl WorkerHandle {
@@ -165,9 +194,21 @@ impl WorkerHandle {
             // No lock, no atomic. This is the arm `shmem_init` publishes.
             Self::Single(worker) => worker.with(operation),
             Self::Serialized(worker) => worker.with(operation),
+            // No crate lock (UCX's own lock is per call). Out of line, like
+            // the Serialized arm's `MtWorker::with_worker`, so the closure
+            // body is not inlined a third time into every caller: callers
+            // keep main's inlining shape on the FUNNELED path.
+            Self::Multi(worker) => with_multi(worker, operation),
         }
     }
 
+    /// Create an endpoint on this worker. The Multi arm hands back the
+    /// plain [`Ep`] (not ucx-rs's `MultiEp`): the endpoint lives in a
+    /// [`UcxPeerEndpoint`], which is closed before the worker is
+    /// destroyed (finalize's `close_peers`, a context's `destroy`), and
+    /// UCX's MULTI grant covers concurrent calls on it, which is the
+    /// argument ucx-rs's `MultiEp` impls rest on (the `Ep`'s own Rust
+    /// state is a raw handle and an `Arc<AtomicBool>`).
     fn create_ep(
         &self,
         params: ucx_sys::ep::Params<'_>,
@@ -175,6 +216,7 @@ impl WorkerHandle {
         match self {
             Self::Single(worker) => worker.create_ep(params),
             Self::Serialized(worker) => worker.create_ep(params),
+            Self::Multi(worker) => worker.worker().create_ep(params),
         }
     }
 
@@ -183,14 +225,24 @@ impl WorkerHandle {
         matches!(self, Self::Single(_))
     }
 
-    /// The `Send` clone the progress thread drives. Only a Serialized
-    /// handle has one; `progress-thread` init refuses to publish Single.
+    #[cfg(test)]
+    fn is_multi(&self) -> bool {
+        matches!(self, Self::Multi(_))
+    }
+
+    /// The `Send` clone the progress thread drives: the `MtWorker` behind
+    /// a Serialized handle, or the `MultiWorker` itself (the thread then
+    /// calls `MultiWorker::progress`, no crate lock). Never a Single
+    /// worker: `progress-thread` init refuses to publish one.
     #[cfg(feature = "progress-thread")]
-    fn progress_handle(&self) -> ucx_sys::worker::MtWorker {
+    fn progress_handle(&self) -> crate::progress::UcxProgress {
         match self {
-            Self::Serialized(worker) => worker.progress_handle(),
+            Self::Serialized(worker) => {
+                crate::progress::UcxProgress::Serialized(worker.progress_handle())
+            }
+            Self::Multi(worker) => crate::progress::UcxProgress::Multi(worker.clone()),
             Self::Single(_) => unreachable!(
-                "progress-thread init publishes LockedWorker; Single has no progress handle"
+                "progress-thread init publishes LockedWorker or MultiWorker; Single has no progress handle"
             ),
         }
     }
@@ -210,7 +262,7 @@ impl WorkerHandle {
 /// `!Send`; testing or dropping one from another thread is undefined
 /// behavior. There is no worker mutex on this path.
 ///
-/// ## SERIALIZED (`init_thread(SERIALIZED)`, and `init_thread(MULTIPLE)` until slice 25)
+/// ## SERIALIZED (`init_thread(SERIALIZED)`, and `init_thread(MULTIPLE)` without a Multi grant)
 ///
 /// The worker is created `ThreadMode::Serialized` and wrapped as
 /// [`locked::LockedWorker`]. Any thread may call the library, but not
@@ -218,28 +270,47 @@ impl WorkerHandle {
 /// are not invoked concurrently; `init` and `finalize` stay on the same
 /// thread). Every `with` closure holds the worker mutex for the whole
 /// closure, including `quiet`'s flush. That hold is conformant at
-/// SERIALIZED and is not dropped here. MULTIPLE is not advertised: a
-/// blocking call holding the mutex would stop other threads, which
-/// SERIALIZED allows and MULTIPLE does not. If UCX grants only Single,
-/// this init provides FUNNELED and publishes `StWorker` instead of
-/// claiming a level the grant does not support. A non-MT UCX build
-/// grants Serialized when asked; it grants Single when asked for Multi,
-/// so this slice never requests Multi.
+/// SERIALIZED and is not dropped here. It is not MULTIPLE: a blocking
+/// call holding the mutex would stop other threads, which SERIALIZED
+/// allows and MULTIPLE does not (`threads_intro.tex` item 3). If UCX
+/// grants only Single, this init provides FUNNELED and publishes
+/// `StWorker` instead of claiming a level the grant does not support.
 ///
-/// The transport stays `!Send + !Sync` on both paths. SERIALIZED's
-/// second thread enters through the C API's snapshot pointer, not by
-/// moving this value. A Rust `PutmemRequest` is still `!Send`: this
-/// slice does not revive cross-thread request testing.
+/// ## MULTIPLE (`init_thread(MULTIPLE)` on a UCX built with `--enable-mt`)
+///
+/// The worker is requested `ThreadMode::Multi`. When UCX grants Multi it
+/// is published as ucx-rs [`MultiWorker`] ([`WorkerHandle::Multi`]) and
+/// MULTIPLE is provided: no crate mutex, UCX takes its own worker lock
+/// inside each call, and every wait (blocking RMA/AMO, `quiet`, `fence`,
+/// the nbi bound drain, a barrier's signal wait) is a progress + poll
+/// loop that holds no lock between rounds, so a thread blocked in one
+/// does not stop another thread's call (item 3). `fence` is
+/// [`MultiWorker::fence`] (a flush driven the same way), never
+/// `ucp_worker_fence`, whose strong mode waits holding UCX's worker lock.
+/// The released-nbi count is the [`Shareable`] one
+/// (`nbi_released_multi`, an atomic). A UCX built without `--enable-mt`
+/// grants Single for a Multi request: that worker is dropped and a
+/// Serialized one is requested instead, which provides SERIALIZED. This
+/// is a different handle chosen at init, not a branch the FUNNELED path
+/// executes: `shmem_init` still publishes `StWorker`.
+///
+/// The transport stays `!Send + !Sync` on every path. A second thread
+/// enters through the C API's snapshot pointer, not by moving this
+/// value; at MULTIPLE the state it reaches there is UCX-MULTI-covered
+/// handles, atomics, and fields that are immutable after init (module
+/// docs of `crate::init`, the `ShmemState` SAFETY note). A Rust
+/// `PutmemRequest` is still `!Send`: no level revives cross-thread
+/// request testing.
 ///
 /// ## `progress-thread`
 ///
-/// The worker is Serialized internally so the progress thread can share
-/// it under the same mutex. The advertised level is not raised:
-/// `shmem_init` and `init_thread(SINGLE|FUNNELED)` stay at the level
-/// they requested. `init_thread(SERIALIZED)` and `init_thread(MULTIPLE)`
-/// provide SERIALIZED, because that is what was asked and the grant
-/// supports it. If UCX does not grant Serialized, init fails: the
-/// progress thread cannot share a Single worker.
+/// SINGLE/FUNNELED/SERIALIZED: the worker is Serialized internally so the
+/// progress thread can share it under the same mutex. MULTIPLE: the
+/// worker is the Multi one and the thread calls `MultiWorker::progress`
+/// (no crate mutex). The advertised level is not raised: `shmem_init`
+/// and `init_thread(SINGLE|FUNNELED)` stay at the level they requested.
+/// If UCX does not grant a threaded mode, init fails: the progress
+/// thread cannot share a Single worker.
 ///
 /// ## Field drop order is load-bearing
 ///
@@ -250,7 +321,8 @@ impl WorkerHandle {
 /// `OutstandingRequests` ledger that no request still holds a worker
 /// clone. Do not reorder these fields. The last worker clone must be
 /// dropped on a thread that may call the library (the init thread at
-/// FUNNELED; any thread, not concurrently, at SERIALIZED).
+/// FUNNELED; any thread, not concurrently, at SERIALIZED; finalize's
+/// thread at MULTIPLE).
 ///
 /// ```compile_fail
 /// use openshmem::transport::ucx::UcxTransport;
@@ -269,9 +341,11 @@ pub struct UcxTransport {
     /// The highest level this worker's grant can honestly support.
     ///
     /// `Funneled` for a Single worker (it also covers SINGLE).
-    /// `Serialized` for a Serialized or Multi grant. Never `Multiple`.
-    /// `shmem_init` does not load this; [`Self::provided_thread_level`]
-    /// is an init-time query.
+    /// `Serialized` for a Serialized grant, and for a Multi grant
+    /// published as `LockedWorker` (a SERIALIZED request). `Multiple`
+    /// only for a [`WorkerHandle::Multi`] (a MULTIPLE request UCX granted
+    /// `ThreadMode::Multi`). `shmem_init` does not load this;
+    /// [`Self::provided_thread_level`] is an init-time query.
     worker_ceiling: crate::thread::ThreadLevel,
     /// The process UCX context. Behind a mutex because ucx-rs's
     /// `Context::worker_create` takes `&mut Context` (the exclusivity
@@ -289,14 +363,21 @@ pub struct UcxTransport {
     /// Non-blocking-implicit requests released to UCX while still in
     /// flight since the last completion point (see [`Self::post_nbi`]
     /// and [`crate::transport::NBI_OUTSTANDING_BOUND`]). The default
-    /// context's count, in the [`OneThread`] state model: a `Cell<u64>`.
+    /// context's count on the Single and Serialized handles, in the
+    /// [`OneThread`] state model: a `Cell<u64>`.
     /// The FUNNELED path touches it only on the init thread; at
     /// SERIALIZED the program's non-concurrent calls are the
     /// happens-before; the progress thread never reads it. Not an
-    /// atomic: the FUNNELED path must not gain one. A MULTIPLE default
-    /// context (slice 25) needs the [`crate::transport::state::Shareable`]
-    /// count here, chosen at init, not by a branch on this path.
+    /// atomic: the FUNNELED path must not gain one. The Multi handle
+    /// never touches it (it uses [`Self::nbi_released_multi`]), so the
+    /// `Cell` is never entered by two threads.
     nbi_released: <OneThread as StateModel>::Count,
+    /// The default context's released-nbi count on the
+    /// [`WorkerHandle::Multi`] handle (MULTIPLE), in the [`Shareable`]
+    /// state model (an `AtomicU64`): several threads post and quiet on
+    /// the default context at once. Chosen by the handle's arm, which
+    /// init fixed; the Single and Serialized arms never touch it.
+    nbi_released_multi: <Shareable as StateModel>::Count,
 }
 
 // Deliberately NO `unsafe impl Send`/`Sync` here. This type is PUBLIC with
@@ -305,9 +386,11 @@ pub struct UcxTransport {
 // transport to another thread and drop it there, and an `unsafe impl Sync`
 // would license concurrent `&self` calls. That is the hole the ucx-rs
 // #235 review closed on `StWorker`; a public wrapper must not re-open it.
-// SERIALIZED does not change this: a second thread enters through the C
-// API's snapshot pointer under the program's non-concurrency promise, not
-// by moving this value in safe Rust. The transport stays `!Send + !Sync`.
+// SERIALIZED and MULTIPLE do not change this: a second thread enters
+// through the C API's snapshot pointer (under the program's
+// non-concurrency promise at SERIALIZED, concurrently on the Multi handle
+// at MULTIPLE), not by moving this value in safe Rust. The transport
+// stays `!Send + !Sync`.
 //
 // Nothing actually needs these impls: `HotContext`'s snapshot and the
 // `STATE` static publish through `AtomicPtr`/`OnceLock` whose bounds do
@@ -359,7 +442,7 @@ impl UcxTransport {
     /// The `Send` worker clone the dedicated progress thread drives
     /// (`progress-thread` builds only; see [`crate::progress`]).
     #[cfg(feature = "progress-thread")]
-    pub(crate) fn progress_handle(&self) -> ucx_sys::worker::MtWorker {
+    pub(crate) fn progress_handle(&self) -> crate::progress::UcxProgress {
         self.worker.progress_handle()
     }
 
@@ -372,13 +455,20 @@ impl UcxTransport {
         self.worker.is_single()
     }
 
+    /// True when the published handle is ucx-rs `MultiWorker`
+    /// (`init_thread(MULTIPLE)` on a Multi grant). Not a hot-path call.
+    #[cfg(test)]
+    pub(crate) fn uses_multi_worker(&self) -> bool {
+        self.worker.is_multi()
+    }
+
     /// What `init` hands the progress thread: always the worker clone
     /// (`Some`; UCX has no provider-side progress that would make the
     /// thread redundant). The libfabric backend has the same method.
     #[cfg(feature = "progress-thread")]
     pub(crate) fn progress_source(
         &self,
-    ) -> crate::error::Result<Option<ucx_sys::worker::MtWorker>> {
+    ) -> crate::error::Result<Option<crate::progress::UcxProgress>> {
         Ok(Some(self.progress_handle()))
     }
 
@@ -465,24 +555,24 @@ impl UcxTransport {
         params: &ucx_sys::RequestParam,
     ) -> Result<()> {
         let (address, rkey) = Self::remote(peer, target)?;
-        self.worker.with(|worker| {
-            // SAFETY: caller contract — `source` is valid for `len` reads
-            // and stays valid and unmodified until the next completion
-            // point, which is as long as UCX may read it (the put is
-            // complete at the flush that point runs). The slice is only
-            // the post's view; UCX keeps the raw pointer.
-            let bytes = unsafe { std::slice::from_raw_parts(source, len) };
-            self.post_nbi(
-                || flush_worker(worker),
-                // SAFETY: this closure runs inside `worker.with`: on the
-                // Single arm only the init thread enters (FUNNELED, no
-                // lock); on the Serialized arm the `LockedWorker` mutex is
-                // held for the closure. Either way no other thread drives
-                // this worker meanwhile. The buffer outlives the operation
-                // (above); the endpoint and rkey belong to this worker.
-                || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) },
-            )
-        })
+        // SAFETY: caller contract — `source` is valid for `len` reads
+        // and stays valid and unmodified until the next completion
+        // point, which is as long as UCX may read it (the put is
+        // complete at the flush that point runs). The slice is only
+        // the post's view; UCX keeps the raw pointer.
+        let bytes = unsafe { std::slice::from_raw_parts(source, len) };
+        self.post_nbi_default(
+            // SAFETY: `post_nbi_default` runs this inside the handle's
+            // `with` on the Single arm (only the init thread enters,
+            // FUNNELED, no lock) and the Serialized arm (the
+            // `LockedWorker` mutex is held for the closure), so no other
+            // thread drives this worker meanwhile; on the Multi arm UCX
+            // granted `ThreadMode::Multi`, so a concurrent post from
+            // another thread is UCX's documented use. The buffer outlives
+            // the operation (above); the endpoint and rkey belong to
+            // this worker.
+            || unsafe { post_raw_put(&peer.endpoint, bytes, address, rkey, params) },
+        )
     }
 
     /// The `get_nbi` post with explicit request parameters (as
@@ -500,17 +590,41 @@ impl UcxTransport {
         params: &ucx_sys::RequestParam,
     ) -> Result<()> {
         let (address, rkey) = Self::remote(peer, target)?;
-        self.worker.with(|worker| {
-            // SAFETY: caller contract — `dest` is valid for `len` writes
-            // and untouched by anything else until the next completion
-            // point, the latest moment UCX writes it.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(dest, len) };
-            self.post_nbi(
-                || flush_worker(worker),
-                // SAFETY: as `post_put_nbi`.
-                || unsafe { post_raw_get(&peer.endpoint, bytes, address, rkey, params) },
-            )
-        })
+        // SAFETY: caller contract — `dest` is valid for `len` writes
+        // and untouched by anything else until the next completion
+        // point, the latest moment UCX writes it.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(dest, len) };
+        self.post_nbi_default(
+            // SAFETY: as `post_put_nbi`.
+            || unsafe { post_raw_get(&peer.endpoint, bytes, address, rkey, params) },
+        )
+    }
+
+    /// One default-context nbi post on the published handle, against the
+    /// count that handle's state model owns: [`Self::post_nbi`] (the
+    /// [`OneThread`] `nbi_released`, drained by [`flush_worker`]) inside
+    /// `with` on the Single and Serialized arms, exactly the code those
+    /// arms ran before the Multi arm existed; on the Multi arm the
+    /// [`Shareable`] `nbi_released_multi`, drained by
+    /// [`MultiWorker::flush`] (post + progress loop, no lock held).
+    #[inline]
+    fn post_nbi_default(
+        &self,
+        post: impl FnOnce() -> Result<Option<ucx_sys::Request>>,
+    ) -> Result<()> {
+        match &self.worker {
+            WorkerHandle::Single(handle) => {
+                handle.with(|worker| self.post_nbi(|| flush_worker(worker), post))
+            }
+            WorkerHandle::Serialized(handle) => {
+                handle.with(|worker| self.post_nbi(|| flush_worker(worker), post))
+            }
+            WorkerHandle::Multi(handle) => post_nbi_counted(
+                &self.nbi_released_multi,
+                || handle.flush().map_err(Error::from),
+                post,
+            ),
+        }
     }
 
     /// One nbi post under the released-request bound (see
@@ -540,11 +654,13 @@ impl UcxTransport {
     /// nothing is kept per operation, only this count, which never
     /// exceeds `NBI_OUTSTANDING_BOUND - 1` when a post returns.
     ///
-    /// Runs inside the post's `with` closure (one worker touch per post).
+    /// Runs inside the post's `with` closure (one worker touch per post),
+    /// on the Single and Serialized handles ([`Self::post_nbi_default`]).
     /// Under `progress-thread` that means the bound drain holds the
     /// `LockedWorker` mutex across its flush wait, exactly as `quiet` does:
     /// ucx-rs's flush request borrows the worker for the closure, so the
-    /// wait cannot release the lock between rounds.
+    /// wait cannot release the lock between rounds. The Multi handle's
+    /// drain is [`MultiWorker::flush`], which holds no lock.
     fn post_nbi(
         &self,
         drain: impl FnOnce() -> Result<()>,
@@ -552,6 +668,34 @@ impl UcxTransport {
     ) -> Result<()> {
         post_nbi_counted(&self.nbi_released, drain, post)
     }
+}
+
+/// [`Transport::quiet`]'s body on `worker`, against the default
+/// context's released-nbi count for the published handle.
+///
+/// Every endpoint in `eps` is flushed to remote completion; at least one
+/// progress round runs per call (when every flush completed inline, one
+/// [`progress_after_immediate`] round, #102). `released` is observed
+/// before the flushes, which complete every request released before
+/// them, and only that observation is retired. On a [`OneThread`] count
+/// the load is dead in a release build (`retire` stores zero): the code
+/// the Single and Serialized arms always ran.
+#[inline]
+fn quiet_on<C: Counter>(
+    worker: &ucx_sys::worker::Worker,
+    eps: &[&UcxPeerEndpoint],
+    released: &C,
+) -> Result<()> {
+    let seen = released.get();
+    let mut progressed = false;
+    for peer in eps {
+        progressed |= flush_endpoint(&peer.endpoint, worker)?;
+    }
+    if !progressed {
+        progress_after_immediate(worker);
+    }
+    released.retire(seen);
+    Ok(())
 }
 
 /// [`UcxTransport::post_nbi`] against a caller-owned released-request
@@ -671,7 +815,11 @@ impl Rounds for OwnRounds {
 /// held [`locked::LockedWorker`] mutex: a Serialized context's closure
 /// holds the context's mutex and this takes the default's, in that
 /// order only (nothing takes the default's and then a context's). The
-/// `progress-thread` thread takes the default's mutex alone.
+/// `progress-thread` thread takes the default's mutex alone. At
+/// MULTIPLE the default is a [`WorkerHandle::Multi`]: this round takes
+/// no crate lock, so a PRIVATE context's waiter on one thread and other
+/// threads' calls progress the default worker side by side (design §3,
+/// "Progress, including `SHMEM_CTX_PRIVATE`").
 struct CtxRounds<'a> {
     default: &'a WorkerHandle,
 }
@@ -789,11 +937,16 @@ fn complete_fetch_with<T: ucx_sys::rma::AmoWord, R: Rounds>(
 ///
 /// The granted mode is queried, not trusted. A FUNNELED/SINGLE request
 /// that is granted anything but Single fails: that would put a lock on
-/// the path that must stay lock-free. A SERIALIZED/MULTIPLE request that
-/// is granted only Single publishes `StWorker` and a FUNNELED ceiling,
-/// so init can report the honest lower level instead of failing. The
-/// `progress-thread` feature still fails in that case: its thread cannot
-/// share a Single worker.
+/// the path that must stay lock-free. A SERIALIZED request that is
+/// granted only Single publishes `StWorker` and a FUNNELED ceiling, so
+/// init can report the honest lower level instead of failing. A
+/// MULTIPLE request asks for `Multi` first; a UCX built without
+/// `--enable-mt` grants Single for it (UCX 1.20 `ucp_worker_create` sets
+/// the MULTI flag only `#if ENABLE_MT`), so that worker is destroyed and
+/// a `Serialized` one is created instead, and the request is answered as
+/// a SERIALIZED one would be. The `progress-thread` feature still fails
+/// when no threaded mode is granted: its thread cannot share a Single
+/// worker.
 fn open_transport(
     estimated_num_eps: usize,
     requested: crate::thread::ThreadLevel,
@@ -813,18 +966,16 @@ fn open_transport(
     let mut context = Context::new(&config, &params).map_err(Error::from)?;
     drop(config);
 
-    let worker_params = ucx_sys::worker::ParamsBuilder::new()
-        .thread_mode(ucx_mode_for(requested))
-        .build();
-    let worker = context.worker_create(&worker_params).map_err(Error::from)?;
+    let mode = ucx_mode_for(requested);
+    let (mut worker, mut granted) = create_worker(&mut context, mode)?;
+    if matches!(mode, ucx_sys::ThreadMode::Multi) && !matches!(granted, ucx_sys::ThreadMode::Multi)
+    {
+        // No Multi grant (a non-MT UCX): fall back to what a SERIALIZED
+        // request gets. The refused worker drops (destroyed) first.
+        drop(worker);
+        (worker, granted) = create_worker(&mut context, ucx_sys::ThreadMode::Serialized)?;
+    }
     let packed_address = worker.pack_address().map_err(Error::from)?.to_vec();
-    let granted = worker
-        .query(ucx_sys::worker::WorkerAttrFields::THREAD_MODE)
-        .map_err(Error::from)?
-        .thread_mode
-        .ok_or(Error::Internal(
-            "UCX worker query omitted the granted thread mode",
-        ))?;
     let (handle, ceiling) = wrap_granted_worker(worker, requested, granted)?;
     Ok(UcxTransport {
         context: std::sync::Mutex::new(context),
@@ -837,16 +988,42 @@ fn open_transport(
         packed_address,
         outstanding: Arc::new(OutstandingRequests::default()),
         nbi_released: Counter::zero(),
+        nbi_released_multi: Counter::zero(),
     })
 }
 
+/// A worker on `context` requested in `mode`, and the mode UCX granted.
+fn create_worker(
+    context: &mut Context,
+    mode: ucx_sys::ThreadMode,
+) -> Result<(ucx_sys::worker::Worker, ucx_sys::ThreadMode)> {
+    let worker_params = ucx_sys::worker::ParamsBuilder::new()
+        .thread_mode(mode)
+        .build();
+    let worker = context.worker_create(&worker_params).map_err(Error::from)?;
+    let granted = worker
+        .query(ucx_sys::worker::WorkerAttrFields::THREAD_MODE)
+        .map_err(Error::from)?
+        .thread_mode
+        .ok_or(Error::Internal(
+            "UCX worker query omitted the granted thread mode",
+        ))?;
+    Ok((worker, granted))
+}
+
 /// Wrap `worker` in the handle the grant actually supports.
+///
+/// A Multi grant for a MULTIPLE request is the only path to
+/// [`WorkerHandle::Multi`] and the MULTIPLE ceiling; ucx-rs's
+/// `MultiWorker::new` re-checks the grant. A Multi grant for any other
+/// request (SERIALIZED, or a progress-thread SINGLE/FUNNELED request) is
+/// wrapped in the mutex as before, with a SERIALIZED ceiling.
 fn wrap_granted_worker(
     worker: ucx_sys::worker::Worker,
     requested: crate::thread::ThreadLevel,
     granted: ucx_sys::ThreadMode,
 ) -> Result<(WorkerHandle, crate::thread::ThreadLevel)> {
-    let want_serialized = wants_serialized_worker(requested);
+    let want_threaded = wants_threaded_worker(requested);
     match granted {
         ucx_sys::ThreadMode::Single => {
             if cfg!(feature = "progress-thread") {
@@ -859,22 +1036,36 @@ fn wrap_granted_worker(
             let handle = WorkerHandle::Single(StWorker::new(worker).map_err(Error::from)?);
             Ok((handle, crate::thread::ThreadLevel::Funneled))
         }
+        ucx_sys::ThreadMode::Multi if requested == crate::thread::ThreadLevel::Multiple => {
+            let handle = WorkerHandle::Multi(MultiWorker::new(worker).map_err(Error::from)?);
+            Ok((handle, crate::thread::ThreadLevel::Multiple))
+        }
         ucx_sys::ThreadMode::Serialized | ucx_sys::ThreadMode::Multi => {
-            if !want_serialized {
+            if !want_threaded {
                 return Err(Error::Internal(
                     "UCX granted a threaded worker for a SINGLE or FUNNELED request; refusing to put a lock on that path",
                 ));
             }
             let handle =
                 WorkerHandle::Serialized(locked::LockedWorker::new(worker).map_err(Error::from)?);
-            // Multi is stronger than Serialized. This slice still does not
-            // advertise MULTIPLE (slice 25). The ceiling stops at Serialized.
+            // Behind the mutex: SERIALIZED, whatever UCX granted.
             Ok((handle, crate::thread::ThreadLevel::Serialized))
         }
         ucx_sys::ThreadMode::Unknown | _ => Err(Error::Internal(
             "UCX worker query returned an unknown thread mode",
         )),
     }
+}
+
+/// Run `$body` with `$c` bound to the [`UcxCtx`] inside a [`UcxContext`],
+/// whichever state model it has (the two arms are the same generic code).
+macro_rules! on_ctx {
+    ($ctx:expr, $c:ident => $body:expr) => {
+        match $ctx {
+            UcxContext::OneThread($c) => $body,
+            UcxContext::Shareable($c) => $body,
+        }
+    };
 }
 
 impl Transport for UcxTransport {
@@ -1148,21 +1339,19 @@ impl Transport for UcxTransport {
     /// round runs per call: when every flush completed inline, one
     /// [`progress_after_immediate`] round (#102).
     fn quiet(&self, eps: &[&Self::Ep]) -> Result<()> {
-        self.worker.with(|worker| {
-            // Observed before the flushes, which complete every request
-            // released before them. On this `OneThread` count the load is
-            // dead in a release build (`retire` stores zero).
-            let released = self.nbi_released.get();
-            let mut progressed = false;
-            for peer in eps {
-                progressed |= flush_endpoint(&peer.endpoint, worker)?;
+        match &self.worker {
+            WorkerHandle::Single(handle) => {
+                handle.with(|worker| quiet_on(worker, eps, &self.nbi_released))
             }
-            if !progressed {
-                progress_after_immediate(worker);
+            WorkerHandle::Serialized(handle) => {
+                handle.with(|worker| quiet_on(worker, eps, &self.nbi_released))
             }
-            self.nbi_released.retire(released);
-            Ok(())
-        })
+            // No lock: each endpoint flush is a post + progress loop on
+            // this thread; other threads keep posting meanwhile (their
+            // later posts are not waited on). The Shareable count retires
+            // only what was observed before the flushes.
+            WorkerHandle::Multi(handle) => quiet_on(handle.worker(), eps, &self.nbi_released_multi),
+        }
     }
 
     /// Complete outstanding RMA operations for one PE: the per-endpoint
@@ -1191,11 +1380,23 @@ impl Transport for UcxTransport {
     /// Fence and round run in one `with` closure: one lock acquisition
     /// under `progress-thread`, as before.
     fn fence(&self) -> Result<()> {
-        self.worker.with(|worker| {
-            worker.fence().map_err(Error::from)?;
-            progress_after_immediate(worker);
-            Ok(())
-        })
+        match &self.worker {
+            // A Multi worker's `ucp_worker_fence` would wait holding UCX's
+            // worker lock (strong mode, UCX 1.20's `auto` default), which
+            // stops every other thread on the default context: the
+            // flush-driven `MultiWorker::fence` holds no lock while it
+            // waits (§shmem_fence permits completion as the ordering).
+            WorkerHandle::Multi(handle) => {
+                handle.fence().map_err(Error::from)?;
+                progress_after_immediate(handle.worker());
+                Ok(())
+            }
+            _ => self.worker.with(|worker| {
+                worker.fence().map_err(Error::from)?;
+                progress_after_immediate(worker);
+                Ok(())
+            }),
+        }
     }
 
     /// Strict AMO: post the request and drive it to completion inside
@@ -1382,122 +1583,193 @@ impl Transport for UcxTransport {
         failures
     }
 
-    type Ctx = UcxCtx;
+    type Ctx = UcxContext;
 
     /// A worker of the context's own on the process `ucp_context`
-    /// ([`UcxCtx::open`]), in the [`OneThread`] state model: every
-    /// context this build can create is entered by one thread at a time
-    /// (MULTIPLE is not provided; slice 25 adds the shareable arm).
+    /// ([`UcxCtx::open`]). The state model follows `threading`, chosen
+    /// here once: [`CtxThreading::Multi`](crate::transport::CtxThreading::Multi)
+    /// (a shareable context at MULTIPLE) gets a Multi worker with
+    /// [`Shareable`] state, because several threads enter it at once;
+    /// Single and Serialized contexts are entered by one thread at a time
+    /// and get [`OneThread`] state, the code they ran before slice 25.
     fn ctx_create(
         &self,
         threading: crate::transport::CtxThreading,
         peers: Arc<[PeerRecord]>,
-    ) -> Result<UcxCtx> {
-        UcxCtx::open(self, threading, peers)
+    ) -> Result<UcxContext> {
+        use crate::transport::CtxThreading;
+        match threading {
+            CtxThreading::Multi => {
+                UcxCtx::<Shareable>::open(self, threading, peers).map(UcxContext::Shareable)
+            }
+            CtxThreading::Single | CtxThreading::Serialized => {
+                UcxCtx::<OneThread>::open(self, threading, peers).map(UcxContext::OneThread)
+            }
+        }
     }
 
     /// [`UcxCtx::destroy`].
-    fn ctx_destroy(&self, ctx: UcxCtx) -> Result<()> {
-        ctx.destroy(self)
+    fn ctx_destroy(&self, ctx: UcxContext) -> Result<()> {
+        match ctx {
+            UcxContext::OneThread(ctx) => ctx.destroy(self),
+            UcxContext::Shareable(ctx) => ctx.destroy(self),
+        }
     }
 
-    fn ctx_put_blocking(&self, ctx: &UcxCtx, pe: u32, data: &[u8], target: SymAddr) -> Result<()> {
-        ctx.put_blocking(self, pe, data, target)
+    fn ctx_put_blocking(
+        &self,
+        ctx: &UcxContext,
+        pe: u32,
+        data: &[u8],
+        target: SymAddr,
+    ) -> Result<()> {
+        on_ctx!(ctx, c => c.put_blocking(self, pe, data, target))
     }
 
     fn ctx_get_blocking(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         buf: &mut [u8],
         target: SymAddr,
     ) -> Result<()> {
-        ctx.get_blocking(self, pe, buf, target)
+        on_ctx!(ctx, c => c.get_blocking(self, pe, buf, target))
     }
 
     /// [`UcxCtx::put_nbi`].
     unsafe fn ctx_put_nbi(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         source: *const u8,
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
         // SAFETY: forwarded caller contract (`Transport::ctx_put_nbi`).
-        unsafe { ctx.put_nbi(self, pe, source, len, target) }
+        on_ctx!(ctx, c => unsafe { c.put_nbi(self, pe, source, len, target) })
     }
 
     /// [`UcxCtx::get_nbi`].
     unsafe fn ctx_get_nbi(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         dest: *mut u8,
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
         // SAFETY: forwarded caller contract (`Transport::ctx_get_nbi`).
-        unsafe { ctx.get_nbi(self, pe, dest, len, target) }
+        on_ctx!(ctx, c => unsafe { c.get_nbi(self, pe, dest, len, target) })
     }
 
     fn ctx_amo(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         op: AmoOp,
         width: AmoWidth,
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        ctx.amo(self, pe, op, width, operand, target)
+        on_ctx!(ctx, c => c.amo(self, pe, op, width, operand, target))
     }
 
     /// [`UcxCtx::amo_post`].
     fn ctx_amo_post(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         op: AmoPostOp,
         width: AmoWidth,
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        ctx.amo_post(self, pe, op, width, operand, target)
+        on_ctx!(ctx, c => c.amo_post(self, pe, op, width, operand, target))
     }
 
     fn ctx_amo_fetch(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         op: FetchAmoOp,
         width: AmoWidth,
         operand: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        ctx.amo_fetch(self, pe, op, width, operand, target)
+        on_ctx!(ctx, c => c.amo_fetch(self, pe, op, width, operand, target))
     }
 
     fn ctx_amo_cswap(
         &self,
-        ctx: &UcxCtx,
+        ctx: &UcxContext,
         pe: u32,
         width: AmoWidth,
         expected: u64,
         replacement: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        ctx.amo_cswap(self, pe, width, expected, replacement, target)
+        on_ctx!(ctx, c => c.amo_cswap(self, pe, width, expected, replacement, target))
     }
 
     /// [`UcxCtx::quiet`].
-    fn ctx_quiet(&self, ctx: &UcxCtx) -> Result<()> {
-        ctx.quiet(self)
+    fn ctx_quiet(&self, ctx: &UcxContext) -> Result<()> {
+        on_ctx!(ctx, c => c.quiet(self))
     }
 
     /// [`UcxCtx::fence`].
-    fn ctx_fence(&self, ctx: &UcxCtx) -> Result<()> {
-        ctx.fence(self)
+    fn ctx_fence(&self, ctx: &UcxContext) -> Result<()> {
+        on_ctx!(ctx, c => c.fence(self))
+    }
+}
+
+/// A non-default UCX context's resources, in the state model its
+/// threading fixed at `ctx_create` ([`Transport::ctx_create`]):
+/// [`OneThread`] for a Single (PRIVATE, or shareable at SINGLE/FUNNELED)
+/// or Serialized context, [`Shareable`] for a Multi one (a shareable
+/// context at MULTIPLE, on a [`WorkerHandle::Multi`] worker). The arm is
+/// matched once per context call; the no-ctx path never sees this type.
+///
+/// `!Send + !Sync` like [`UcxCtx`] (the `OneThread` arm's `Cell`s, its
+/// `StWorker`). A Multi context is entered from several threads through
+/// `crate::ctx`'s slot table, under that module's soundness notes: its
+/// worker is MULTI-granted, its counts and endpoint slots are atomics and
+/// `OnceLock`s, and its other fields are immutable after create.
+#[derive(Debug)]
+pub(crate) enum UcxContext {
+    /// One thread at a time: `Cell` / `OnceCell` state.
+    OneThread(UcxCtx<OneThread>),
+    /// Several threads at once: `AtomicU64` / `OnceLock` state on a Multi
+    /// worker.
+    Shareable(UcxCtx<Shareable>),
+}
+
+impl UcxContext {
+    /// True when this context's worker is the lock-free `StWorker`.
+    #[cfg(test)]
+    pub(crate) fn uses_st_worker(&self) -> bool {
+        on_ctx!(self, c => c.uses_st_worker())
+    }
+
+    /// True when this context's worker is ucx-rs `MultiWorker`.
+    #[cfg(test)]
+    pub(crate) fn uses_multi_worker(&self) -> bool {
+        on_ctx!(self, c => c.worker.is_multi())
+    }
+
+    /// How many PEs this context has connected to so far (test-only).
+    #[cfg(test)]
+    pub(crate) fn connected_peers(&self) -> usize {
+        on_ctx!(self, c => c.connected_peers())
+    }
+
+    /// The [`OneThread`] context inside (test-only; panics on a
+    /// Shareable one).
+    #[cfg(test)]
+    fn one(&self) -> &UcxCtx<OneThread> {
+        match self {
+            UcxContext::OneThread(ctx) => ctx,
+            UcxContext::Shareable(_) => panic!("a Shareable context, not a OneThread one"),
+        }
     }
 }
 
@@ -1526,11 +1798,10 @@ impl Transport for UcxTransport {
 ///
 /// `M` ([`StateModel`]) holds the context's own bookkeeping: the
 /// endpoint table (filled on first touch) and the released-nbi count.
-/// Every context [`Transport::ctx_create`] makes is [`OneThread`]
-/// (`OnceCell`, `Cell<u64>`). [`crate::transport::state::Shareable`]
-/// (`OnceLock`, `AtomicU64`) is the same code over `Sync` state, for the
-/// shareable MULTIPLE context slice 25 creates on a Multi worker; until
-/// then only the unit tests build one.
+/// Single and Serialized contexts are [`OneThread`] (`OnceCell`,
+/// `Cell<u64>`); a Multi context (a shareable context at MULTIPLE) is
+/// [`Shareable`] (`OnceLock`, `AtomicU64`), the same code over `Sync`
+/// state. [`Transport::ctx_create`] fixes the pairing ([`UcxContext`]).
 ///
 /// ## Threading
 ///
@@ -1538,9 +1809,12 @@ impl Transport for UcxTransport {
 /// and for a shareable context at SINGLE/FUNNELED: one thread enters,
 /// which `crate::ctx` checks (the creator thread) before every call.
 /// [`WorkerHandle::Serialized`] (`LockedWorker`) for SERIALIZED: any
-/// thread, never two at once (the program's promise). `!Send + !Sync`
-/// in every state model, like [`UcxTransport`]: the Single worker is
-/// master-thread-only and `LockedWorker` is pinned `!Send + !Sync`.
+/// thread, never two at once (the program's promise).
+/// [`WorkerHandle::Multi`] (`MultiWorker`, no crate lock) for a shareable
+/// context at MULTIPLE: several threads at once; no wait holds a lock
+/// between its rounds. `!Send + !Sync` in every state model, like
+/// [`UcxTransport`]: the Single worker is master-thread-only and
+/// `LockedWorker` is pinned `!Send + !Sync`.
 ///
 /// ## Field drop order is load-bearing
 ///
@@ -1579,9 +1853,14 @@ impl<M: StateModel> UcxCtx<M> {
     /// the mode `threading` names. The granted mode is queried, not
     /// trusted: a SERIALIZED request granted only Single fails
     /// (recoverably) instead of handing a lock-free worker to callers on
-    /// several threads. A Single request granted a threaded mode is
+    /// several threads, and a Multi request granted anything but Multi
+    /// fails (recoverably) instead of handing several threads a locked or
+    /// single-thread worker. A Single request granted a threaded mode is
     /// wrapped in the mutex (correct, only slower). No endpoint is
     /// created here: each PE's is created on first touch.
+    ///
+    /// `M` must be [`Shareable`] for a Multi `threading`
+    /// ([`Transport::ctx_create`] is the one caller that pairs them).
     fn open(
         transport: &UcxTransport,
         threading: crate::transport::CtxThreading,
@@ -1591,6 +1870,7 @@ impl<M: StateModel> UcxCtx<M> {
         let mode = match threading {
             CtxThreading::Single => ucx_sys::ThreadMode::Single,
             CtxThreading::Serialized => ucx_sys::ThreadMode::Serialized,
+            CtxThreading::Multi => ucx_sys::ThreadMode::Multi,
         };
         let params = ucx_sys::worker::ParamsBuilder::new()
             .thread_mode(mode)
@@ -1608,6 +1888,14 @@ impl<M: StateModel> UcxCtx<M> {
         let worker = match (threading, granted) {
             (CtxThreading::Single, ucx_sys::ThreadMode::Single) => {
                 WorkerHandle::Single(StWorker::new(worker).map_err(Error::from)?)
+            }
+            (CtxThreading::Multi, ucx_sys::ThreadMode::Multi) => {
+                WorkerHandle::Multi(MultiWorker::new(worker).map_err(Error::from)?)
+            }
+            (CtxThreading::Multi, _) => {
+                return Err(Error::Internal(
+                    "UCX did not grant ThreadMode::Multi for a shareable context worker at MULTIPLE",
+                ));
             }
             (_, ucx_sys::ThreadMode::Serialized | ucx_sys::ThreadMode::Multi) => {
                 WorkerHandle::Serialized(locked::LockedWorker::new(worker).map_err(Error::from)?)
@@ -2515,6 +2803,9 @@ impl PutOpHandle for UcxPutOp {
         // SAFETY of the handle touch: this closure is `WorkerHandle::with`.
         // The Single arm holds no lock (FUNNELED: init thread only). The
         // Serialized arm already holds the worker mutex for the closure.
+        // The Multi arm holds no lock: UCX granted MULTI, so another
+        // thread's concurrent call on the worker is UCX's documented use
+        // (the request itself stays on this thread: `UcxPutOp` is `!Send`).
         // The request was posted on this worker, whose allocation this
         // request co-owns.
         let (still, outcome) = self.worker.with(|worker| {
@@ -2587,8 +2878,8 @@ impl crate::transport::GetOpHandle for UcxGetOp {
         };
         // SAFETY of the handle touch: as in `UcxPutOp::poll`. The closure
         // is `WorkerHandle::with` (no lock on the Single arm; the mutex is
-        // already held on the Serialized arm) and the worker
-        // outlives this request.
+        // already held on the Serialized arm; no lock, MULTI-covered, on
+        // the Multi arm) and the worker outlives this request.
         let (still, outcome) = self.worker.with(|worker| {
             // Progress guarantee: every poll advances the worker first.
             worker.progress();
@@ -2832,7 +3123,8 @@ mod tests {
     /// the advertised level for a FUNNELED request stays FUNNELED.
     ///
     /// A SERIALIZED request publishes `LockedWorker` and provides
-    /// SERIALIZED, including when the request was MULTIPLE (not advertised).
+    /// SERIALIZED; so does a MULTIPLE request when UCX does not grant
+    /// `ThreadMode::Multi` (a non-MT UCX).
     /// A SINGLE request stays on `StWorker` unless `progress-thread` is on,
     /// and still provides SINGLE.
     #[test]
@@ -2881,19 +3173,19 @@ mod tests {
             serialized.provided_thread_level(ThreadLevel::Serialized),
             ThreadLevel::Serialized
         );
-        // MULTIPLE is not advertised. The same Serialized worker is the
-        // honest lower level until slice 25.
-        let multiple = UcxTransport::new_with_thread_level(1, ThreadLevel::Multiple)
-            .expect("multiple request");
-        assert!(!multiple.uses_st_worker());
-        assert_eq!(
-            multiple.provided_thread_level(ThreadLevel::Multiple),
-            ThreadLevel::Serialized
-        );
-        assert_ne!(
-            multiple.provided_thread_level(ThreadLevel::Multiple),
-            ThreadLevel::Multiple
-        );
+        // MULTIPLE without a Multi grant (a non-MT UCX) is answered with
+        // the same Serialized worker; with one, see
+        // `multiple_request_publishes_multiworker_when_ucx_grants_multi`.
+        if !ucx_grants_multi("default_worker_is_stworker_and_serialized_follows_the_request") {
+            let multiple = UcxTransport::new_with_thread_level(1, ThreadLevel::Multiple)
+                .expect("multiple request");
+            assert!(!multiple.uses_st_worker());
+            assert!(!multiple.uses_multi_worker());
+            assert_eq!(
+                multiple.provided_thread_level(ThreadLevel::Multiple),
+                ThreadLevel::Serialized
+            );
+        }
 
         #[cfg(not(feature = "progress-thread"))]
         {
@@ -4063,23 +4355,23 @@ mod tests {
         assert!(!serialized.uses_st_worker(), "Serialized is LockedWorker");
         assert!(single.uses_st_worker());
 
-        serialized.nbi_released.set(5);
-        single.nbi_released.set(6);
+        serialized.one().nbi_released.set(5);
+        single.one().nbi_released.set(6);
         lb.transport.nbi_released.set(7);
         lb.transport.quiet(&[&lb.peer]).expect("default quiet");
         assert_eq!(lb.transport.nbi_released.get(), 0);
-        assert_eq!(serialized.nbi_released.get(), 5);
-        assert_eq!(single.nbi_released.get(), 6);
+        assert_eq!(serialized.one().nbi_released.get(), 5);
+        assert_eq!(single.one().nbi_released.get(), 6);
 
         lb.transport.nbi_released.set(7);
         lb.transport
             .ctx_quiet(&serialized)
             .expect("serialized quiet");
-        assert_eq!(serialized.nbi_released.get(), 0);
-        assert_eq!(single.nbi_released.get(), 6);
+        assert_eq!(serialized.one().nbi_released.get(), 0);
+        assert_eq!(single.one().nbi_released.get(), 6);
         assert_eq!(lb.transport.nbi_released.get(), 7);
         lb.transport.ctx_quiet(&single).expect("single quiet");
-        assert_eq!(single.nbi_released.get(), 0);
+        assert_eq!(single.one().nbi_released.get(), 0);
         assert_eq!(lb.transport.nbi_released.get(), 7);
         lb.transport.nbi_released.set(0);
 
@@ -4114,6 +4406,9 @@ mod tests {
         <StWorker as AmbiguousIfSend<_>>::send_check();
         <UcxTransport as AmbiguousIfSync<_>>::sync_check();
         <UcxCtx as AmbiguousIfSync<_>>::sync_check();
+        <UcxContext as AmbiguousIfSync<_>>::sync_check();
+        <WorkerHandle as AmbiguousIfSync<_>>::sync_check();
+        <WorkerHandle as AmbiguousIfSend<_>>::send_check();
     }
 
     /// Slice 21 acceptance (UCX): two contexts do not share
@@ -4127,9 +4422,10 @@ mod tests {
     /// `OnceLock` endpoint slots) over the same code. A mutant that
     /// shares one count, or resets every count in any quiet, fails.
     ///
-    /// What it does not show: two threads on one shareable context (no
-    /// Multi worker exists until slice 25; `state::tests` hammers the
-    /// shareable count itself from eight threads).
+    /// What it does not show: two threads on one shareable context (see
+    /// `multi_context_serves_two_threads_at_once`, which needs a UCX that
+    /// grants `ThreadMode::Multi`; `state::tests` hammers the shareable
+    /// count itself from eight threads).
     #[test]
     fn two_contexts_do_not_share_nbi_released() {
         use crate::transport::CtxThreading;
@@ -4244,5 +4540,617 @@ mod tests {
             "the wait loops ran their no-table-lock check"
         );
         ctx.destroy(t).expect("destroy");
+    }
+
+    // ── MULTIPLE (slice 25) ─────────────────────────────────────────────
+
+    /// Set to `1` to make the MULTIPLE tests below FAIL instead of skip
+    /// when this UCX library does not grant `ThreadMode::Multi` (a UCX
+    /// built without `--enable-mt`; Beast's MT build is `~/.local/ucx-mt`).
+    /// Not named `UCX_*`: UCX warns about unknown `UCX_*` variables.
+    const REQUIRE_MT: &str = "OPENSHMEM_RS_TEST_REQUIRE_MT";
+
+    /// Whether this process's UCX grants `ThreadMode::Multi`, asked
+    /// directly (a fresh context and worker), not through the code under
+    /// test. With [`REQUIRE_MT`]`=1`, a refusal panics.
+    fn ucx_grants_multi(test: &str) -> bool {
+        let config = context::Config::read("", "").expect("UCX config");
+        let params = context::ParamsBuilder::new()
+            .features(context::Flags::Rma)
+            .mt_workers_shared(1)
+            .build();
+        let mut context = Context::new(&config, &params).expect("UCX context");
+        let (worker, granted) =
+            create_worker(&mut context, ucx_sys::ThreadMode::Multi).expect("probe worker");
+        drop(worker);
+        let multi = matches!(granted, ucx_sys::ThreadMode::Multi);
+        if !multi {
+            assert_ne!(
+                std::env::var(REQUIRE_MT).as_deref(),
+                Ok("1"),
+                "{test}: {REQUIRE_MT}=1 but UCX granted {granted:?} for a Multi request \
+                 (is LD_LIBRARY_PATH an --enable-mt UCX first?)"
+            );
+            eprintln!(
+                "{test}: UCX granted {granted:?} for a Multi request (built without \
+                 --enable-mt); the MULTIPLE-path checks are skipped. Set {REQUIRE_MT}=1 to \
+                 make this a failure."
+            );
+        }
+        multi
+    }
+
+    /// A MULTIPLE transport on a Multi grant, or `None` (skipped, see
+    /// [`ucx_grants_multi`]).
+    fn multi_transport(test: &str) -> Option<UcxTransport> {
+        if !ucx_grants_multi(test) {
+            return None;
+        }
+        let transport =
+            UcxTransport::new_with_thread_level(1, crate::thread::ThreadLevel::Multiple)
+                .expect("init_thread(MULTIPLE) transport");
+        assert!(
+            transport.uses_multi_worker(),
+            "{test}: UCX grants Multi, so init_thread(MULTIPLE) must publish MultiWorker"
+        );
+        Some(transport)
+    }
+
+    /// The test-only consumer boundary for MULTIPLE: shares a reference
+    /// across scoped threads, as the C API's snapshot pointer does.
+    ///
+    /// The UCX types are deliberately `!Sync` (the public wrappers must not
+    /// license concurrent safe calls). Each use below wraps a transport
+    /// whose published handle is [`WorkerHandle::Multi`] (checked before
+    /// sharing), endpoints created on that worker, or a context whose
+    /// handle is Multi; the MULTI grant and the `Shareable` state are the
+    /// soundness argument, exactly as for `crate::init`'s snapshot.
+    struct AcrossThreads<'a, T>(&'a T);
+    // SAFETY: see the type docs; every wrapped value is entered only
+    // through a MULTI-granted worker's handle and atomics, and outlives the
+    // scope its threads run in.
+    unsafe impl<T> Send for AcrossThreads<'_, T> {}
+    // SAFETY: as `Send`.
+    unsafe impl<T> Sync for AcrossThreads<'_, T> {}
+
+    /// Moves a value created on one thread to another (the silent-peer
+    /// child's endpoint, closed on a helper thread while the creating
+    /// thread progresses the peer). The endpoint lives on a MULTI-granted
+    /// worker, which UCX lets any thread use; nothing else holds it.
+    struct MoveAcross<T>(T);
+    // SAFETY: see the type docs.
+    unsafe impl<T> Send for MoveAcross<T> {}
+
+    /// Acceptance 1 (UCX half): `init_thread(MULTIPLE)` publishes ucx-rs
+    /// `MultiWorker` and provides MULTIPLE when UCX grants
+    /// `ThreadMode::Multi`; when it does not (non-MT UCX) the same request
+    /// publishes `LockedWorker` and provides SERIALIZED, never MULTIPLE.
+    /// A SERIALIZED request never gets the Multi handle or MULTIPLE, MT or
+    /// not (a mutex is not MULTIPLE), and `shmem_init` stays `StWorker`
+    /// (without `progress-thread`; with it, the Serialized `LockedWorker`).
+    ///
+    /// Red on main: there `init_thread(MULTIPLE)` provides SERIALIZED
+    /// whatever UCX grants. Run with `OPENSHMEM_RS_TEST_REQUIRE_MT=1` and
+    /// an MT UCX first in `LD_LIBRARY_PATH` to make the Multi rows binding.
+    #[test]
+    fn multiple_request_publishes_multiworker_when_ucx_grants_multi() {
+        use crate::thread::ThreadLevel;
+        let multi =
+            ucx_grants_multi("multiple_request_publishes_multiworker_when_ucx_grants_multi");
+        let multiple = UcxTransport::new_with_thread_level(1, ThreadLevel::Multiple)
+            .expect("init_thread(MULTIPLE) transport");
+        if multi {
+            assert!(
+                multiple.uses_multi_worker(),
+                "a Multi grant publishes MultiWorker"
+            );
+            assert!(!multiple.uses_st_worker());
+            assert_eq!(granted_mode(&multiple), ucx_sys::ThreadMode::Multi);
+            assert_eq!(
+                multiple.provided_thread_level(ThreadLevel::Multiple),
+                ThreadLevel::Multiple
+            );
+            // The same transport answers a lower request with that level.
+            assert_eq!(
+                multiple.provided_thread_level(ThreadLevel::Serialized),
+                ThreadLevel::Serialized
+            );
+        } else {
+            assert!(!multiple.uses_multi_worker());
+            assert!(
+                !multiple.uses_st_worker(),
+                "the fallback is the Serialized LockedWorker"
+            );
+            assert_eq!(granted_mode(&multiple), ucx_sys::ThreadMode::Serialized);
+            assert_eq!(
+                multiple.provided_thread_level(ThreadLevel::Multiple),
+                ThreadLevel::Serialized
+            );
+        }
+        let serialized = UcxTransport::new_with_thread_level(1, ThreadLevel::Serialized)
+            .expect("init_thread(SERIALIZED) transport");
+        assert!(
+            !serialized.uses_multi_worker(),
+            "SERIALIZED is never the Multi handle"
+        );
+        assert_eq!(
+            serialized.provided_thread_level(ThreadLevel::Multiple),
+            ThreadLevel::Serialized,
+            "a locked worker's ceiling stops at SERIALIZED"
+        );
+        let funneled = UcxTransport::new(1).expect("shmem_init transport");
+        assert!(!funneled.uses_multi_worker());
+        #[cfg(not(feature = "progress-thread"))]
+        assert!(funneled.uses_st_worker(), "shmem_init publishes StWorker");
+        assert_eq!(
+            funneled.provided_thread_level(ThreadLevel::Funneled),
+            ThreadLevel::Funneled
+        );
+    }
+
+    /// Two threads at once on the MULTIPLE default context (loopback):
+    /// strict, fetching and posted AMOs, blocking and nbi puts, gets,
+    /// quiet and fence, interleaved on both threads with no lock. Every
+    /// fetch-add is counted once, every word lands, and the released-nbi
+    /// accounting is the Shareable count's alone (the one-thread `Cell`
+    /// is never touched on the Multi handle). Then a shareable context
+    /// (Multi worker, Shareable state) entered by both threads at once,
+    /// first touch included, and a PRIVATE context per thread (`StWorker`,
+    /// created, used and destroyed on its thread, its waits progressing
+    /// the Multi default worker).
+    ///
+    /// What it does not show: that a blocked wait does not stop the other
+    /// thread (loopback completes in-call; see
+    /// `multi_quiet_blocked_on_a_silent_peer_does_not_stop_another_thread`).
+    #[test]
+    fn multi_context_serves_two_threads_at_once() {
+        use crate::transport::CtxThreading;
+        const ROUNDS: usize = 500;
+        let Some(transport) = multi_transport("multi_context_serves_two_threads_at_once") else {
+            return;
+        };
+        let lb = loopback(transport);
+        let counter = SymAddr::heap(2048);
+        let shared = AcrossThreads(&lb);
+        std::thread::scope(|scope| {
+            for thread in 0..2_u8 {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let lb = shared.0;
+                    let t = &lb.transport;
+                    let slot = 256 * thread as usize;
+                    let source = [thread + 1; 64];
+                    for round in 0..ROUNDS {
+                        t.amo_fetch(&lb.peer, FetchAmoOp::Add, AmoWidth::W64, 1, counter)
+                            .expect("fetch-add");
+                        t.amo_post(&lb.peer, AmoPostOp::Add, AmoWidth::W64, 1, counter)
+                            .expect("posted add");
+                        t.put_blocking(&lb.peer, &[thread + 1; 8], SymAddr::heap(slot))
+                            .expect("put");
+                        // SAFETY: `source` lives, unmodified, past the
+                        // quiet right below.
+                        unsafe {
+                            t.put_nbi(&lb.peer, source.as_ptr(), 64, SymAddr::heap(slot + 64))
+                        }
+                        .expect("nbi put");
+                        if round % 16 == 0 {
+                            t.fence().expect("fence");
+                        }
+                        t.quiet(&[&lb.peer]).expect("quiet");
+                        let mut back = [0_u8; 8];
+                        t.get_blocking(&lb.peer, &mut back, SymAddr::heap(slot))
+                            .expect("get");
+                        assert_eq!(back, [thread + 1; 8]);
+                    }
+                });
+            }
+        });
+        lb.transport.quiet(&[&lb.peer]).expect("final quiet");
+        assert_eq!(
+            lb.transport
+                .amo_fetch(&lb.peer, FetchAmoOp::Add, AmoWidth::W64, 0, counter)
+                .expect("read counter"),
+            (4 * ROUNDS) as u64,
+            "every add from both threads, counted once"
+        );
+        for thread in 0..2_usize {
+            let slot = 256 * thread;
+            assert_eq!(&lb.target[slot..slot + 8], &[thread as u8 + 1; 8]);
+            assert_eq!(&lb.target[slot + 64..slot + 128], &[thread as u8 + 1; 64]);
+        }
+        assert_eq!(
+            lb.transport.nbi_released_multi.get(),
+            0,
+            "quiet retired the Multi count"
+        );
+        assert_eq!(
+            lb.transport.nbi_released.get(),
+            0,
+            "the Multi handle never touches the one-thread count"
+        );
+
+        // A shareable context at MULTIPLE: Multi worker, Shareable state,
+        // entered by both threads at once (both race the first touch).
+        let shareable = lb
+            .transport
+            .ctx_create(CtxThreading::Multi, loopback_directory(&lb))
+            .expect("shareable context at MULTIPLE");
+        assert!(
+            shareable.uses_multi_worker(),
+            "a shareable context at MULTIPLE is MultiWorker"
+        );
+        assert!(matches!(shareable, UcxContext::Shareable(_)));
+        let ctx_counter = SymAddr::heap(3072);
+        let both = AcrossThreads(&(&lb, &shareable));
+        std::thread::scope(|scope| {
+            for thread in 0..2_u8 {
+                let both = &both;
+                scope.spawn(move || {
+                    let (lb, ctx) = *both.0;
+                    let t = &lb.transport;
+                    let at = SymAddr::heap(1024 + 64 * thread as usize);
+                    for _ in 0..ROUNDS {
+                        t.ctx_put_blocking(ctx, 0, &[0xC0 | thread; 8], at)
+                            .expect("ctx put");
+                        t.ctx_amo_fetch(ctx, 0, FetchAmoOp::Add, AmoWidth::W64, 1, ctx_counter)
+                            .expect("ctx fetch-add");
+                        t.ctx_quiet(ctx).expect("ctx quiet");
+                    }
+                    // A PRIVATE context of this thread's own: StWorker,
+                    // used and destroyed here.
+                    let private = t
+                        .ctx_create(CtxThreading::Single, loopback_directory(lb))
+                        .expect("private context");
+                    assert!(
+                        private.uses_st_worker(),
+                        "PRIVATE stays StWorker at MULTIPLE"
+                    );
+                    for _ in 0..ROUNDS {
+                        t.ctx_amo_fetch(
+                            &private,
+                            0,
+                            FetchAmoOp::Add,
+                            AmoWidth::W64,
+                            1,
+                            ctx_counter,
+                        )
+                        .expect("private fetch-add");
+                    }
+                    t.ctx_quiet(&private).expect("private quiet");
+                    t.ctx_destroy(private).expect("private destroy");
+                });
+            }
+        });
+        assert_eq!(
+            shareable.connected_peers(),
+            1,
+            "one endpoint survived the first-touch race"
+        );
+        assert_eq!(
+            lb.transport
+                .ctx_amo_fetch(
+                    &shareable,
+                    0,
+                    FetchAmoOp::Add,
+                    AmoWidth::W64,
+                    0,
+                    ctx_counter
+                )
+                .expect("read ctx counter"),
+            (4 * ROUNDS) as u64
+        );
+        lb.transport
+            .ctx_destroy(shareable)
+            .expect("shareable destroy");
+        for thread in 0..2_usize {
+            let at = 1024 + 64 * thread;
+            assert_eq!(&lb.target[at..at + 8], &[0xC0 | thread as u8; 8]);
+        }
+    }
+
+    /// A shareable context is only ever built Multi on a Multi grant: on
+    /// a non-MT UCX the request fails recoverably (`ctx_create`'s nonzero
+    /// return), rather than handing several threads a locked or Single
+    /// worker. On an MT UCX the same request succeeds (see above).
+    #[test]
+    fn multi_context_needs_a_multi_grant() {
+        use crate::transport::CtxThreading;
+        if ucx_grants_multi("multi_context_needs_a_multi_grant") {
+            return;
+        }
+        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
+        let refused = lb
+            .transport
+            .ctx_create(CtxThreading::Multi, loopback_directory(&lb));
+        assert!(matches!(refused, Err(Error::Internal(_))), "{refused:?}");
+        // The default context is untouched by the refusal.
+        lb.transport
+            .put_blocking(&lb.peer, &[3_u8; 8], SymAddr::heap(0))
+            .expect("default put after the refusal");
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(&lb.target[..8], &[3_u8; 8]);
+    }
+
+    /// Marks the child run of the silent-peer test.
+    const SILENT_PEER_CHILD: &str = "OPENSHMEM_RS_TEST_SILENT_PEER_CHILD";
+
+    /// The progress thread's source at MULTIPLE is the `MultiWorker`
+    /// (`MultiWorker::progress`, no crate lock), never a context's worker
+    /// and never the Serialized `MtWorker`; at FUNNELED under the feature
+    /// it stays the `MtWorker`. The other thread's burst loop is running
+    /// (its first burst done) before this thread's loopback puts and
+    /// quiets start, and keeps running until they complete.
+    ///
+    /// `source` is declared after `lb`, so it drops first on every path,
+    /// unwinding included: its worker clone must go before the transport
+    /// and its UCX context (the order `progress::stop` keeps). With the
+    /// opposite declaration order a failed assert destroyed the worker on
+    /// a freed context (SIGSEGV in `ucp_worker_destroy`).
+    #[cfg(feature = "progress-thread")]
+    #[test]
+    fn multi_progress_thread_drives_the_multiworker() {
+        use crate::progress::{ProgressSource, UcxProgress};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let funneled = UcxTransport::new(1).expect("FUNNELED transport");
+        assert!(matches!(
+            funneled.progress_handle(),
+            UcxProgress::Serialized(_)
+        ));
+        drop(funneled);
+        let Some(transport) = multi_transport("multi_progress_thread_drives_the_multiworker")
+        else {
+            return;
+        };
+        let lb = loopback(transport);
+        let source = lb.transport.progress_handle();
+        assert!(matches!(source, UcxProgress::Multi(_)), "{source:?}");
+        let stop = AtomicBool::new(false);
+        let running = AtomicBool::new(false);
+        let bursts = std::thread::scope(|scope| {
+            let progress = scope.spawn(|| {
+                let mut bursts = 0_u64;
+                loop {
+                    source.progress_burst();
+                    bursts += 1;
+                    running.store(true, Ordering::SeqCst);
+                    if stop.load(Ordering::SeqCst) {
+                        break bursts;
+                    }
+                }
+            });
+            // Under load the spawned thread may not have run yet; the puts
+            // below must overlap its loop, not precede it.
+            while !running.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            for round in 0..200_u8 {
+                lb.transport
+                    .put_blocking(&lb.peer, &[round; 8], SymAddr::heap(0))
+                    .expect("put while the progress source runs");
+                lb.transport.quiet(&[&lb.peer]).expect("quiet");
+            }
+            stop.store(true, Ordering::SeqCst);
+            progress.join().expect("progress source thread")
+        });
+        assert!(bursts > 0);
+        assert_eq!(&lb.target[..8], &[199_u8; 8]);
+        drop(source);
+        drop(lb);
+    }
+
+    /// Acceptance 2 at the transport layer (`threads_intro.tex` item 3):
+    /// on the MULTIPLE default context, a thread blocked in `quiet` on an
+    /// endpoint to a peer that is not progressing does not stop another
+    /// thread's put, get, fetching AMO and quiet on another endpoint of
+    /// the same worker. Runs in a child process with `UCX_TLS=tcp` (the
+    /// put to the silent peer and its wireup need the peer to answer; on
+    /// shared memory the quiet would not block at all).
+    ///
+    /// The silent peer is a second, FUNNELED transport in the child,
+    /// progressed only when the test says so: after the other thread's
+    /// work completed, it is progressed until the blocked quiet returns.
+    /// A crate lock held across the quiet's wait (the `LockedWorker`
+    /// shape, `MtWorker::with_worker`), or UCX's blocking flush, leaves
+    /// the other thread stuck until the peer is progressed; the child
+    /// reports that as a failure after 20 s instead of hanging.
+    ///
+    /// Red on main: no Multi handle exists, so `init_thread(MULTIPLE)`
+    /// publishes the locked worker and the other thread blocks.
+    #[test]
+    fn multi_quiet_blocked_on_a_silent_peer_does_not_stop_another_thread() {
+        if !ucx_grants_multi("multi_quiet_blocked_on_a_silent_peer_does_not_stop_another_thread") {
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "transport::ucx::tests::multi_silent_peer_child",
+            ])
+            .env(SILENT_PEER_CHILD, "1")
+            .env("UCX_TLS", "tcp")
+            .output()
+            .expect("spawn the silent-peer child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("silent-peer-child: done"),
+            "silent-peer child failed or did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// The child of the silent-peer test (see there).
+    #[test]
+    #[ignore = "spawned in a fresh process (UCX_TLS=tcp) by the silent-peer test"]
+    fn multi_silent_peer_child() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        if std::env::var_os(SILENT_PEER_CHILD).is_none() {
+            return;
+        }
+        let Some(transport) = multi_transport("multi_silent_peer_child") else {
+            panic!("the parent checked the Multi grant");
+        };
+        let lb = loopback(transport);
+        // The silent peer: its own UCX context and Single worker, on this
+        // thread, progressed only below.
+        let peer = UcxTransport::new(1).expect("silent peer transport");
+        let mut peer_target = vec![0_u8; 64];
+        let mut params = ucx_sys::memh::MemMapParamsBuilder::new();
+        params
+            .address(peer_target.as_mut_ptr().cast())
+            .length(peer_target.len());
+        let (peer_memh, peer_rkey) = peer
+            .with_context(|context| {
+                let memh = ucx_sys::memh::MemHandle::map(context, &mut params).expect("map");
+                let rkey = ucx_sys::memh::pack_rkey(context, &memh)
+                    .expect("pack")
+                    .as_bytes()
+                    .to_vec();
+                (memh, rkey)
+            })
+            .expect("peer context");
+        let to_peer = lb
+            .transport
+            .create_endpoint(
+                peer.packed_address().expect("peer address"),
+                &peer_rkey,
+                peer_target.as_ptr() as u64,
+                None,
+            )
+            .expect("endpoint to the silent peer");
+
+        let payload = *b"to-peer!";
+        let in_wait = AtomicBool::new(false);
+        let a_done = AtomicBool::new(false);
+        let (b_tx, b_rx) = mpsc::channel::<std::result::Result<bool, String>>();
+        let shared = AcrossThreads(&(&lb, &to_peer));
+        let mut b_outcome = None;
+        let mut peer_rounds = 0_u64;
+        std::thread::scope(|scope| {
+            let a = {
+                let shared = &shared;
+                let (in_wait, a_done) = (&in_wait, &a_done);
+                scope.spawn(move || {
+                    let (lb, to_peer) = *shared.0;
+                    // SAFETY: `payload` outlives this thread's quiet.
+                    unsafe {
+                        lb.transport.put_nbi(
+                            to_peer,
+                            payload.as_ptr(),
+                            payload.len(),
+                            SymAddr::heap(0),
+                        )
+                    }
+                    .expect("nbi put to the silent peer");
+                    in_wait.store(true, Ordering::SeqCst);
+                    let result = lb.transport.quiet(&[to_peer]);
+                    a_done.store(true, Ordering::SeqCst);
+                    result
+                })
+            };
+            {
+                let shared = &shared;
+                let (in_wait, a_done) = (&in_wait, &a_done);
+                scope.spawn(move || {
+                    let (lb, _) = *shared.0;
+                    while !in_wait.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    // Let thread A settle into its wait loop.
+                    std::thread::sleep(Duration::from_millis(100));
+                    let t = &lb.transport;
+                    let outcome = (|| -> Result<bool> {
+                        t.put_blocking(&lb.peer, b"loopback", SymAddr::heap(8))?;
+                        t.quiet(&[&lb.peer])?;
+                        let mut back = [0_u8; 8];
+                        t.get_blocking(&lb.peer, &mut back, SymAddr::heap(8))?;
+                        if &back != b"loopback" {
+                            return Err(Error::Internal("loopback get returned the wrong bytes"));
+                        }
+                        t.amo_fetch(
+                            &lb.peer,
+                            FetchAmoOp::Add,
+                            AmoWidth::W64,
+                            1,
+                            SymAddr::heap(16),
+                        )?;
+                        Ok(a_done.load(Ordering::SeqCst))
+                    })();
+                    let _ = b_tx.send(outcome.map_err(|error| error.to_string()));
+                });
+            }
+            match b_rx.recv_timeout(Duration::from_secs(20)) {
+                Ok(outcome) => b_outcome = Some(outcome),
+                Err(_) => b_outcome = None,
+            }
+            // Now let the peer answer, until A's quiet returns.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !a_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                peer.with_worker(|worker| {
+                    worker.progress();
+                });
+                peer_rounds += 1;
+            }
+            assert!(
+                a_done.load(Ordering::SeqCst),
+                "the quiet to the silent peer did not return after the peer progressed"
+            );
+            a.join()
+                .expect("thread A")
+                .expect("quiet to the silent peer");
+        });
+        match b_outcome {
+            None => panic!(
+                "the other thread's calls did not finish within 20 s while thread A was blocked \
+                 in quiet: a lock is held across the wait"
+            ),
+            Some(Err(error)) => panic!("the other thread's calls failed: {error}"),
+            Some(Ok(a_was_done)) => assert!(
+                !a_was_done,
+                "thread A's quiet returned before the peer progressed: the test did not block it"
+            ),
+        }
+        assert!(peer_rounds > 0);
+        assert_eq!(
+            &peer_target[..8],
+            &payload,
+            "the put to the peer landed after its quiet"
+        );
+        assert_eq!(&lb.target[8..16], b"loopback");
+        // Teardown: close the endpoint to the peer while the peer
+        // progresses (a graceful close needs its answer), then drop the
+        // peer's registration before its transport.
+        let closing = AcrossThreads(&lb);
+        let to_peer = MoveAcross(to_peer);
+        let closed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let closer = {
+                let (closing, closed) = (&closing, &closed);
+                scope.spawn(move || {
+                    let to_peer = to_peer;
+                    let failures = closing.0.transport.close_peers(vec![to_peer.0]);
+                    closed.store(true, Ordering::SeqCst);
+                    failures.len()
+                })
+            };
+            while !closed.load(Ordering::SeqCst) {
+                peer.with_worker(|worker| {
+                    worker.progress();
+                });
+            }
+            assert_eq!(
+                closer.join().expect("closer"),
+                0,
+                "close to the peer failed"
+            );
+        });
+        drop(peer_memh);
+        drop(peer);
+        println!("silent-peer-child: done");
     }
 }

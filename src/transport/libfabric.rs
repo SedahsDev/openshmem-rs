@@ -284,14 +284,16 @@
 //! SERIALIZED), so the hot path keeps zero crate locks in both builds.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::os::raw::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libfabric_rs::{
-    AtomicOp, Av, AvAttr, Cntr, CntrAttr, CntrBind, CntrWait, Cq, CqAttr, CqFormat, Domain, Ep,
-    Error as FiError, Fabric, FabricInfo, FetchAtomicOp, Hints, MrAccess, MrAttr, MsgOrder,
-    OpFlags, Progress, Threading,
+    AtomicElem, AtomicOp, Av, AvAttr, Cntr, CntrAttr, CntrBind, CntrWait, CompareAtomicOp, Cq,
+    CqAttr, CqErrEntry, CqFormat, Domain, Ep, Error as FiError, Fabric, FabricInfo, FetchAtomicOp,
+    Hints, Info, Mr, MrAccess, MrAttr, MsgOrder, OpFlags, Progress, SafeAv, SafeCntr, SafeCq,
+    SafeDomain, SafeEp, TaggedEntry, Threading,
 };
 
 use crate::addr::{Segment, SymAddr};
@@ -422,18 +424,27 @@ pub(crate) struct FiConfig {
     /// [`Self::requested`]: a progress thread calls `fi_cntr_read` while
     /// the application posts, so a DOMAIN-only grant cannot host it.
     pub(crate) thread_safe: bool,
-    /// The OpenSHMEM level the caller asked for. `SERIALIZED` and
-    /// `MULTIPLE` hint `FI_THREAD_DOMAIN` unless `thread_safe` already
-    /// hints `FI_THREAD_SAFE`. `SINGLE` and `FUNNELED` leave the
-    /// threading hint unset (today's grant).
+    /// The OpenSHMEM level the caller asked for. `SERIALIZED` hints
+    /// `FI_THREAD_DOMAIN` and `MULTIPLE` hints `FI_THREAD_SAFE` (see
+    /// [`threading_hint`]), unless `thread_safe` already hints
+    /// `FI_THREAD_SAFE`. `SINGLE` and `FUNNELED` leave the threading hint
+    /// unset (today's grant).
     pub(crate) requested: crate::thread::ThreadLevel,
     /// Test-only override of the grant the level decision reads. The
     /// domain is still opened on the real `fi_getinfo` grant, so a
     /// `progress-thread` handle still requires the real `FI_THREAD_SAFE`.
     /// Beast's `tcp;ofi_rxm` raises a DOMAIN request to SAFE; the
-    /// DOMAIN-only and refuse branches are covered by setting this.
+    /// DOMAIN-only and refuse branches are covered by setting this. At
+    /// MULTIPLE, a fake that is not `FI_THREAD_SAFE` also skips the
+    /// [`SafeDomain`] wrap, as a real non-SAFE grant makes
+    /// [`SafeDomain::new`] refuse it.
     #[cfg(test)]
     pub(crate) fake_grant: Option<Threading>,
+    /// Test-only: replace the threading hint (so a real provider can be
+    /// made to grant less than SAFE at MULTIPLE: `sockets` grants exactly
+    /// a hinted `FI_THREAD_DOMAIN`).
+    #[cfg(test)]
+    pub(crate) force_hint: Option<Threading>,
 }
 
 impl FiConfig {
@@ -468,11 +479,18 @@ impl FiConfig {
             requested: crate::thread::ThreadLevel::Funneled,
             #[cfg(test)]
             fake_grant: None,
+            #[cfg(test)]
+            force_hint: None,
         })
     }
 
     /// Read the configuration from the process environment (a non-UTF-8
     /// value is an error, like an unknown one).
+    ///
+    /// Test builds also read [`TEST_ENV_FAKE_GRANT`] and
+    /// [`TEST_ENV_FORCE_HINT`] (`domain`, `fid` or `safe`), so a DVM test
+    /// can drive `init_thread` through a non-SAFE grant. Release builds
+    /// never read them.
     pub(crate) fn from_env() -> Result<Self> {
         let read = |name: &str, error: &'static str| match std::env::var(name) {
             Ok(value) => Ok(Some(value)),
@@ -484,9 +502,29 @@ impl FiConfig {
             "OPENSHMEM_RS_FI_PROGRESS is not valid UTF-8",
         )?;
         let quiet = read(ENV_FI_QUIET, "OPENSHMEM_RS_FI_QUIET is not valid UTF-8")?;
-        Self::parse(progress.as_deref(), quiet.as_deref())
+        #[allow(unused_mut)]
+        let mut config = Self::parse(progress.as_deref(), quiet.as_deref())?;
+        #[cfg(test)]
+        {
+            let threading = |name: &str| match std::env::var(name).ok().as_deref() {
+                Some("domain") => Some(Threading::Domain),
+                Some("fid") => Some(Threading::Fid),
+                Some("safe") => Some(Threading::Safe),
+                _ => None,
+            };
+            config.fake_grant = threading(TEST_ENV_FAKE_GRANT);
+            config.force_hint = threading(TEST_ENV_FORCE_HINT);
+        }
+        Ok(config)
     }
 }
+
+/// Test builds only: [`FiConfig::fake_grant`] from the environment.
+#[cfg(test)]
+pub(crate) const TEST_ENV_FAKE_GRANT: &str = "OPENSHMEM_RS_TEST_FI_FAKE_GRANT";
+/// Test builds only: [`FiConfig::force_hint`] from the environment.
+#[cfg(test)]
+pub(crate) const TEST_ENV_FORCE_HINT: &str = "OPENSHMEM_RS_TEST_FI_FORCE_HINT";
 
 /// The remote-completion decision, from what the provider GRANTED:
 /// `dc_granted` = the delivery-complete query's record echoed
@@ -650,8 +688,10 @@ fn default_provider_hint() -> Option<&'static str> {
 /// serialize a subset of the domain's objects, which a SERIALIZED program
 /// also does. Issue #142 accepts exactly DOMAIN or SAFE, and no test here
 /// can open a domain on those other models, so they are not widened.
-/// Never `MULTIPLE`, even for `FI_THREAD_SAFE`: the crate's
-/// `Cell`/`RefCell` hot state is not concurrent (slice 26).
+/// Never `MULTIPLE`, even for `FI_THREAD_SAFE`: this is the ceiling of the
+/// RAW stack, whose `Cell`/`RefCell` state is not concurrent. MULTIPLE is
+/// the ceiling of the [`SafeDomain`] stack only, which `init_thread(MULTIPLE)`
+/// opens when the grant is `FI_THREAD_SAFE` ([`FiTransport::with_config`]).
 ///
 /// The level itself is [`crate::thread::ThreadLevel::granted`] of this
 /// ceiling, the same decision UCX makes: `SINGLE`/`FUNNELED` are provided
@@ -673,20 +713,23 @@ pub(crate) fn thread_ceiling(granted: Threading) -> crate::thread::ThreadLevel {
 /// The `progress-thread` build always hints `FI_THREAD_SAFE`: the
 /// progress handle exists only under that grant, and a second thread
 /// calls `fi_cntr_read` (tcp's `xnet_cntr_ops` assume no parallel waiter
-/// under `FI_THREAD_DOMAIN`, xnet_cq.c). `SERIALIZED` and `MULTIPLE`
-/// otherwise hint `FI_THREAD_DOMAIN`. `SINGLE` and `FUNNELED` hint
-/// nothing, which is today's grant (`FI_THREAD_UNSPEC`: the provider
-/// returns the model that allows the greatest parallelism).
+/// under `FI_THREAD_DOMAIN`, xnet_cq.c). `MULTIPLE` hints `FI_THREAD_SAFE`
+/// (the [`SafeDomain`] stack needs that grant). `SERIALIZED` otherwise
+/// hints `FI_THREAD_DOMAIN`. `SINGLE` and `FUNNELED` hint nothing, which
+/// is today's grant (`FI_THREAD_UNSPEC`: the provider returns the model
+/// that allows the greatest parallelism).
 pub(crate) fn threading_hint(config: &FiConfig) -> Option<Threading> {
+    #[cfg(test)]
+    if let Some(forced) = config.force_hint {
+        return Some(forced);
+    }
     if config.thread_safe {
-        Some(Threading::Safe)
-    } else if matches!(
-        config.requested,
-        crate::thread::ThreadLevel::Serialized | crate::thread::ThreadLevel::Multiple
-    ) {
-        Some(Threading::Domain)
-    } else {
-        None
+        return Some(Threading::Safe);
+    }
+    match config.requested {
+        crate::thread::ThreadLevel::Multiple => Some(Threading::Safe),
+        crate::thread::ThreadLevel::Serialized => Some(Threading::Domain),
+        crate::thread::ThreadLevel::Single | crate::thread::ThreadLevel::Funneled => None,
     }
 }
 
@@ -696,10 +739,13 @@ pub(crate) fn threading_hint(config: &FiConfig) -> Option<Threading> {
 /// under `auto`), then the DC query, then the read-fence query, else an
 /// error naming the provider and both grants.
 ///
-/// A `FI_THREAD_DOMAIN` hint that matches no provider is retried with
-/// no threading hint. That is not an init failure: the level decision
-/// reads whatever the retry grants and provides FUNNELED when it is
-/// neither DOMAIN nor SAFE.
+/// A level threading hint (`FI_THREAD_DOMAIN` for SERIALIZED,
+/// `FI_THREAD_SAFE` for MULTIPLE) that matches no provider is retried
+/// with no threading hint. That is not an init failure: the level
+/// decision reads whatever the retry grants (a MULTIPLE request then
+/// gets the [`SafeDomain`] stack only if the unhinted grant is SAFE).
+/// The `progress-thread` build's SAFE hint is not retried: its progress
+/// handle needs that grant, and init fails without it.
 fn negotiate(config: &FiConfig) -> Result<Negotiated> {
     let provider_hint = default_provider_hint();
     let hints_for = |progress: DataProgress, threading: Option<Threading>| {
@@ -718,9 +764,9 @@ fn negotiate(config: &FiConfig) -> Result<Negotiated> {
     let mut threading = threading_hint(config);
     let provider = match FabricInfo::get_with_hints(&hints_for(config.progress, threading)) {
         Ok(list) => list.first().provider().to_owned(),
-        Err(_) if threading == Some(Threading::Domain) => {
-            // DOMAIN was refused. Today's grant (no threading hint),
-            // then the same quiet negotiation. Do not fail init here.
+        Err(_) if threading.is_some() && !config.thread_safe => {
+            // The level hint was refused. Today's grant (no threading
+            // hint), then the same quiet negotiation. Do not fail init.
             threading = None;
             match FabricInfo::get_with_hints(&hints_for(config.progress, threading)) {
                 Ok(list) => list.first().provider().to_owned(),
@@ -905,24 +951,733 @@ struct OpToken(*mut c_void);
 // needs to be `Sync`.
 unsafe impl Send for OpToken {}
 
+// ── The two handle stacks (slice 26) ──────────────────────────────────
+//
+// The FUNNELED / SINGLE / SERIALIZED stack is the raw libfabric-rs handles
+// (`Domain`, `Av`, `Cq`, `Cntr`, `Ep`: `!Send + !Sync`), exactly as before
+// this slice. The MULTIPLE stack is libfabric-rs's `SafeDomain` and the
+// `Send + Sync` handles it opens (`SafeAv`, `SafeCq`, `SafeCntr`,
+// `SafeEp`), built only on a checked `FI_THREAD_SAFE` grant. No raw
+// handle is ever made `Sync` here. The lane code is generic over the
+// flavor ([`Flavor`]) through the small traits below, so the raw stack's
+// lane compiles to the same calls it made before.
+
+/// The CQ calls a lane's progress drain makes.
+trait CqOps: 'static {
+    fn read_tagged(&self) -> std::result::Result<Option<TaggedEntry>, FiError>;
+    fn readerr(&self) -> std::result::Result<CqErrEntry, FiError>;
+}
+
+impl CqOps for Cq<'static> {
+    #[inline(always)]
+    fn read_tagged(&self) -> std::result::Result<Option<TaggedEntry>, FiError> {
+        Cq::read_tagged(self)
+    }
+
+    #[inline(always)]
+    fn readerr(&self) -> std::result::Result<CqErrEntry, FiError> {
+        Cq::readerr(self)
+    }
+}
+
+impl CqOps for SafeCq<'static> {
+    #[inline(always)]
+    fn read_tagged(&self) -> std::result::Result<Option<TaggedEntry>, FiError> {
+        SafeCq::read_tagged(self)
+    }
+
+    #[inline(always)]
+    fn readerr(&self) -> std::result::Result<CqErrEntry, FiError> {
+        SafeCq::readerr(self)
+    }
+}
+
+/// The endpoint data operations a lane posts. Every method keeps the
+/// unsafe CONTRACT of the libfabric-rs operation of the same name (the
+/// buffers stay valid until the completion with that context is read).
+trait EpOps: 'static {
+    /// # Safety
+    /// The CONTRACT of `Ep::write`.
+    unsafe fn write(
+        &self,
+        buf: &[u8],
+        dest: libfabric_rs::FiAddr,
+        remote_addr: u64,
+        mr_key: u64,
+        context: *mut c_void,
+    ) -> std::result::Result<(), FiError>;
+    /// # Safety
+    /// The CONTRACT of `Ep::read`.
+    unsafe fn read(
+        &self,
+        buf: &mut [u8],
+        src: libfabric_rs::FiAddr,
+        remote_addr: u64,
+        mr_key: u64,
+        context: *mut c_void,
+    ) -> std::result::Result<(), FiError>;
+    /// # Safety
+    /// The CONTRACT of `Ep::atomic`.
+    unsafe fn atomic<T: AtomicElem>(
+        &self,
+        operands: &[T],
+        op: AtomicOp,
+        dest: libfabric_rs::FiAddr,
+        remote_addr: u64,
+        mr_key: u64,
+        context: *mut c_void,
+    ) -> std::result::Result<(), FiError>;
+    /// # Safety
+    /// The CONTRACT of `Ep::fetch_atomic`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fetch_atomic<T: AtomicElem>(
+        &self,
+        operands: &[T],
+        results: &mut [T],
+        op: FetchAtomicOp,
+        dest: libfabric_rs::FiAddr,
+        remote_addr: u64,
+        mr_key: u64,
+        context: *mut c_void,
+    ) -> std::result::Result<(), FiError>;
+    /// # Safety
+    /// The CONTRACT of `Ep::compare_atomic`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn compare_atomic<T: AtomicElem>(
+        &self,
+        values: &[T],
+        compares: &[T],
+        results: &mut [T],
+        op: CompareAtomicOp,
+        dest: libfabric_rs::FiAddr,
+        remote_addr: u64,
+        mr_key: u64,
+        context: *mut c_void,
+    ) -> std::result::Result<(), FiError>;
+}
+
+/// One `EpOps` impl per endpoint type: each method forwards to the
+/// inherent method of the same name (the raw `Ep`'s or `SafeEp`'s).
+macro_rules! forward_ep_ops {
+    ($ty:ty) => {
+        impl EpOps for $ty {
+            #[inline(always)]
+            unsafe fn write(
+                &self,
+                buf: &[u8],
+                dest: libfabric_rs::FiAddr,
+                remote_addr: u64,
+                mr_key: u64,
+                context: *mut c_void,
+            ) -> std::result::Result<(), FiError> {
+                // SAFETY: the caller keeps this CONTRACT (the trait's).
+                unsafe { <$ty>::write(self, buf, dest, remote_addr, mr_key, context) }
+            }
+
+            #[inline(always)]
+            unsafe fn read(
+                &self,
+                buf: &mut [u8],
+                src: libfabric_rs::FiAddr,
+                remote_addr: u64,
+                mr_key: u64,
+                context: *mut c_void,
+            ) -> std::result::Result<(), FiError> {
+                // SAFETY: the caller keeps this CONTRACT (the trait's).
+                unsafe { <$ty>::read(self, buf, src, remote_addr, mr_key, context) }
+            }
+
+            #[inline(always)]
+            unsafe fn atomic<T: AtomicElem>(
+                &self,
+                operands: &[T],
+                op: AtomicOp,
+                dest: libfabric_rs::FiAddr,
+                remote_addr: u64,
+                mr_key: u64,
+                context: *mut c_void,
+            ) -> std::result::Result<(), FiError> {
+                // SAFETY: the caller keeps this CONTRACT (the trait's).
+                unsafe { <$ty>::atomic(self, operands, op, dest, remote_addr, mr_key, context) }
+            }
+
+            #[inline(always)]
+            unsafe fn fetch_atomic<T: AtomicElem>(
+                &self,
+                operands: &[T],
+                results: &mut [T],
+                op: FetchAtomicOp,
+                dest: libfabric_rs::FiAddr,
+                remote_addr: u64,
+                mr_key: u64,
+                context: *mut c_void,
+            ) -> std::result::Result<(), FiError> {
+                // SAFETY: the caller keeps this CONTRACT (the trait's).
+                unsafe {
+                    <$ty>::fetch_atomic(
+                        self,
+                        operands,
+                        results,
+                        op,
+                        dest,
+                        remote_addr,
+                        mr_key,
+                        context,
+                    )
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn compare_atomic<T: AtomicElem>(
+                &self,
+                values: &[T],
+                compares: &[T],
+                results: &mut [T],
+                op: CompareAtomicOp,
+                dest: libfabric_rs::FiAddr,
+                remote_addr: u64,
+                mr_key: u64,
+                context: *mut c_void,
+            ) -> std::result::Result<(), FiError> {
+                // SAFETY: the caller keeps this CONTRACT (the trait's).
+                unsafe {
+                    <$ty>::compare_atomic(
+                        self,
+                        values,
+                        compares,
+                        results,
+                        op,
+                        dest,
+                        remote_addr,
+                        mr_key,
+                        context,
+                    )
+                }
+            }
+        }
+    };
+}
+
+forward_ep_ops!(FiEp);
+forward_ep_ops!(SafeFiEp);
+
+/// The endpoint type every MULTIPLE-stack [`Lane`] posts on: the
+/// endpoint borrows extended to `'static` (see [`Safe::open`]).
+type SafeFiEp = SafeEp<'static, 'static>;
+
+/// Everything [`Flavor::open`] creates for one lane: the endpoint, its TX
+/// counter, its TX/RX CQs and its RX counter. The endpoint is bound to
+/// all four, so it must drop first ([`Lane`] declares `ep` first; the RX
+/// counter is kept beside the lane and dropped after it).
+struct Opened<F: Flavor> {
+    ep: F::Ep,
+    tx_cntr: F::Cntr,
+    tx_cq: F::Cq,
+    rx_cq: F::Cq,
+    rx_cntr: F::Cntr,
+}
+
+/// A handle stack: the domain-level objects a lane is opened on, and the
+/// lane-level handle types.
+trait Flavor: Sized + 'static {
+    /// The leaked domain.
+    type Domain: 'static;
+    /// The leaked address vector every endpoint binds.
+    type Av: 'static;
+    type Ep: EpOps;
+    type Cq: CqOps;
+    type Cntr: 'static;
+    /// Open one lane's TX/RX CQs and counters (every counter polled,
+    /// [`polled_cntr_attr`]) and an enabled endpoint bound to them and
+    /// to `av`, from the negotiated record `info`.
+    fn open(
+        domain: &'static Self::Domain,
+        av: &'static Self::Av,
+        info: &Info<'_>,
+    ) -> Result<Opened<Self>>;
+    /// `fi_av_open` on the domain (the one AV every endpoint binds).
+    fn av_open(domain: &'static Self::Domain) -> Result<Self::Av>;
+    /// `fi_av_insert` of one peer name.
+    fn insert(av: &Self::Av, name: &[u8]) -> Result<libfabric_rs::FiAddr>;
+    /// `fi_mr_regattr` on the domain.
+    fn register(domain: &'static Self::Domain, bytes: &[u8], attr: &MrAttr) -> Result<Mr<'static>>;
+    /// The granted data progress model of the domain.
+    fn data_progress(domain: &Self::Domain) -> Progress;
+}
+
+/// The raw stack (SINGLE, FUNNELED, SERIALIZED, and MULTIPLE on a grant
+/// that is not `FI_THREAD_SAFE`): libfabric-rs's `!Send + !Sync` handles.
+enum Raw {}
+
+/// The MULTIPLE stack: a [`SafeDomain`] (constructed only on a GRANTED
+/// `FI_THREAD_SAFE`) and its `Send + Sync` handles.
+enum Safe {}
+
+impl Flavor for Raw {
+    type Domain = Domain<'static>;
+    type Av = Av<'static>;
+    type Ep = FiEp;
+    type Cq = Cq<'static>;
+    type Cntr = Cntr<'static>;
+
+    fn open(
+        domain: &'static Domain<'static>,
+        av: &'static Av<'static>,
+        info: &Info<'_>,
+    ) -> Result<Opened<Self>> {
+        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
+        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
+        // Polled only (FI_WAIT_NONE): a wait object here is what capped
+        // contexts at 48 per PE on tcp;ofi_rxm (#176, module docs).
+        let tx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
+        let rx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
+        // The counter bind fix (#59): `endpoint_cntr` binds the TX counter
+        // with FI_SEND only, which never counts an RMA or AMO completion
+        // (probe S7). WRITE|READ makes it count every write, read and AMO
+        // this endpoint initiates (atomics count as writes, fetching ones
+        // as reads); SEND is kept for completeness (the backend sends
+        // nothing). The RX counter keeps FI_RECV: it is the default
+        // endpoint's progress-handle counter (rxm's counter read
+        // progresses every endpoint bound to it, whatever the bind flags;
+        // probed Q3b), and a context's own, never read.
+        let ep = domain
+            .endpoint_cntr_with(
+                info,
+                av,
+                &tx_cq,
+                &rx_cq,
+                &tx_cntr,
+                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                &rx_cntr,
+                CntrBind::RECV,
+            )
+            .map_err(Error::from)?;
+        // SAFETY: the one endpoint transmute of the raw stack. The
+        // endpoint's `cq`/`cntr` lifetime parameters are `PhantomData` over
+        // the borrows the constructor took of the LOCAL `tx_cq`/`rx_cq`/
+        // `tx_cntr`/`rx_cntr` (the AV and domain are already `'static`,
+        // leaked). All five values move into the returned `Opened`, whose
+        // callers keep the drop order the struct docs state: the endpoint
+        // first (`Lane::ep` is declared first), then its TX counter and
+        // CQs (in the lane), then the RX counter (beside the lane, or
+        // leaked for the default lane). Moving the values does not move
+        // the libfabric objects the endpoint is bound to (they hold the
+        // fids), so no extended borrow outlives its referent. The
+        // lifetimes are what this transmute extends; threading is
+        // unchanged by it (the raw stack is never entered concurrently,
+        // see `FiTransport`'s `## Threading`).
+        let ep: FiEp = unsafe { std::mem::transmute(ep) };
+        Ok(Opened {
+            ep,
+            tx_cntr,
+            tx_cq,
+            rx_cq,
+            rx_cntr,
+        })
+    }
+
+    #[inline]
+    fn av_open(domain: &'static Domain<'static>) -> Result<Av<'static>> {
+        Av::new(domain, &AvAttr::new()).map_err(Error::from)
+    }
+
+    #[inline]
+    fn insert(av: &Av<'static>, name: &[u8]) -> Result<libfabric_rs::FiAddr> {
+        av.insert(name).map_err(Error::from)
+    }
+
+    fn register(
+        domain: &'static Domain<'static>,
+        bytes: &[u8],
+        attr: &MrAttr,
+    ) -> Result<Mr<'static>> {
+        domain.mr_regattr(bytes, attr).map_err(Error::from)
+    }
+
+    fn data_progress(domain: &Domain<'static>) -> Progress {
+        domain.data_progress()
+    }
+}
+
+impl Flavor for Safe {
+    type Domain = SafeDomain<'static>;
+    type Av = SafeAv<'static>;
+    type Ep = SafeFiEp;
+    type Cq = SafeCq<'static>;
+    type Cntr = SafeCntr<'static>;
+
+    fn open(
+        domain: &'static SafeDomain<'static>,
+        av: &'static SafeAv<'static>,
+        info: &Info<'_>,
+    ) -> Result<Opened<Self>> {
+        let tx_cq = domain
+            .cq_open(&CqAttr::new(CqFormat::Tagged))
+            .map_err(Error::from)?;
+        let rx_cq = domain
+            .cq_open(&CqAttr::new(CqFormat::Tagged))
+            .map_err(Error::from)?;
+        let tx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
+        let rx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
+        // The same binds as the raw stack. `SafeDomain::endpoint_cntr_with`
+        // also refuses (before any libfabric call) a resource of another
+        // domain and an `info` whose threading is not SAFE.
+        let ep = domain
+            .endpoint_cntr_with(
+                info,
+                av,
+                &tx_cq,
+                &rx_cq,
+                &tx_cntr,
+                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                &rx_cntr,
+                CntrBind::RECV,
+            )
+            .map_err(Error::from)?;
+        // SAFETY: the MULTIPLE stack's endpoint transmute, justified as the
+        // raw one in `Raw::open`: `'d` is already `'static` (the leaked
+        // `SafeDomain`), and `'r` is the borrow of the LOCAL CQs and
+        // counters, which move into the returned `Opened` and are dropped
+        // after the endpoint by every caller (the same drop order). The
+        // move does not move the libfabric objects, and libfabric-rs keeps
+        // each object's close gate in an `Arc` the endpoint clones, so a
+        // move does not dangle the gate either (libfabric-rs `safe.rs`,
+        // SAFETY point 3). Only lifetimes change: the `Send + Sync`
+        // promise is libfabric-rs's, from the checked SAFE grant.
+        let ep: SafeFiEp = unsafe { std::mem::transmute(ep) };
+        Ok(Opened {
+            ep,
+            tx_cntr,
+            tx_cq,
+            rx_cq,
+            rx_cntr,
+        })
+    }
+
+    #[inline]
+    fn av_open(domain: &'static SafeDomain<'static>) -> Result<SafeAv<'static>> {
+        domain.av_open(&AvAttr::new()).map_err(Error::from)
+    }
+
+    #[inline]
+    fn insert(av: &SafeAv<'static>, name: &[u8]) -> Result<libfabric_rs::FiAddr> {
+        av.insert(name).map_err(Error::from)
+    }
+
+    fn register(
+        domain: &'static SafeDomain<'static>,
+        bytes: &[u8],
+        attr: &MrAttr,
+    ) -> Result<Mr<'static>> {
+        domain.mr_regattr(bytes, attr).map_err(Error::from)
+    }
+
+    fn data_progress(domain: &SafeDomain<'static>) -> Progress {
+        domain.data_progress()
+    }
+}
+
+// ── The completion ledger's per-model half ────────────────────────────
+
+/// What a lane's state model adds to its completion ledger.
+///
+/// [`OneThread`]: nothing ([`NoEpochs`], a ZST). One thread at a time
+/// posts and drains, so "the drain count reached the posted count I read"
+/// means every operation counted in it completed: exactly the drain-count
+/// wait the raw stack ran before this slice, and the same code.
+///
+/// [`Shareable`]: an [`EpochBook`]. Several threads post and drain one
+/// lane, and the provider may complete a later post first, so a count
+/// alone proves nothing about the snapshot's own posts (the gap slice 21
+/// left open, `crate::transport::state` module docs). Each post is
+/// counted in the epoch it was posted in, its context carries that
+/// epoch, and a quiet waits until every epoch up to the one it closed has
+/// drained.
+trait FiModel: StateModel {
+    type Epochs: Epochs;
+}
+
+impl FiModel for OneThread {
+    type Epochs = NoEpochs;
+}
+
+impl FiModel for Shareable {
+    type Epochs = EpochBook;
+}
+
+/// The per-model completion bookkeeping (see [`FiModel`]).
+trait Epochs {
+    fn new() -> Self;
+    /// A fresh context for an operation whose completion its poster
+    /// claims from the inbox (by pointer identity), counted as posted.
+    fn correlated(&self) -> *mut c_void;
+    /// The context for an operation nothing claims (a posted AMO, an nbi
+    /// transfer, a fence read), counted as posted.
+    fn detached(&self) -> *mut c_void;
+    /// The post with `ctx` was not queued: uncount it. A correlated
+    /// context stays with its caller.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` came from [`Self::correlated`] or [`Self::detached`] of this
+    /// ledger, and the provider refused (never queued) its operation.
+    unsafe fn refused(&self, ctx: *mut c_void);
+    /// The drain read a completion (success or error) whose context is
+    /// `ctx`: count it, and say whether it is a correlated operation
+    /// (its token goes to the inbox) or a detached one (dropped).
+    ///
+    /// # Safety
+    ///
+    /// `ctx` is the `op_context` of a completion read from this lane's
+    /// CQs, so it came from this ledger and is read exactly once.
+    unsafe fn completed(&self, ctx: *mut c_void) -> bool;
+    /// Free a correlated context after its completion was claimed.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` came from [`Self::correlated`], and is released once.
+    unsafe fn release(ctx: *mut c_void);
+    /// The mark a completion wait waits for, taken at its start, when
+    /// `posted` operations have been counted.
+    fn mark(&self, posted: u64) -> u64;
+    /// Whether everything counted before `mark` has completed, when the
+    /// drain has seen `completed` completions.
+    fn reached(&self, mark: u64, completed: u64) -> bool;
+}
+
+/// [`OneThread`]'s ledger half: the raw stack's original contexts (a
+/// unique `Box<OpCtx>` per correlated operation, NULL for a detached one)
+/// and the drain-count comparison. A ZST: every method is the code the
+/// lane ran before this slice.
+struct NoEpochs;
+
+impl Epochs for NoEpochs {
+    #[inline(always)]
+    fn new() -> Self {
+        NoEpochs
+    }
+
+    #[inline(always)]
+    fn correlated(&self) -> *mut c_void {
+        Box::into_raw(Box::new(OpCtx(0))) as *mut c_void
+    }
+
+    #[inline(always)]
+    fn detached(&self) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+
+    #[inline(always)]
+    unsafe fn refused(&self, _ctx: *mut c_void) {}
+
+    #[inline(always)]
+    unsafe fn completed(&self, ctx: *mut c_void) -> bool {
+        !ctx.is_null()
+    }
+
+    #[inline(always)]
+    unsafe fn release(ctx: *mut c_void) {
+        // SAFETY: the caller guarantees the pointer is the
+        // `Box::into_raw` result of `correlated` and not yet reclaimed;
+        // the box frees exactly once here.
+        drop(unsafe { Box::from_raw(ctx.cast::<OpCtx>()) });
+    }
+
+    #[inline(always)]
+    fn mark(&self, posted: u64) -> u64 {
+        posted
+    }
+
+    #[inline(always)]
+    fn reached(&self, mark: u64, completed: u64) -> bool {
+        completed >= mark
+    }
+}
+
+/// A [`Shareable`] lane's operation context: the epoch it was counted in,
+/// and whether a poster claims it. One heap allocation per operation (a
+/// unique address, like [`OpCtx`]).
+struct SharedOp {
+    epoch: u64,
+    detached: bool,
+}
+
+/// One epoch's counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpochCount {
+    epoch: u64,
+    posted: u64,
+    completed: u64,
+}
+
+/// The epochs that may still have operations in flight, oldest first. The
+/// last entry is the open (current) epoch, the one new posts count in.
+#[derive(Debug)]
+struct EpochTable {
+    open: VecDeque<EpochCount>,
+}
+
+impl EpochTable {
+    fn new() -> Self {
+        Self {
+            open: VecDeque::from([EpochCount {
+                epoch: 0,
+                posted: 0,
+                completed: 0,
+            }]),
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.open
+            .back()
+            .expect("the open epoch is never retired")
+            .epoch
+    }
+
+    /// Count one post in the open epoch; returns that epoch.
+    fn post(&mut self) -> u64 {
+        let open = self
+            .open
+            .back_mut()
+            .expect("the open epoch is never retired");
+        open.posted += 1;
+        open.epoch
+    }
+
+    fn entry(&mut self, epoch: u64) -> &mut EpochCount {
+        self.open
+            .iter_mut()
+            .find(|entry| entry.epoch == epoch)
+            .expect("an epoch with an operation in flight is not retired")
+    }
+
+    /// Close the open epoch (a new one opens); returns the closed one.
+    fn close(&mut self) -> u64 {
+        let closed = self.current();
+        self.open.push_back(EpochCount {
+            epoch: closed + 1,
+            posted: 0,
+            completed: 0,
+        });
+        closed
+    }
+
+    /// Retire drained closed epochs from the front; true when no epoch up
+    /// to `mark` is left.
+    fn reached(&mut self, mark: u64) -> bool {
+        while self.open.len() > 1 {
+            let front = self.open[0];
+            if front.posted != front.completed {
+                break;
+            }
+            self.open.pop_front();
+        }
+        self.open[0].epoch > mark
+    }
+}
+
+/// [`Shareable`]'s ledger half (see [`FiModel`]). The table sits behind
+/// the lane's own per-context mutex ([`Book`]), taken for a few
+/// instructions per post, per completion and per wait round, never across
+/// a post or a wait.
+struct EpochBook {
+    table: <Shareable as StateModel>::Book<EpochTable>,
+}
+
+impl EpochBook {
+    fn boxed(&self, detached: bool) -> *mut c_void {
+        let epoch = self.table.with(EpochTable::post);
+        Box::into_raw(Box::new(SharedOp { epoch, detached })) as *mut c_void
+    }
+
+    /// Read a context's epoch and kind, and free it if it is detached.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` is a live `SharedOp` from [`Self::boxed`], not used again by
+    /// the caller when it is detached.
+    unsafe fn take(ctx: *mut c_void) -> (u64, bool) {
+        // SAFETY: the caller's contract: a live `SharedOp`. A correlated
+        // one stays owned by its poster, which frees it only after it
+        // claimed this completion from the inbox, after this read.
+        let SharedOp { epoch, detached } = *unsafe { &*ctx.cast::<SharedOp>() };
+        if detached {
+            // SAFETY: a detached context has no other owner; this is its
+            // one completion (or refusal), so it is freed exactly once.
+            drop(unsafe { Box::from_raw(ctx.cast::<SharedOp>()) });
+        }
+        (epoch, detached)
+    }
+}
+
+impl Epochs for EpochBook {
+    fn new() -> Self {
+        Self {
+            table: Book::new(EpochTable::new()),
+        }
+    }
+
+    fn correlated(&self) -> *mut c_void {
+        self.boxed(false)
+    }
+
+    fn detached(&self) -> *mut c_void {
+        self.boxed(true)
+    }
+
+    unsafe fn refused(&self, ctx: *mut c_void) {
+        // SAFETY: the trait contract: a live context of this ledger whose
+        // operation was never queued (no completion will name it).
+        let (epoch, _) = unsafe { Self::take(ctx) };
+        self.table.with(|table| table.entry(epoch).posted -= 1);
+    }
+
+    unsafe fn completed(&self, ctx: *mut c_void) -> bool {
+        if ctx.is_null() {
+            // Nothing on a shareable lane posts a NULL context.
+            return false;
+        }
+        // SAFETY: the trait contract: a context of this ledger, read once.
+        let (epoch, detached) = unsafe { Self::take(ctx) };
+        self.table.with(|table| table.entry(epoch).completed += 1);
+        !detached
+    }
+
+    unsafe fn release(ctx: *mut c_void) {
+        // SAFETY: the trait contract: a correlated `SharedOp` box, claimed,
+        // released once.
+        drop(unsafe { Box::from_raw(ctx.cast::<SharedOp>()) });
+    }
+
+    fn mark(&self, _posted: u64) -> u64 {
+        self.table.with(EpochTable::close)
+    }
+
+    fn reached(&self, mark: u64, _completed: u64) -> bool {
+        self.table.with(|table| table.reached(mark))
+    }
+}
+
 /// The transport's shared progress state: the TX completion queue (the
 /// per-op correlation drain surface) and the inbox of completed
 /// contexts. Shared with the nb op handles through an `Arc` — the
 /// handles keep this alive.
 ///
-/// The bookkeeping (inbox, completion and error counts) is held in the
-/// state model `M` (`crate::transport::state`). Every lane in this build
-/// is [`OneThread`] (`RefCell` / `Cell`): sound because only the
-/// application thread inside the library touches it — the init thread at
-/// FUNNELED, one thread at a time (ordered by the program's
-/// serialization) at SERIALIZED — and the progress thread never does.
-/// MULTIPLE is not provided; a shareable lane (slice 26) is the
-/// [`Shareable`] model over the same code (a per-lane `Mutex` inbox,
-/// atomic counts). No lock exists in the one-thread model.
-struct FiInner<M: StateModel = OneThread> {
+/// The bookkeeping (inbox, completion and error counts, the epoch
+/// ledger) is held in the state model `M` (`crate::transport::state`).
+/// Every raw-stack lane is [`OneThread`] (`RefCell` / `Cell`, no lock):
+/// sound because only the application thread inside the library touches
+/// it — the init thread at FUNNELED, one thread at a time (ordered by the
+/// program's serialization) at SERIALIZED, the creator of a PRIVATE
+/// context — and the progress thread never does. A shareable lane of the
+/// MULTIPLE stack (the default context, and every context that is not
+/// PRIVATE) is the [`Shareable`] model over the same code: a per-lane
+/// `Mutex` inbox and epoch table, atomic counts, and `Sync` CQs.
+struct FiInner<M: FiModel = OneThread, C: CqOps = Cq<'static>> {
     /// The TX CQ transmit completions arrive on (tagged-format entries;
     /// data ops carry `op_context`, the correlation key).
-    tx_cq: Cq<'static>,
+    tx_cq: C,
     /// The RX CQ: the OTHER half of the per-op correlation surface.
     /// libfabric reports an initiator-side `fi_read` completion as a
     /// RECEIVE event (fi_cq(3): completions with `FI_RECV` include
@@ -932,17 +1687,17 @@ struct FiInner<M: StateModel = OneThread> {
     /// completed on the TX CQ, cross-process reads on the RX CQ. The
     /// drain reads BOTH, so the wait cannot miss a completion no
     /// matter which path the provider picked.
-    rx_cq: Cq<'static>,
+    rx_cq: C,
     /// Completed-but-unclaimed `(op context, error)` pairs, in CQ
     /// arrival order. Entries for live ops are claimed by their
     /// handle; entries for abandoned (leaked-context) ops stay until
     /// process exit — bounded by the number of in-flight abandons.
     inbox: M::Book<Vec<(OpToken, Option<FiError>)>>,
-    /// Error completions for context-less (fire-and-forget posted-AMO)
-    /// ops — `quiet`'s only error surface for those.
+    /// Error completions for detached (fire-and-forget) ops — `quiet`'s
+    /// only error surface for those.
     unattributed_errors: M::Count,
     /// Total TX completions the drain has observed (success and error,
-    /// attributed and NULL-context alike) — the completion ledger
+    /// attributed and detached alike) — the completion ledger
     /// `quiet`/`quiet_pe`/`fence` wait out against the transport's
     /// posted count. This is a DRAIN COUNT, not the TX counter: the CQ
     /// is where error completions are attributed, so waiting on it is
@@ -951,16 +1706,21 @@ struct FiInner<M: StateModel = OneThread> {
     /// now bound `FI_SEND | FI_WRITE | FI_READ` and counts the same
     /// operations, pinned by a unit test, but nothing waits on it.)
     completed: M::Count,
+    /// The model's half of the ledger ([`FiModel`]): nothing on a
+    /// [`OneThread`] lane, the epoch table on a [`Shareable`] one.
+    epochs: M::Epochs,
 }
 
-impl<M: StateModel> FiInner<M> {
+impl<M: FiModel, C: CqOps> FiInner<M, C> {
     /// One `FI_PROGRESS_MANUAL` progress round: drain the TX CQ into
     /// the inbox until it is empty (`-FI_EAGAIN`).
     ///
     /// This is also the progress engine for EAGAIN retry loops (the
     /// CQ read is the documented progress driver on manual-progress
     /// providers), the poll-guarantee round the nb handles run before
-    /// each poll, and what `FiWorker::progress` runs.
+    /// each poll, and what `FiWorker::progress` runs. On a [`Shareable`]
+    /// lane several threads may drain at once: each entry is read (and
+    /// counted) by exactly one of them.
     fn drive_progress(&self) -> Result<()> {
         // BOTH bound CQs: transmit completions arrive on the TX CQ, but
         // an initiator-side read completion is a RECEIVE event and can
@@ -974,10 +1734,12 @@ impl<M: StateModel> FiInner<M> {
                         // quiet ledger counts it FIRST (the count is
                         // what `wait_posted` waits out).
                         self.completed.bump();
-                        // NULL context = fire-and-forget posted AMO:
+                        // A detached op (posted AMO, nbi, fence read):
                         // its completion is progress only; do not flood
                         // the inbox.
-                        if entry.op_context.is_null() {
+                        // SAFETY: the entry's context came from this
+                        // lane's ledger, and this is its one completion.
+                        if !unsafe { self.epochs.completed(entry.op_context) } {
                             continue;
                         }
                         self.inbox
@@ -991,7 +1753,8 @@ impl<M: StateModel> FiInner<M> {
                         match cq.readerr() {
                             Ok(err_entry) => {
                                 self.completed.bump();
-                                if err_entry.op_context.is_null() {
+                                // SAFETY: as the success arm.
+                                if !unsafe { self.epochs.completed(err_entry.op_context) } {
                                     self.unattributed_errors.bump();
                                 } else {
                                     self.inbox.with(|inbox| {
@@ -1034,27 +1797,41 @@ impl<M: StateModel> FiInner<M> {
     }
 
     /// Fresh progress state over a lane's two CQs.
-    fn new(tx_cq: Cq<'static>, rx_cq: Cq<'static>) -> Self {
+    fn new(tx_cq: C, rx_cq: C) -> Self {
         Self {
             tx_cq,
             rx_cq,
             inbox: Book::new(Vec::new()),
             unattributed_errors: Counter::zero(),
             completed: Counter::zero(),
+            epochs: Epochs::new(),
         }
+    }
+
+    /// Free a correlated context after its completion was claimed (or its
+    /// post refused and its caller is done with it).
+    ///
+    /// # Safety
+    ///
+    /// As [`Epochs::release`]: `ctx` came from this lane's
+    /// [`Epochs::correlated`], and is released once.
+    #[inline(always)]
+    unsafe fn release(ctx: *mut c_void) {
+        // SAFETY: forwarded contract.
+        unsafe { M::Epochs::release(ctx) }
     }
 }
 
-/// The endpoint type every [`Lane`] posts on: all borrow lifetimes
-/// extended to `'static` (see the two transmute SAFETY texts, in
-/// [`FiTransport::with_config`] and [`Transport::ctx_create`]).
+/// The endpoint type every raw-stack [`Lane`] posts on: all borrow
+/// lifetimes extended to `'static` (see the transmute SAFETY text in
+/// [`Raw::open`]).
 type FiEp = Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static>;
 
 /// How a lane's waits drive `FI_PROGRESS_MANUAL` progress: one round per
 /// wait iteration, at least one per blocking call (#102).
 trait Rounds {
     /// One progress round for a lane whose own state is `own`.
-    fn round<M: StateModel>(&self, own: &FiInner<M>) -> Result<()>;
+    fn round<M: FiModel, C: CqOps>(&self, own: &FiInner<M, C>) -> Result<()>;
 }
 
 /// The default context's rounds: its own CQ drain, exactly the code the
@@ -1064,7 +1841,7 @@ struct OwnRounds;
 
 impl Rounds for OwnRounds {
     #[inline(always)]
-    fn round<M: StateModel>(&self, own: &FiInner<M>) -> Result<()> {
+    fn round<M: FiModel, C: CqOps>(&self, own: &FiInner<M, C>) -> Result<()> {
         own.drive_progress()
     }
 }
@@ -1083,19 +1860,70 @@ impl Rounds for OwnRounds {
 /// would otherwise never accept a peer's context connection or apply its
 /// writes, and two such PEs waiting on each other would deadlock.
 ///
-/// `D` is the default lane's state model: [`OneThread`] in this build.
-/// At MULTIPLE two threads' context waits drain the default lane at once,
-/// so slice 26 must publish that lane as [`Shareable`]; this parameter
-/// is where it plugs in.
-struct CtxRounds<'t, D: StateModel = OneThread> {
+/// `D` is the default lane's state model: [`OneThread`], the raw stack's.
+/// The MULTIPLE stack's contexts use [`SafeCtxRounds`] instead.
+struct CtxRounds<'t, D: FiModel = OneThread> {
     default: &'t FiInner<D>,
 }
 
-impl<D: StateModel> Rounds for CtxRounds<'_, D> {
+impl<D: FiModel> Rounds for CtxRounds<'_, D> {
     #[inline]
-    fn round<M: StateModel>(&self, own: &FiInner<M>) -> Result<()> {
+    fn round<M: FiModel, C: CqOps>(&self, own: &FiInner<M, C>) -> Result<()> {
         own.drive_progress()?;
         self.default.drive_progress()
+    }
+}
+
+/// A MULTIPLE-stack context's rounds: its own CQ drain, then one read of
+/// the DEFAULT endpoint's RX counter ([`SafeCntr::read`], `fi_cntr_read`).
+///
+/// The same rule as [`CtxRounds`] (every context wait gives the default
+/// endpoint one progress pass, never a wait on its ledger), through the
+/// default context's counter instead of its CQs: rxm's counter read runs
+/// the progress of every endpoint bound to it (only the default one;
+/// `prov/util/src/util_cntr.c:281-294`), which accepts incoming
+/// connections and applies incoming operations, and it consumes no CQ
+/// entry, so the default lane's completions stay where its own waits
+/// claim them and no thread's context wait contends for the default
+/// lane's inbox. The counter is a `Sync` [`SafeCntr`]: any number of
+/// threads' context waits read it at once, with no crate lock. It is the
+/// same counter the progress thread reads at MULTIPLE.
+struct SafeCtxRounds<'t> {
+    default: &'t SafeCntr<'static>,
+}
+
+impl Rounds for SafeCtxRounds<'_> {
+    #[inline]
+    fn round<M: FiModel, C: CqOps>(&self, own: &FiInner<M, C>) -> Result<()> {
+        own.drive_progress()?;
+        let _ = self.default.read();
+        Ok(())
+    }
+}
+
+/// Test-only fault-injection flag (#120): an `AtomicBool`, so a
+/// [`Shareable`] lane stays `Sync` in test builds too (the const pins
+/// below compile there).
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestFlag(std::sync::atomic::AtomicBool);
+
+#[cfg(test)]
+impl TestFlag {
+    fn set(&self, value: bool) {
+        self.0.store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn take(&self) -> bool {
+        // A plain load and store (`amo_guard` allows no atomic RMW here);
+        // only the one test thread that set it reads it.
+        let value = self.get();
+        self.set(false);
+        value
     }
 }
 
@@ -1109,45 +1937,49 @@ impl<D: StateModel> Rounds for CtxRounds<'_, D> {
 /// dirty peers, on that lane's endpoint. The domain, the memory
 /// registrations and the address vector are shared and are not here.
 ///
-/// ## State model
+/// ## State model and handle flavor
 ///
 /// The posted count and the read-fence tables are held in `M`
-/// (`crate::transport::state`). Every lane in this build is
-/// [`OneThread`] (`Cell` / `RefCell`, no lock): only the one application
-/// thread inside the library touches a lane (the init thread at
-/// FUNNELED; one thread at a time at SERIALIZED; the creator thread for
-/// a single-threaded context, checked by `crate::ctx`). A [`Shareable`]
-/// lane (slice 26: a shareable context at MULTIPLE, on `SafeDomain`
-/// handles) is the same code over an atomic posted count and one
+/// (`crate::transport::state`), the handles in `F` ([`Flavor`]). Every
+/// raw-stack lane is [`OneThread`] over [`Raw`] handles (`Cell` /
+/// `RefCell`, no lock): only the one application thread inside the
+/// library touches it (the init thread at FUNNELED; one thread at a time
+/// at SERIALIZED; the creator thread for a single-threaded context,
+/// checked by `crate::ctx`). The MULTIPLE stack's lanes are on [`Safe`]
+/// handles: [`Shareable`] for the default context and every context that
+/// is not PRIVATE (an atomic posted count, the epoch table, and one
 /// per-lane `Mutex` around the tables, which every caller copies out of
-/// and releases before it posts or waits ([`Self::read_fence`]).
+/// and releases before it posts or waits, [`Self::read_fence`]), and
+/// [`OneThread`] for a PRIVATE context, which only its creator enters.
 ///
 /// ## Field drop order is load-bearing
 ///
 /// `ep` is declared first, so `fi_close` runs on it before the TX
 /// counter and the CQs (in `shared`) it is bound to close.
-struct Lane<M: StateModel = OneThread> {
+struct Lane<M: FiModel = OneThread, F: Flavor = Raw> {
     /// The active endpoint (bound to the CQs in `shared`, `tx_cntr`, an
     /// RX counter, and the shared AV).
-    ep: FiEp,
+    ep: F::Ep,
     /// The TX counter, bound `FI_SEND | FI_WRITE | FI_READ`: it counts
     /// every operation this endpoint initiates. The quiet ledger is still
     /// the CQ drain count (the CQ is where errors are attributed, see
     /// [`FiInner::completed`]); the counter is read only by unit tests
     /// that pin it to the posted count.
     #[cfg_attr(not(test), allow(dead_code))]
-    tx_cntr: Cntr<'static>,
+    tx_cntr: F::Cntr,
     /// This lane's progress state (its TX and RX CQs live here). The
     /// default lane's is shared with the nb handles and `FiWorker`;
     /// closing the last `Arc` closes both CQs, after the endpoint.
-    shared: Arc<FiInner<M>>,
+    shared: Arc<FiInner<M, F::Cq>>,
     /// The remote-completion mode negotiated at init (module docs). The
     /// same for every lane: every endpoint is opened from the one
     /// negotiated `fi_info` record.
     quiet: QuietMode,
     /// Total transmits posted on this endpoint (writes, reads, atomics —
-    /// every op its CQs will report a completion for). This lane's
-    /// `quiet`/`fence` wait for its CQ drain count to cover this.
+    /// every op its CQs will report a completion for). On a
+    /// [`OneThread`] lane, `quiet`/`fence` wait for the CQ drain count to
+    /// cover this; on a [`Shareable`] one it bounds the nbi count only
+    /// (the waits use the epoch table, [`FiModel`]).
     posted: M::Count,
     /// Read-fence mode only: this lane's [`FenceTables`]. Untouched in
     /// delivery-complete mode beyond the sizing.
@@ -1157,7 +1989,7 @@ struct Lane<M: StateModel = OneThread> {
     /// ran), so the unit tests can drive [`Self::read_fence`]'s error
     /// path. Not compiled outside `cfg(test)`.
     #[cfg(test)]
-    fail_next_fence_wait: Cell<bool>,
+    fail_next_fence_wait: TestFlag,
 }
 
 /// One lane's read-fence bookkeeping: one record per peer slot (the
@@ -1199,15 +2031,21 @@ impl FenceTables {
     }
 }
 
-// The shareable flavor of every per-lane table is `Send + Sync` (the
-// endpoint and CQ handles next to them are not: slice 26 replaces those
-// with `SafeDomain` handles).
+// The shareable flavor of every per-lane table is `Send + Sync`, and so
+// are the MULTIPLE stack's shareable lane, the stack itself, and a
+// shareable context built from them (`SafeDomain` handles plus
+// `Shareable` state): two threads may enter them at once. The one-thread
+// lanes are not `Sync` (`tests::one_thread_lanes_are_not_sync`).
 const _: () = {
     const fn shareable<T: Send + Sync>() {}
     shareable::<<Shareable as StateModel>::Count>();
     shareable::<<Shareable as StateModel>::Book<FenceTables>>();
     shareable::<<Shareable as StateModel>::Book<Vec<(OpToken, Option<FiError>)>>>();
     shareable::<<Shareable as StateModel>::Once<FiPeerEndpoint>>();
+    shareable::<FiInner<Shareable, SafeCq<'static>>>();
+    shareable::<Lane<Shareable, Safe>>();
+    shareable::<Stack<Safe, Shareable>>();
+    shareable::<CtxCore<Shareable, Safe>>();
 };
 
 /// A fully-addressed libfabric connection to one peer.
@@ -1306,40 +2144,152 @@ impl HeapSegment for FiHeap {
     }
 }
 
-/// A libfabric transport for one OpenSHMEM PE: one `fi_endpoint`
-/// stack (fabric → domain → AV → TX/RX CQs → TX/RX counters → endpoint)
-/// with the symmetric-heap registration and the progress state.
+/// One default context's handle stack: its lane, its leaked RX counter,
+/// the leaked address vector, and the leaked domain, all of flavor `F`;
+/// `M` is the default lane's state model.
 ///
 /// ## Field drop order is load-bearing
 ///
-/// Fields drop in declaration order: the default lane first (its
-/// endpoint closes before its TX counter and CQs, see [`Lane`]; the
-/// lane's `Arc` clone of the progress state is usually the last, so BOTH
-/// bound CQs close there), then the leaked RX counter, AV, domain and
-/// fabric (process-lifetime, never closed; see `new`). The endpoint
-/// `'static` transmute in [`FiTransport::with_config`] is justified by
-/// exactly this order: the endpoint borrows the CQs/counters, which are
-/// declared (and closed) after it, and the AV, RX counter and domain,
-/// which never close — nothing outlives its referent.
+/// The lane first (its endpoint closes before its TX counter and CQs, see
+/// [`Lane`]; the lane's `Arc` clone of the progress state is usually the
+/// last, so BOTH bound CQs close there). The RX counter, AV and domain
+/// are process-lifetime references (never closed; see
+/// [`FiTransport::with_config`]), so nothing the endpoint borrows closes
+/// before it.
+struct Stack<F: Flavor, M: FiModel> {
+    /// The default context's lane: its endpoint (bound to everything
+    /// below), TX counter, CQs, posted count and read-fence tables.
+    lane: Lane<M, F>,
+    /// The RX counter (bound `FI_RECV`), leaked for the process lifetime
+    /// (see `with_config`): the `progress-thread` build's progress
+    /// thread reads it (raw stack: through a `ProgressHandle`; MULTIPLE
+    /// stack: as the `Sync` [`SafeCntr`] itself), and on the MULTIPLE
+    /// stack every context wait reads it too ([`SafeCtxRounds`]). Only
+    /// the DEFAULT endpoint is bound to it; a context's endpoint binds
+    /// its own.
+    #[cfg_attr(not(feature = "progress-thread"), allow(dead_code))]
+    rx_cntr: &'static F::Cntr,
+    /// The address vector the peers' `fi_getname` bytes are mapped in,
+    /// leaked for the process lifetime like the domain. Every endpoint
+    /// (the default one and each context's) is bound to it, so it must
+    /// outlive all of them: fi_av(3) refuses to close an AV with an
+    /// endpoint still associated (`-FI_EBUSY`), and a context can be
+    /// destroyed after this transport would have dropped.
+    av: &'static F::Av,
+    /// The domain every handle above was created on, leaked for the
+    /// process lifetime (a `&'static`, so every handle built from it is
+    /// `'static` without further transmutes). The endpoint, counters and
+    /// CQs of the lanes DO close at drop; the AV, domain and fabric do not
+    /// — `fi_close` on them is process-exit work, mirroring the crate's
+    /// leaked-snapshot teardown discipline (see `crate::init::leak_hot`:
+    /// the hot snapshot keeps the transport `Arc` alive until exit anyway,
+    /// so no destructor of this transport ever runs in a live job).
+    domain: &'static F::Domain,
+}
+
+/// The default context's stack: chosen at init by the requested level
+/// and the grant, never switched afterwards.
+///
+/// - [`FiStack::Raw`]: every init except a granted MULTIPLE. The raw
+///   libfabric-rs handles and the [`OneThread`] lane, the code this
+///   backend ran before slice 26.
+/// - [`FiStack::Safe`]: `init_thread(MULTIPLE)` on a GRANTED
+///   `FI_THREAD_SAFE` domain ([`SafeDomain::new`] accepted it). The
+///   `SafeDomain` handles and the [`Shareable`] lane.
+///
+/// Every [`Transport`] method matches this once and calls the generic
+/// lane code of that stack; the raw arm is the pre-slice code with no
+/// lock and no atomic added (`funneled_publishes_the_raw_one_thread_stack`).
+enum FiStack {
+    Raw(Stack<Raw, OneThread>),
+    Safe(Stack<Safe, Shareable>),
+}
+
+/// Run `$body` with `$stack` bound to the default context's stack, of
+/// either flavor.
+macro_rules! on_stack {
+    ($transport:expr, $stack:ident => $body:expr) => {
+        match &$transport.stack {
+            FiStack::Raw($stack) => $body,
+            FiStack::Safe($stack) => $body,
+        }
+    };
+}
+
+/// Run `$body` with `$core` bound to `$ctx`'s [`CtxCore`] and `$rounds` to
+/// the rounds its waits run on `$transport`'s default stack: the raw
+/// stack's [`CtxRounds`] (a drain of the default CQs) or the `SafeDomain`
+/// stack's [`SafeCtxRounds`] (a read of the default RX counter). A context
+/// is always opened on the stack it is used with (one transport per
+/// init); the mismatch arm is defense in depth.
+macro_rules! on_ctx {
+    ($transport:expr, $ctx:expr, $core:ident, $rounds:ident => $body:expr) => {
+        match (&$transport.stack, &$ctx.core) {
+            (FiStack::Raw(stack), CtxKind::Raw($core)) => {
+                let $rounds = stack.ctx_rounds();
+                $body
+            }
+            (FiStack::Safe(stack), CtxKind::Single($core)) => {
+                let $rounds = stack.ctx_rounds();
+                $body
+            }
+            (FiStack::Safe(stack), CtxKind::Shared($core)) => {
+                let $rounds = stack.ctx_rounds();
+                $body
+            }
+            _ => Err(Error::Internal(
+                "a libfabric context was used with a default stack it was not opened on",
+            )),
+        }
+    };
+}
+
+/// A libfabric transport for one OpenSHMEM PE: one `fi_endpoint`
+/// stack (fabric → domain → AV → TX/RX CQs → TX/RX counters → endpoint,
+/// raw or `SafeDomain`, [`FiStack`]) with the symmetric-heap registration
+/// and the progress state.
+///
+/// ## Field drop order is load-bearing
+///
+/// Fields drop in declaration order: the default stack first ([`Stack`]:
+/// its lane's endpoint closes before its TX counter and CQs; the RX
+/// counter, AV, domain and fabric are process-lifetime, never closed).
+/// The endpoint `'static` transmutes ([`Raw::open`], [`Safe::open`]) are
+/// justified by exactly this order: the endpoint borrows the
+/// CQs/counters, which are declared (and closed) after it, and the AV, RX
+/// counter and domain, which never close — nothing outlives its referent.
 ///
 /// ## Threading
 ///
-/// This type is `!Send + !Sync` (see the compile_fail doctests): every
-/// libfabric-rs handle it embeds is pinned `!Send + !Sync` by the
-/// binding, because libfabric's `FI_THREAD_*` models are application
-/// contracts the binding cannot vouch for. This crate keeps that
-/// contract itself, and it depends on the provided level. At FUNNELED
-/// (`shmem_init`, `init_thread(SINGLE|FUNNELED)`) only the init thread
-/// calls the library. At SERIALIZED (`init_thread(SERIALIZED|MULTIPLE)`
-/// on a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` grant) another thread may
-/// reach this transport through the snapshot pointer while no other
-/// thread is inside the library. That is what `FI_THREAD_DOMAIN`
-/// requires (fi_domain(3): the application serializes access to every
-/// object of the domain), and the program's serialization orders the
-/// crate's `Cell`/`RefCell` state. The `!Send` pin still holds: nothing
-/// moves this value, and the last drop is `finalize` on the init thread.
-/// Concurrent access from two threads is undefined behavior; MULTIPLE is
-/// not provided.
+/// This type is `!Send + !Sync` (see the compile_fail doctests): the raw
+/// libfabric-rs handles of [`FiStack::Raw`] are pinned `!Send + !Sync` by
+/// the binding, because libfabric's `FI_THREAD_*` models are application
+/// contracts the binding cannot vouch for, and the init-time fields below
+/// are `Cell`s. This crate keeps the contract itself, and it depends on
+/// the provided level:
+///
+/// - FUNNELED (`shmem_init`, `init_thread(SINGLE|FUNNELED)`): only the
+///   init thread calls the library.
+/// - SERIALIZED (`init_thread(SERIALIZED)`, or MULTIPLE without a SAFE
+///   grant, on a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` grant): another
+///   thread may reach this transport through the snapshot pointer while
+///   no other thread is inside the library. That is what
+///   `FI_THREAD_DOMAIN` requires (fi_domain(3): the application
+///   serializes access to every object of the domain), and the program's
+///   serialization orders the crate's `Cell`/`RefCell` state.
+/// - MULTIPLE (`init_thread(MULTIPLE)` on a GRANTED `FI_THREAD_SAFE`):
+///   the default stack is [`FiStack::Safe`], which is `Send + Sync`
+///   (pinned at compile time above): its handles are libfabric-rs's
+///   `SafeDomain` handles and its lane state is [`Shareable`]. Several
+///   threads enter it at once through the snapshot pointer. The other
+///   fields are written only during init, before the snapshot is
+///   published, and afterwards are read only (`name`, `provider`,
+///   `thread_ceiling`, `capabilities`, the `OnceLock` address table) or
+///   touched only under the lifecycle mutex (`addresses`, by
+///   `ctx_create`); `auto_progress`, `heap` and `packed` are init-only.
+///
+/// The `!Send` pin holds at every level: nothing moves this value, and the
+/// last drop is `finalize` on the init thread.
 ///
 /// ```compile_fail
 /// use openshmem::transport::libfabric::FiTransport;
@@ -1354,37 +2304,10 @@ impl HeapSegment for FiHeap {
 /// ```
 pub struct FiTransport {
     // ── drop order (declaration order) ──
-    /// The default context's lane: its endpoint (bound to everything
-    /// below), TX counter, CQs, posted count and read-fence tables.
-    /// First, so `fi_close` runs on the endpoint before any bound
-    /// resource closes (the lane closes its own TX counter and CQs after
-    /// its endpoint).
-    lane: Lane,
-    /// The RX counter (bound `FI_RECV`), leaked for the process lifetime
-    /// (see `with_config`): the `progress-thread` build's progress
-    /// handle reads it from the progress thread. Only the DEFAULT
-    /// endpoint is bound to it; a context's endpoint binds its own.
-    #[cfg_attr(not(feature = "progress-thread"), allow(dead_code))]
-    rx_cntr: &'static Cntr<'static>,
-    /// The address vector the peers' `fi_getname` bytes are mapped in,
-    /// leaked for the process lifetime like the domain. Every endpoint
-    /// (the default one and each context's) is bound to it, so it must
-    /// outlive all of them: fi_av(3) refuses to close an AV with an
-    /// endpoint still associated (`-FI_EBUSY`), and a context can be
-    /// destroyed after this transport would have dropped. Leaking gives
-    /// the `&'static Av<'static>` both endpoint kinds borrow.
-    av: &'static Av<'static>,
-    // ── process-lifetime state (never closed; see `new`) ──
-    /// The domain every handle above was created on, leaked for the
-    /// process lifetime (a `&'static Domain<'static>`, so every handle
-    /// built from it is `'static` without further transmutes). The
-    /// endpoint, counters and CQs above DO close at transport drop; the
-    /// AV, domain and fabric do not — `fi_close` on them is
-    /// process-exit work, mirroring the crate's leaked-snapshot
-    /// teardown discipline (see `crate::init::leak_hot`: the hot
-    /// snapshot keeps the transport `Arc` alive until exit anyway, so
-    /// no destructor of this transport ever runs in a live job).
-    domain: &'static Domain<'static>,
+    /// The default context's handle stack (lane, RX counter, AV,
+    /// domain). First, so `fi_close` runs on the default endpoint before
+    /// any bound resource closes.
+    stack: FiStack,
     /// The negotiated `fi_info` record the default endpoint was opened
     /// from. Every context endpoint is opened from the same record, so it
     /// gets the same provider, caps, granted `tx_op_flags` (the
@@ -1398,8 +2321,9 @@ pub struct FiTransport {
     /// The provider that answered the negotiation (`fi_info` prov_name),
     /// for diagnostics.
     provider: String,
-    /// The highest level this domain grant supports ([`thread_ceiling`]
-    /// of `level_grant`). Written at init and read only by
+    /// The highest level this stack supports: MULTIPLE for
+    /// [`FiStack::Safe`], else [`thread_ceiling`] of `level_grant`.
+    /// Written at init and read only by
     /// [`Transport::provided_thread_level`] and by `ctx_create`. The
     /// no-ctx put/get path does not load it.
     thread_ceiling: crate::thread::ThreadLevel,
@@ -1410,7 +2334,7 @@ pub struct FiTransport {
     level_grant: Threading,
     /// The `OPENSHMEM_RS_FI_PROGRESS=auto` state: requested and granted
     /// (`Pending`), proven by the self-test at heap registration
-    /// (`Verified`), or not requested.
+    /// (`Verified`), or not requested. Written during init only.
     auto_progress: Cell<AutoProgress>,
     /// Every peer blob's `fi_getname` bytes and the `fi_addr_t` the one
     /// `fi_av_insert` at `create_endpoint` returned for them. Written at
@@ -1423,8 +2347,8 @@ pub struct FiTransport {
     /// peer's address in on first touch (module docs, *Communication
     /// contexts*), instead of inserting it again. An immutable
     /// `Arc<[..]>` behind a `OnceLock`, so two contexts' first touches on
-    /// two threads (MULTIPLE, slice 26) read it without sharing a
-    /// `RefCell` borrow flag.
+    /// two threads (MULTIPLE) read it without sharing a `RefCell` borrow
+    /// flag.
     ctx_addresses: std::sync::OnceLock<AddressTable>,
     /// The heap record (key + base), set by `register_heap`; the
     /// bootstrap's call order guarantees it exists before
@@ -1466,9 +2390,10 @@ struct HeapRecord {
 // needed. The `STATE` static's bounds (`OnceLock<Mutex<Option<ShmemState>>>`)
 // do not consult this type's fields (`ShmemState: Send` in `crate::init`
 // is unconditional, like the UCX backend). Uses happen on the init thread
-// at FUNNELED, and at SERIALIZED on one thread at a time through the
-// snapshot pointer (see the `## Threading` section above); neither moves
-// the value. An `unsafe impl` would let safe code move or share these
+// at FUNNELED, at SERIALIZED on one thread at a time through the
+// snapshot pointer, and at MULTIPLE concurrently on the `Send + Sync`
+// MULTIPLE stack only (see the `## Threading` section above); none moves
+// the value. An `unsafe impl` would let safe code move or share the raw
 // `!Send + !Sync` libfabric-rs handles with no threading contract in
 // force — the exact hole this crate pins shut on `UcxTransport`,
 // re-opened for no bound that exists.
@@ -1478,14 +2403,56 @@ struct HeapRecord {
 // (see the `transport` module docs).
 impl crate::transport::private::Sealed for FiTransport {}
 
+/// The default lane's progress state, of either stack: what
+/// [`FiWorker`] and the nb op handles hold.
+#[derive(Clone)]
+enum DefaultInner {
+    Raw(Arc<FiInner<OneThread, Cq<'static>>>),
+    Safe(Arc<FiInner<Shareable, SafeCq<'static>>>),
+}
+
+impl DefaultInner {
+    #[inline]
+    fn drive_progress(&self) -> Result<()> {
+        match self {
+            DefaultInner::Raw(inner) => inner.drive_progress(),
+            DefaultInner::Safe(inner) => inner.drive_progress(),
+        }
+    }
+
+    #[inline]
+    fn claim(&self, ctx: *mut c_void) -> Option<Option<FiError>> {
+        match self {
+            DefaultInner::Raw(inner) => inner.claim(ctx),
+            DefaultInner::Safe(inner) => inner.claim(ctx),
+        }
+    }
+
+    /// Free a claimed correlated context of this lane.
+    ///
+    /// # Safety
+    ///
+    /// As [`FiInner::release`].
+    #[inline]
+    unsafe fn release(&self, ctx: *mut c_void) {
+        match self {
+            // SAFETY: forwarded contract.
+            DefaultInner::Raw(_) => unsafe { FiInner::<OneThread, Cq<'static>>::release(ctx) },
+            // SAFETY: forwarded contract.
+            DefaultInner::Safe(_) => unsafe { FiInner::<Shareable, SafeCq<'static>>::release(ctx) },
+        }
+    }
+}
+
 /// The libfabric "worker": there is no worker object — this handle is
 /// the transport's shared progress state, handed to `with_worker`
 /// closures directly with no crate lock (the calling thread is the one
 /// application thread inside the library: the init thread at FUNNELED,
-/// one thread at a time at SERIALIZED).
+/// one thread at a time at SERIALIZED; at MULTIPLE any thread, on the
+/// `Sync` MULTIPLE stack).
 #[derive(Clone)]
 pub struct FiWorker {
-    shared: Arc<FiInner>,
+    shared: DefaultInner,
 }
 
 impl WorkerProgress for FiWorker {
@@ -1493,6 +2460,32 @@ impl WorkerProgress for FiWorker {
     /// libfabric's progress on manual-progress providers).
     fn progress(&self) {
         let _ = self.shared.drive_progress();
+    }
+}
+
+/// What the `progress-thread` build's thread drives: the raw stack's
+/// [`libfabric_rs::ProgressHandle`] (`Send`, built only on a GRANTED
+/// `FI_THREAD_SAFE`), or the MULTIPLE stack's `Sync` default RX counter.
+/// Either way one `fi_cntr_read` per burst, never a CQ read, and nothing
+/// but a libfabric-rs thread-safe handle (`crate::progress`).
+#[cfg(feature = "progress-thread")]
+pub(crate) enum FiProgress {
+    Handle(libfabric_rs::ProgressHandle<'static>),
+    Safe(&'static SafeCntr<'static>),
+}
+
+#[cfg(feature = "progress-thread")]
+impl FiProgress {
+    /// One `fi_cntr_read` on the default endpoint's RX counter.
+    pub(crate) fn progress(&self) {
+        match self {
+            FiProgress::Handle(handle) => {
+                let _ = handle.progress();
+            }
+            FiProgress::Safe(cntr) => {
+                let _ = cntr.progress();
+            }
+        }
     }
 }
 
@@ -1540,104 +2533,11 @@ impl FiTransport {
         // teardown makes everywhere else.
         let fabric: &'static Fabric = Box::leak(Box::new(fabric));
         let domain = Domain::new(fabric, &info).map_err(Error::from)?;
-        // Leaking the boxed domain hands out the `&'static
-        // Domain<'static>` every constructor below requires (the AV,
-        // both CQs, both counters, the endpoint, every heap `Mr`) —
-        // all of them then carry 'static NATURALLY, with no domain
-        // transmute at all. The one transmute left in this backend is
-        // the endpoint's, justified below.
-        let domain: &'static Domain<'static> = Box::leak(Box::new(domain));
-
-        // The AV is leaked for the process lifetime too: every context
-        // endpoint is bound to this same AV (module docs, *Communication
-        // contexts*), and fi_av(3) refuses to close an AV that still has
-        // an endpoint associated. A `&'static Av<'static>` lets both the
-        // default endpoint and every context endpoint borrow it with no
-        // transmute.
-        let av: &'static Av<'static> = Box::leak(Box::new(
-            Av::new(domain, &AvAttr::new()).map_err(Error::from)?,
-        ));
-        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let tx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
-        // The RX counter is leaked for the process lifetime, like the
-        // domain it lives on: it is the counter the `progress-thread`
-        // build's `ProgressHandle` reads, and `std::thread::spawn` needs
-        // that handle to be `'static` (libfabric-rs's "leak" pattern). It
-        // is never closed; the endpoint bound to it still closes first at
-        // transport drop. `finalize` joins the progress thread after it
-        // destroys the leftover context endpoints (which never bind this
-        // counter) and before the default endpoint closes (crate::init,
-        // committed teardown). Its only reader is that handle's
-        // `fi_cntr_read`, so it is polled like the others
-        // (`polled_cntr_attr`, FI_WAIT_NONE).
-        let rx_cntr: &'static Cntr<'static> = Box::leak(Box::new(
-            domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?,
-        ));
-        // The counter bind fix (#59): `endpoint_cntr` binds the TX counter
-        // with FI_SEND only, which never counts an RMA or AMO completion
-        // (probe S7). WRITE|READ makes it count every write, read and AMO
-        // this endpoint initiates (atomics count as writes, fetching ones
-        // as reads); SEND is kept for completeness (the backend sends
-        // nothing). The RX counter keeps FI_RECV: it is only the progress
-        // handle's counter (rxm's counter read progresses every endpoint
-        // bound to it, whatever the bind flags; probed Q3b).
-        let ep = domain
-            .endpoint_cntr_with(
-                &info,
-                av,
-                &tx_cq,
-                &rx_cq,
-                &tx_cntr,
-                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
-                rx_cntr,
-                CntrBind::RECV,
-            )
-            .map_err(Error::from)?;
-        // SAFETY: one of the two endpoint transmutes in this backend (the
-        // other is a context's, in `ctx_create`). The endpoint's
-        // `cq`/`cntr` lifetime parameters are `PhantomData` over the
-        // borrows the constructor took of the LOCAL `tx_cq`/`rx_cq`/
-        // `tx_cntr` values (the AV and RX counter are already `'static`,
-        // leaked above) — which are all moved into the default `Lane`, in
-        // fields declared AFTER `ep` (so they close after it: endpoint
-        // first, then the TX counter, then the shared CQ state — the
-        // drop-order rule the struct docs state). Moving them does not
-        // move the libfabric objects the endpoint is bound to (the values
-        // hold the fids). The extended borrows can therefore never
-        // outlive their referents, exactly the justification the domain
-        // leak above carries. The lifetimes are what this transmute
-        // extends; threading is unchanged by it (no concurrent use at
-        // FUNNELED or SERIALIZED, see the struct's `## Threading`).
-        let ep: FiEp = unsafe { std::mem::transmute(ep) };
-        let name = ep.getname().map_err(Error::from)?;
-        if name.is_empty() {
-            return Err(Error::Internal("fi_getname returned an empty address"));
-        }
-        let _ = estimated_num_eps; // the AV sizes itself under FI_AV_MAP
-
-        // The shared progress state is touched only by the application
-        // thread inside the library (see the module docs): the `Arc`
-        // exists for co-ownership with the nb op handles (which are
-        // `!Send`), never for concurrent sharing — the same
-        // `arc_with_non_send_sync` justification `crate::init` carries.
-        #[allow(clippy::arc_with_non_send_sync)]
-        let shared = Arc::new(FiInner::new(tx_cq, rx_cq));
-        crate::env::debug(format_args!(
-            "init: libfabric provider {provider}, quiet = {quiet}, data progress {:?} \
-             ({ENV_FI_PROGRESS}={}), threading {:?}, TX counter binds SEND|WRITE|READ",
-            domain.data_progress(),
-            match config.progress {
-                DataProgress::Manual => "manual",
-                DataProgress::Auto => "auto",
-            },
-            domain.threading(),
-        ));
         let real_grant = domain.threading();
-        // A test fake covers a grant Beast's `tcp;ofi_rxm` does not
-        // return (DOMAIN-only, or neither DOMAIN nor SAFE). The domain
-        // itself stays on the real grant: progress-thread still requires
-        // that real `FI_THREAD_SAFE`.
+        // A test fake covers a grant Beast's providers do not return
+        // under these hints (DOMAIN-only, or neither DOMAIN nor SAFE). The
+        // domain itself stays on the real grant: progress-thread still
+        // requires that real `FI_THREAD_SAFE`.
         let level_grant = {
             #[cfg(test)]
             {
@@ -1648,19 +2548,71 @@ impl FiTransport {
                 real_grant
             }
         };
-        let thread_ceiling = thread_ceiling(level_grant);
+        // The stack (slice 26): MULTIPLE wraps the domain in a
+        // `SafeDomain`. libfabric-rs checks the GRANTED threading and hands
+        // the domain back unchanged when it is not FI_THREAD_SAFE; that
+        // refusal keeps the raw stack, the level falls to what the grant
+        // supports, and init goes on. Every other level keeps the raw
+        // domain: FUNNELED does not pay for MULTIPLE. A test fake that is
+        // not SAFE takes the refusal branch too.
+        #[cfg(test)]
+        let fake_refuses = config
+            .fake_grant
+            .is_some_and(|grant| grant != Threading::Safe);
+        #[cfg(not(test))]
+        let fake_refuses = false;
+        let domain = if config.requested == crate::thread::ThreadLevel::Multiple && !fake_refuses {
+            SafeDomain::new(domain).map_err(libfabric_rs::NotThreadSafe::into_domain)
+        } else {
+            Err(domain)
+        };
+        // Leaking the boxed domain (raw or safe) hands out the `&'static`
+        // domain every constructor below requires (the AV, both CQs, both
+        // counters, the endpoint, every heap `Mr`) — all of them then
+        // carry 'static NATURALLY, with no domain transmute at all. The
+        // one transmute per stack is the endpoint's ([`Raw::open`],
+        // [`Safe::open`]).
+        let stack = match domain {
+            Ok(safe) => FiStack::Safe(Stack::open(Box::leak(Box::new(safe)), &info, quiet)?),
+            Err(raw) => FiStack::Raw(Stack::open(Box::leak(Box::new(raw)), &info, quiet)?),
+        };
+        let (name, data_progress, stack_name) = match &stack {
+            FiStack::Raw(raw) => (raw.lane.ep.getname(), Raw::data_progress(raw.domain), "raw"),
+            FiStack::Safe(safe) => (
+                safe.lane.ep.getname(),
+                Safe::data_progress(safe.domain),
+                "SafeDomain",
+            ),
+        };
+        let name = name.map_err(Error::from)?;
+        if name.is_empty() {
+            return Err(Error::Internal("fi_getname returned an empty address"));
+        }
+        let _ = estimated_num_eps; // the AV sizes itself under FI_AV_MAP
+        crate::env::debug(format_args!(
+            "init: libfabric provider {provider}, quiet = {quiet}, data progress {:?} \
+             ({ENV_FI_PROGRESS}={}), threading {real_grant:?}, TX counter binds SEND|WRITE|READ",
+            data_progress,
+            match config.progress {
+                DataProgress::Manual => "manual",
+                DataProgress::Auto => "auto",
+            },
+        ));
+        // The ceiling: MULTIPLE only on the SafeDomain stack; the raw
+        // stack's is the grant's ([`thread_ceiling`], at most SERIALIZED).
+        let thread_ceiling = match &stack {
+            FiStack::Safe(_) => crate::thread::ThreadLevel::Multiple,
+            FiStack::Raw(_) => thread_ceiling(level_grant),
+        };
         crate::env::debug(format_args!(
             "init: libfabric thread request {}, grant {level_grant:?} (domain {real_grant:?}), \
-             ceiling {}, provided {}",
+             {stack_name} stack, ceiling {}, provided {}",
             config.requested.as_str(),
             thread_ceiling.as_str(),
             config.requested.granted(thread_ceiling).as_str(),
         ));
         Ok(Self {
-            lane: Lane::new(ep, tx_cntr, shared, quiet, 0),
-            rx_cntr,
-            av,
-            domain,
+            stack,
             info: list,
             name,
             provider,
@@ -1705,46 +2657,77 @@ impl FiTransport {
         Ok((key, target.offset()))
     }
 
-    /// Allocate a fresh per-op correlation context (a unique heap
-    /// address per post — see [`OpCtx`]).
-    fn new_ctx() -> *mut c_void {
-        Box::into_raw(Box::new(OpCtx(0))) as *mut c_void
-    }
-
-    /// Reclaim a claimed (completed) correlation context.
-    ///
-    /// # Safety
-    ///
-    /// `ctx` must be a live `Box<OpCtx>` allocation exactly once.
-    unsafe fn drop_ctx(ctx: *mut c_void) {
-        // SAFETY: the caller guarantees the pointer is the
-        // `Box::into_raw` result of [`Self::new_ctx`] and not yet
-        // reclaimed; the box frees exactly once here.
-        drop(unsafe { Box::from_raw(ctx.cast::<OpCtx>()) });
-    }
-
-    /// The rounds a non-default context's waits run: its own CQs, then
-    /// one round on this (default) lane's ([`CtxRounds`]).
+    /// The default lane's progress state, for the nb handles and
+    /// [`FiWorker`].
     #[inline]
-    fn ctx_rounds(&self) -> CtxRounds<'_> {
-        CtxRounds {
-            default: &self.lane.shared,
+    fn default_inner(&self) -> DefaultInner {
+        match &self.stack {
+            FiStack::Raw(raw) => DefaultInner::Raw(Arc::clone(&raw.lane.shared)),
+            FiStack::Safe(safe) => DefaultInner::Safe(Arc::clone(&safe.lane.shared)),
         }
     }
 
-    /// A context's lane in the state model `M`: its own endpoint, TX/RX
-    /// CQs and counters on the shared domain, bound to the shared AV,
-    /// with `peer_slots` read-fence slots. Returns the lane and the
+    /// True when the default stack is the MULTIPLE one ([`FiStack::Safe`]).
+    #[cfg(test)]
+    pub(crate) fn uses_safe_domain(&self) -> bool {
+        matches!(self.stack, FiStack::Safe(_))
+    }
+}
+
+impl<F: Flavor, M: FiModel> Stack<F, M> {
+    /// The default context's stack on `domain`: the AV (leaked for the
+    /// process lifetime: every context endpoint is bound to this same AV,
+    /// module docs *Communication contexts*, and fi_av(3) refuses to close
+    /// an AV that still has an endpoint associated), the default lane, and
+    /// its RX counter.
+    fn open(domain: &'static F::Domain, info: &Info<'_>, quiet: QuietMode) -> Result<Self> {
+        let av: &'static F::Av = Box::leak(Box::new(F::av_open(domain)?));
+        let Opened {
+            ep,
+            tx_cntr,
+            tx_cq,
+            rx_cq,
+            rx_cntr,
+        } = F::open(domain, av, info)?;
+        // The RX counter is leaked for the process lifetime, like the
+        // domain it lives on: it is the counter the `progress-thread`
+        // build's thread reads, and `std::thread::spawn` needs that
+        // handle to be `'static` (libfabric-rs's "leak" pattern). It is
+        // never closed; the endpoint bound to it still closes first at
+        // transport drop. `finalize` joins the progress thread after it
+        // destroys the leftover context endpoints (which never bind this
+        // counter) and before the default endpoint closes (crate::init,
+        // committed teardown). It is polled like the others
+        // (`polled_cntr_attr`, FI_WAIT_NONE).
+        let rx_cntr: &'static F::Cntr = Box::leak(Box::new(rx_cntr));
+        // Raw stack: the progress state is touched only by the
+        // application thread inside the library (see the module docs):
+        // the `Arc` exists for co-ownership with the nb op handles (which
+        // are `!Send`), never for concurrent sharing — the same
+        // `arc_with_non_send_sync` justification `crate::init` carries.
+        // MULTIPLE stack: `Send + Sync`, shared by every thread.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Arc::new(FiInner::new(tx_cq, rx_cq));
+        Ok(Self {
+            lane: Lane::new(ep, tx_cntr, shared, quiet, 0),
+            rx_cntr,
+            av,
+            domain,
+        })
+    }
+
+    /// A context's lane in the state model `L`: its own endpoint, TX/RX
+    /// CQs and counters on this stack's domain, bound to this stack's
+    /// AV, with `peer_slots` read-fence slots. Returns the lane and the
     /// endpoint's RX counter, which must drop AFTER the lane (the
-    /// endpoint is bound to it): [`FiCtx`] declares them in that order,
+    /// endpoint is bound to it): [`CtxCore`] declares them in that order,
     /// and a `(lane, counter)` tuple drops `.0` first.
-    ///
-    /// [`Transport::ctx_create`] opens [`OneThread`] lanes. The unit tests
-    /// also open a [`Shareable`] one, to drive the shareable state over
-    /// the real data path on one thread (slice 26 adds the `SafeDomain`
-    /// handles a shared lane needs before two threads may enter it).
-    fn open_lane<M: StateModel>(&self, peer_slots: usize) -> Result<(Lane<M>, Cntr<'static>)> {
-        let info = self.info.first();
+    fn open_lane<L: FiModel>(
+        &self,
+        info: &FabricInfo,
+        peer_slots: usize,
+    ) -> Result<(Lane<L, F>, F::Cntr)> {
+        let info = info.first();
         if self.lane.quiet == QuietMode::DeliveryComplete
             && !info.tx_op_flags().contains(OpFlags::DELIVERY_COMPLETE)
         {
@@ -1752,63 +2735,124 @@ impl FiTransport {
                 "the negotiated fi_info record lost its FI_DELIVERY_COMPLETE tx default",
             ));
         }
-        let domain = self.domain;
-        let tx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        let rx_cq = Cq::new(domain, &CqAttr::new(CqFormat::Tagged)).map_err(Error::from)?;
-        // Polled only (FI_WAIT_NONE): a wait object here is what capped
-        // contexts at 48 per PE on tcp;ofi_rxm (#176, module docs).
-        let tx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
-        let rx_cntr = domain.cntr_open(&polled_cntr_attr()).map_err(Error::from)?;
-        // The same binds as the default endpoint (TX counter
-        // SEND|WRITE|READ, so it counts every RMA and AMO this endpoint
-        // initiates), except that the RX counter is the context's own:
-        // the progress thread's counter stays bound to the default
-        // endpoint only, so its `fi_cntr_read` never walks a context
-        // endpoint (libfabric-rs `gate.rs`; the provider's domain-wide
-        // tcp engine is ordered by its own lock there).
-        let ep = domain
-            .endpoint_cntr_with(
-                &info,
-                self.av,
-                &tx_cq,
-                &rx_cq,
-                &tx_cntr,
-                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
-                &rx_cntr,
-                CntrBind::RECV,
-            )
-            .map_err(Error::from)?;
-        // SAFETY: the context's endpoint transmute, justified exactly as
-        // the default one in `with_config`: the lifetime parameters are
-        // `PhantomData` over borrows of the LOCAL `tx_cq`/`rx_cq`/
-        // `tx_cntr`/`rx_cntr` (the AV and domain are `'static`, leaked).
-        // The endpoint, its TX counter and its CQs move into the returned
-        // lane, whose `ep` field drops first; the RX counter is returned
-        // beside it and the caller drops it after the lane (see this
-        // function's docs; `FiCtx` declares `lane` before `rx_cntr`).
-        // Moving the values does not move the libfabric objects (they
-        // hold the fids), so no extended borrow outlives its referent.
-        // Threading is unchanged (see `FiCtx`'s `## Threading`).
-        let ep: FiEp = unsafe { std::mem::transmute(ep) };
+        // The same binds as the default endpoint, except that the RX
+        // counter is the context's own: the progress thread's counter
+        // stays bound to the default endpoint only, so its `fi_cntr_read`
+        // never walks a context endpoint (libfabric-rs `gate.rs`; the
+        // provider's domain-wide tcp engine is ordered by its own lock
+        // there).
+        let Opened {
+            ep,
+            tx_cntr,
+            tx_cq,
+            rx_cq,
+            rx_cntr,
+        } = F::open(self.domain, self.av, &info)?;
         // One field type for both lanes: a context's progress state has
         // no nb handle to share it with, so this `Arc` has one owner.
         #[allow(clippy::arc_with_non_send_sync)]
-        let shared = Arc::new(FiInner::<M>::new(tx_cq, rx_cq));
+        let shared = Arc::new(FiInner::<L, F::Cq>::new(tx_cq, rx_cq));
         Ok((
             Lane::new(ep, tx_cntr, shared, self.lane.quiet, peer_slots),
             rx_cntr,
         ))
     }
+
+    /// The `OPENSHMEM_RS_FI_PROGRESS=auto` self-test (module docs,
+    /// *Progress*): one loopback write (delivery-complete when granted) of
+    /// a known pattern into the first word of this PE's own heap
+    /// (`heap_base`, zeroed and not yet published), then plain volatile
+    /// loads of that word for at most [`AUTO_SELF_TEST_BUDGET`] with NO
+    /// libfabric call. Then the write is waited out (with progress) and
+    /// the word zeroed again. `Ok` = the provider applied the write on its
+    /// own, in the returned time; `Err` = it did not (plain `tcp` grants
+    /// AUTO and would fail here), a loud init error.
+    fn verify_auto_progress(
+        &self,
+        name: &[u8],
+        heap_base: *mut u8,
+        provider: &str,
+    ) -> Result<Duration> {
+        let self_addr = F::insert(self.av, name)?;
+        let pattern = Box::new(AUTO_SELF_TEST_PATTERN);
+        let word = heap_base.cast::<u64>();
+        let lane = &self.lane;
+        let ctx = lane.shared.epochs.correlated();
+        // SAFETY: `pattern` is a live boxed u64 that the provider reads
+        // until the completion below is claimed; the target is the first 8
+        // bytes of this PE's own registered heap (offset 0, job-wide key);
+        // only this thread posts (init).
+        unsafe {
+            let bytes = std::slice::from_raw_parts((&raw const *pattern).cast::<u8>(), 8);
+            lane.post_counted(
+                &OwnRounds,
+                |ctx| lane.ep.write(bytes, self_addr, 0, HEAP_MR_KEY, ctx),
+                ctx,
+            )?;
+        }
+        // The observation window: plain loads only. No libfabric call may
+        // run here, or a MANUAL provider would be progressed by the test.
+        // SAFETY: `word` is the aligned start of the live heap mapping.
+        let landed = unsafe { self_test_window(word) };
+        let outcome = lane.wait_ctx(&OwnRounds, ctx);
+        // SAFETY: the ctx from `correlated` above, claimed (or failed) once.
+        unsafe { FiInner::<M, F::Cq>::release(ctx) };
+        outcome?;
+        drop(pattern);
+        // SAFETY: as the read above; the write is complete, so the word is
+        // restored to the zero the heap is published with.
+        unsafe { std::ptr::write_volatile(word, 0) };
+        auto_self_test_verdict(landed, provider).map_err(init_error)
+    }
 }
 
-impl<M: StateModel> Lane<M> {
+/// `fi_av_insert` of a peer's name into `stack`'s AV.
+fn insert_peer<F: Flavor, M: FiModel>(
+    stack: &Stack<F, M>,
+    name: &[u8],
+) -> Result<libfabric_rs::FiAddr> {
+    F::insert(stack.av, name)
+}
+
+/// `fi_mr_regattr` of `bytes` on `stack`'s domain.
+fn register_on<F: Flavor, M: FiModel>(
+    stack: &Stack<F, M>,
+    bytes: &[u8],
+    attr: &MrAttr,
+) -> Result<Mr<'static>> {
+    F::register(stack.domain, bytes, attr)
+}
+
+impl Stack<Raw, OneThread> {
+    /// The rounds a raw-stack context's waits run: its own CQs, then one
+    /// round on this (default) lane's ([`CtxRounds`]).
+    #[inline]
+    fn ctx_rounds(&self) -> CtxRounds<'_> {
+        CtxRounds {
+            default: &self.lane.shared,
+        }
+    }
+}
+
+impl Stack<Safe, Shareable> {
+    /// The rounds a MULTIPLE-stack context's waits run: its own CQs, then
+    /// one read of the default RX counter ([`SafeCtxRounds`]).
+    #[inline]
+    fn ctx_rounds(&self) -> SafeCtxRounds<'_> {
+        SafeCtxRounds {
+            default: self.rx_cntr,
+        }
+    }
+}
+
+impl<M: FiModel, F: Flavor> Lane<M, F> {
     /// A lane over a freshly enabled endpoint, with `peer_slots` empty
     /// read-fence slots (the default lane grows its tables at
     /// `create_endpoint`; a context's has one slot per PE).
     fn new(
-        ep: FiEp,
-        tx_cntr: Cntr<'static>,
-        shared: Arc<FiInner<M>>,
+        ep: F::Ep,
+        tx_cntr: F::Cntr,
+        shared: Arc<FiInner<M, F::Cq>>,
         quiet: QuietMode,
         peer_slots: usize,
     ) -> Self {
@@ -1820,7 +2864,7 @@ impl<M: StateModel> Lane<M> {
             posted: Counter::zero(),
             fence: Book::new(FenceTables::with_slots(peer_slots)),
             #[cfg(test)]
-            fail_next_fence_wait: Cell::new(false),
+            fail_next_fence_wait: TestFlag::default(),
         }
     }
 
@@ -1854,7 +2898,9 @@ impl<M: StateModel> Lane<M> {
     /// Post one op (EAGAIN-retried) and count it: the posted count
     /// grows ONLY for ops the provider actually queued, so the drain
     /// wait can never be asked to cover a refused post (that wait
-    /// would hang forever).
+    /// would hang forever). A refused post is uncounted in the model's
+    /// ledger too ([`Epochs::refused`]: nothing on a [`OneThread`] lane,
+    /// its epoch's posted count on a [`Shareable`] one).
     #[inline]
     fn post_counted(
         &self,
@@ -1862,7 +2908,13 @@ impl<M: StateModel> Lane<M> {
         post: impl FnMut(*mut c_void) -> std::result::Result<(), FiError>,
         ctx: *mut c_void,
     ) -> Result<()> {
-        self.post_retry(rounds, post, ctx)?;
+        if let Err(error) = self.post_retry(rounds, post, ctx) {
+            // SAFETY: `ctx` came from this lane's ledger (every caller
+            // takes it from `self.shared.epochs`), and every error out of
+            // `post_retry` means the provider did not queue the operation.
+            unsafe { self.shared.epochs.refused(ctx) };
+            return Err(error);
+        }
         self.posted.bump();
         Ok(())
     }
@@ -1896,22 +2948,23 @@ impl<M: StateModel> Lane<M> {
     /// waited on: a context's `rounds` also progress the default lane,
     /// but never wait for its ledger.
     ///
-    /// The count argument is exact for one thread at a time. On a
-    /// [`Shareable`] lane with another thread posting during the wait,
-    /// "the drain observed `target` completions" can include completions
-    /// of operations posted after the snapshot (the provider may complete
-    /// out of order), so it does not by itself prove the first `target`
-    /// operations complete. Slice 26 must settle that before a shareable
-    /// lane is published (module docs of `crate::transport::state`; the
-    /// slice 21 PR body lists it).
+    /// On a [`Shareable`] lane the count argument does not hold (another
+    /// thread may post during the wait, and the provider may complete a
+    /// later post first), so the wait closes the lane's open epoch and
+    /// waits until every epoch up to it has drained ([`EpochBook`]): the
+    /// operations counted before this call all completed, whatever later
+    /// posts do, and a thread that keeps posting on the same lane cannot
+    /// hold the wait up (its new posts count in a newer epoch). On a
+    /// [`OneThread`] lane the mark is the posted count and the check is
+    /// the drain-count comparison, the code this wait always ran.
     fn wait_posted(&self, rounds: &impl Rounds) -> Result<()> {
         crate::transport::state::assert_no_book_held("libfabric wait_posted");
-        let target = self.posted.get();
+        let target = self.shared.epochs.mark(self.posted.get());
         let error_baseline = self.shared.unattributed_errors.get();
         loop {
             rounds.round(&self.shared)?;
             let covered = self.shared.completed.get();
-            if covered >= target {
+            if self.shared.epochs.reached(target, covered) {
                 if self.shared.unattributed_errors.get() > error_baseline {
                     return Err(Error::Internal(
                         "a posted operation completed in error before quiet; \
@@ -2043,16 +3096,8 @@ impl<M: StateModel> Lane<M> {
                     unsafe {
                         self.post_counted(
                             rounds,
-                            |_| {
-                                self.ep.read(
-                                    &mut *sink,
-                                    peer.fi_addr,
-                                    0,
-                                    peer.key,
-                                    std::ptr::null_mut(),
-                                )
-                            },
-                            std::ptr::null_mut(),
+                            |ctx| self.ep.read(&mut *sink, peer.fi_addr, 0, peer.key, ctx),
+                            self.shared.epochs.detached(),
                         )?;
                     }
                 }
@@ -2067,7 +3112,7 @@ impl<M: StateModel> Lane<M> {
                         // FI_ATOMIC_READ fetch is in the provider's probed
                         // validity matrix (the same one the fetch-AMO
                         // family relies on).
-                        |_| unsafe {
+                        |ctx| unsafe {
                             self.ep.fetch_atomic::<u64>(
                                 &operand,
                                 &mut *sink,
@@ -2075,10 +3120,10 @@ impl<M: StateModel> Lane<M> {
                                 peer.fi_addr,
                                 0,
                                 peer.key,
-                                std::ptr::null_mut(),
+                                ctx,
                             )
                         },
-                        std::ptr::null_mut(),
+                        self.shared.epochs.detached(),
                     )?;
                 }
                 Ok(())
@@ -2123,46 +3168,10 @@ impl<M: StateModel> Lane<M> {
 }
 
 impl FiTransport {
-    /// The `OPENSHMEM_RS_FI_PROGRESS=auto` self-test (module docs,
-    /// *Progress*): one loopback write (delivery-complete when granted) of a known
-    /// pattern into the first word of this PE's own heap (`heap_base`,
-    /// zeroed and not yet published), then plain volatile loads of that
-    /// word for at most [`AUTO_SELF_TEST_BUDGET`] with NO libfabric call.
-    /// Then the write is waited out (with progress) and the word zeroed
-    /// again. `Ok` = the provider applied the write on its own, in the
-    /// returned time; `Err` = it did not (plain `tcp` grants AUTO and
-    /// would fail here), a loud init error.
+    /// The `OPENSHMEM_RS_FI_PROGRESS=auto` self-test on the default stack
+    /// ([`Stack::verify_auto_progress`]).
     pub(crate) fn verify_auto_progress(&self, heap_base: *mut u8) -> Result<Duration> {
-        let self_addr = self.av.insert(&self.name).map_err(Error::from)?;
-        let pattern = Box::new(AUTO_SELF_TEST_PATTERN);
-        let word = heap_base.cast::<u64>();
-        let ctx = Self::new_ctx();
-        let lane = &self.lane;
-        // SAFETY: `pattern` is a live boxed u64 that the provider reads
-        // until the completion below is claimed; the target is the first 8
-        // bytes of this PE's own registered heap (offset 0, job-wide key);
-        // only this thread posts.
-        unsafe {
-            let bytes = std::slice::from_raw_parts((&raw const *pattern).cast::<u8>(), 8);
-            lane.post_counted(
-                &OwnRounds,
-                |ctx| lane.ep.write(bytes, self_addr, 0, HEAP_MR_KEY, ctx),
-                ctx,
-            )?;
-        }
-        // The observation window: plain loads only. No libfabric call may
-        // run here, or a MANUAL provider would be progressed by the test.
-        // SAFETY: `word` is the aligned start of the live heap mapping.
-        let landed = unsafe { self_test_window(word) };
-        let outcome = lane.wait_ctx(&OwnRounds, ctx);
-        // SAFETY: the ctx from `new_ctx` above, claimed (or failed) once.
-        unsafe { Self::drop_ctx(ctx) };
-        outcome?;
-        drop(pattern);
-        // SAFETY: as the read above; the write is complete, so the word is
-        // restored to the zero the heap is published with.
-        unsafe { std::ptr::write_volatile(word, 0) };
-        auto_self_test_verdict(landed, &self.provider).map_err(init_error)
+        on_stack!(self, stack => stack.verify_auto_progress(&self.name, heap_base, &self.provider))
     }
 
     /// True once `OPENSHMEM_RS_FI_PROGRESS=auto` was granted AND the
@@ -2176,7 +3185,7 @@ impl FiTransport {
     /// The remote-completion mode init negotiated.
     #[cfg(test)]
     pub(crate) fn quiet_mode(&self) -> QuietMode {
-        self.lane.quiet
+        on_stack!(self, stack => stack.lane.quiet)
     }
 
     /// The provider that answered the negotiation.
@@ -2185,42 +3194,53 @@ impl FiTransport {
         &self.provider
     }
 
-    /// The `progress-thread` build's handle: libfabric-rs's
+    /// The raw stack's progress handle: libfabric-rs's
     /// [`libfabric_rs::ProgressHandle`] over the leaked RX counter, so it
     /// is `'static` and can move into `std::thread::spawn`. `None` unless
-    /// the domain's GRANTED threading is `FI_THREAD_SAFE` (init fails
-    /// then). Lifetime: the counter and its domain are leaked for the
-    /// process lifetime (never closed), so the handle cannot dangle;
-    /// `finalize` joins the thread before it closes the default endpoint
-    /// and releases the domain's resources (leftover context endpoints,
-    /// which this counter is not bound to, close before the join).
+    /// the domain's GRANTED threading is `FI_THREAD_SAFE`, and `None` on
+    /// the MULTIPLE stack (whose RX counter is itself `Sync`, see
+    /// [`Self::progress_source`]). Lifetime: the counter and its domain
+    /// are leaked for the process lifetime (never closed), so the handle
+    /// cannot dangle; `finalize` joins the thread before it closes the
+    /// default endpoint and releases the domain's resources (leftover
+    /// context endpoints, which this counter is not bound to, close
+    /// before the join).
     #[cfg(feature = "progress-thread")]
     pub(crate) fn progress_handle(&self) -> Option<libfabric_rs::ProgressHandle<'static>> {
-        self.domain.progress_handle(self.rx_cntr)
+        match &self.stack {
+            FiStack::Raw(raw) => raw.domain.progress_handle(raw.rx_cntr),
+            FiStack::Safe(_) => None,
+        }
     }
 
     /// What `init` hands the progress thread (the precedence rule in the
     /// module docs, *Progress*): `Ok(None)` when `OPENSHMEM_RS_FI_PROGRESS
     /// =auto` was granted AND verified (the provider already progresses
-    /// without calls, so the thread is not started), `Ok(Some(handle))`
-    /// otherwise, and an init error when the domain's granted threading is
-    /// not `FI_THREAD_SAFE` (no handle can exist, and a feature build that
+    /// without calls, so the thread is not started), `Ok(Some(source))`
+    /// otherwise — the raw stack's [`libfabric_rs::ProgressHandle`], or on
+    /// the MULTIPLE stack its `Sync` default RX counter (the same
+    /// `fi_cntr_read`, on a handle the binding already made thread-safe)
+    /// — and an init error when the raw domain's granted threading is not
+    /// `FI_THREAD_SAFE` (no handle can exist, and a feature build that
     /// asked for the thread must not run without one).
     #[cfg(feature = "progress-thread")]
-    pub(crate) fn progress_source(&self) -> Result<Option<libfabric_rs::ProgressHandle<'static>>> {
+    pub(crate) fn progress_source(&self) -> Result<Option<FiProgress>> {
         if self.auto_progress_verified() {
             return Ok(None);
         }
-        match self.progress_handle() {
-            Some(handle) => Ok(Some(handle)),
-            None => Err(init_error(format!(
-                "progress-thread: libfabric provider {} granted threading {:?}, not \
-                 FI_THREAD_SAFE, so no progress handle can drive a background thread; \
-                 set OPENSHMEM_RS_PROGRESS_THREAD=0 or choose a provider that grants \
-                 FI_THREAD_SAFE",
-                self.provider,
-                self.domain.threading()
-            ))),
+        match &self.stack {
+            FiStack::Safe(safe) => Ok(Some(FiProgress::Safe(safe.rx_cntr))),
+            FiStack::Raw(raw) => match self.progress_handle() {
+                Some(handle) => Ok(Some(FiProgress::Handle(handle))),
+                None => Err(init_error(format!(
+                    "progress-thread: libfabric provider {} granted threading {:?}, not \
+                     FI_THREAD_SAFE, so no progress handle can drive a background thread; \
+                     set OPENSHMEM_RS_PROGRESS_THREAD=0 or choose a provider that grants \
+                     FI_THREAD_SAFE",
+                    self.provider,
+                    raw.domain.threading()
+                ))),
+            },
         }
     }
 
@@ -2252,7 +3272,7 @@ impl FiTransport {
 // The data operations, on one lane. The default context's trait methods
 // call them with `OwnRounds` (the no-ctx path's code, monomorphized with a
 // ZST), a context's with `CtxRounds`.
-impl<M: StateModel> Lane<M> {
+impl<M: FiModel, F: Flavor> Lane<M, F> {
     /// Blocking put: `fi_write` + per-op correlation wait. The source
     /// borrow ends when the op completes (the provider has read its
     /// last byte when the completion is claimed).
@@ -2268,7 +3288,7 @@ impl<M: StateModel> Lane<M> {
             return Ok(());
         }
         let (key, remote) = FiTransport::remote(peer, target)?;
-        let ctx = FiTransport::new_ctx();
+        let ctx = self.shared.epochs.correlated();
         // SAFETY: the one application thread inside the library runs
         // this post (no concurrent endpoint use at FUNNELED or
         // SERIALIZED); `data` is a live readable borrow
@@ -2293,7 +3313,7 @@ impl<M: StateModel> Lane<M> {
         let outcome = self.wait_ctx(rounds, ctx);
         // SAFETY: `ctx` was created by `new_ctx` above and is claimed
         // (or failed) — exactly one reclaim.
-        unsafe { FiTransport::drop_ctx(ctx) };
+        unsafe { FiInner::<M, F::Cq>::release(ctx) };
         outcome
     }
 
@@ -2314,7 +3334,7 @@ impl<M: StateModel> Lane<M> {
             return Ok(());
         }
         let (key, remote) = FiTransport::remote(peer, target)?;
-        let ctx = FiTransport::new_ctx();
+        let ctx = self.shared.epochs.correlated();
         // SAFETY: as `put_blocking`, with `buf` the live writable
         // borrow the provider fills lazily until the claimed
         // completion.
@@ -2327,7 +3347,7 @@ impl<M: StateModel> Lane<M> {
         };
         let outcome = self.wait_ctx(rounds, ctx);
         // SAFETY: one reclaim, as above.
-        unsafe { FiTransport::drop_ctx(ctx) };
+        unsafe { FiInner::<M, F::Cq>::release(ctx) };
         outcome?;
         // The completion is claimed: the provider is done writing
         // `buf`. Read it back through volatile byte reads (the
@@ -2373,11 +3393,8 @@ impl<M: StateModel> Lane<M> {
         unsafe {
             self.post_counted(
                 rounds,
-                |_| {
-                    self.ep
-                        .write(data, peer.fi_addr, remote, key, std::ptr::null_mut())
-                },
-                std::ptr::null_mut(),
+                |ctx| self.ep.write(data, peer.fi_addr, remote, key, ctx),
+                self.shared.epochs.detached(),
             )?;
         }
         self.mark_dirty(peer, DIRTY_RMA);
@@ -2412,16 +3429,8 @@ impl<M: StateModel> Lane<M> {
         unsafe {
             self.post_counted(
                 rounds,
-                |_| {
-                    self.ep.read(
-                        &mut *buffer,
-                        peer.fi_addr,
-                        remote,
-                        key,
-                        std::ptr::null_mut(),
-                    )
-                },
-                std::ptr::null_mut(),
+                |ctx| self.ep.read(&mut *buffer, peer.fi_addr, remote, key, ctx),
+                self.shared.epochs.detached(),
             )
         }
     }
@@ -2440,7 +3449,7 @@ impl<M: StateModel> Lane<M> {
         target: SymAddr,
     ) -> Result<()> {
         let (key, remote) = FiTransport::remote(peer, target)?;
-        let ctx = FiTransport::new_ctx();
+        let ctx = self.shared.epochs.correlated();
         let atomic_op = FiTransport::amo_op(op);
         let outcome = match width {
             AmoWidth::W32 => {
@@ -2478,7 +3487,7 @@ impl<M: StateModel> Lane<M> {
             }
         };
         // SAFETY: one reclaim of the live ctx.
-        unsafe { FiTransport::drop_ctx(ctx) };
+        unsafe { FiInner::<M, F::Cq>::release(ctx) };
         // A non-fetching AMO's completion is local by contract: the read
         // fence must cover it (a no-op mark under delivery complete).
         self.mark_dirty(peer, DIRTY_AMO);
@@ -2519,17 +3528,11 @@ impl<M: StateModel> Lane<M> {
                 // correlation is the counter's business).
                 self.post_counted(
                     rounds,
-                    |_| unsafe {
-                        self.ep.atomic::<u32>(
-                            &operands,
-                            atomic_op,
-                            peer.fi_addr,
-                            remote,
-                            key,
-                            std::ptr::null_mut(),
-                        )
+                    |ctx| unsafe {
+                        self.ep
+                            .atomic::<u32>(&operands, atomic_op, peer.fi_addr, remote, key, ctx)
                     },
-                    std::ptr::null_mut(),
+                    self.shared.epochs.detached(),
                 )
             }
             AmoWidth::W64 => {
@@ -2537,17 +3540,11 @@ impl<M: StateModel> Lane<M> {
                 // SAFETY: as the 32-bit arm.
                 self.post_counted(
                     rounds,
-                    |_| unsafe {
-                        self.ep.atomic::<u64>(
-                            &operands,
-                            atomic_op,
-                            peer.fi_addr,
-                            remote,
-                            key,
-                            std::ptr::null_mut(),
-                        )
+                    |ctx| unsafe {
+                        self.ep
+                            .atomic::<u64>(&operands, atomic_op, peer.fi_addr, remote, key, ctx)
                     },
-                    std::ptr::null_mut(),
+                    self.shared.epochs.detached(),
                 )
             }
         };
@@ -2570,7 +3567,7 @@ impl<M: StateModel> Lane<M> {
         target: SymAddr,
     ) -> Result<u64> {
         let (key, remote) = FiTransport::remote(peer, target)?;
-        let ctx = FiTransport::new_ctx();
+        let ctx = self.shared.epochs.correlated();
         let fetch_op = match op {
             FetchAmoOp::Add => FetchAtomicOp::Add,
             FetchAmoOp::Xor => FetchAtomicOp::Bxor,
@@ -2639,7 +3636,7 @@ impl<M: StateModel> Lane<M> {
             }
         };
         // SAFETY: one reclaim of the live ctx.
-        unsafe { FiTransport::drop_ctx(ctx) };
+        unsafe { FiInner::<M, F::Cq>::release(ctx) };
         observed
     }
 
@@ -2657,7 +3654,7 @@ impl<M: StateModel> Lane<M> {
         target: SymAddr,
     ) -> Result<u64> {
         let (key, remote) = FiTransport::remote(peer, target)?;
-        let ctx = FiTransport::new_ctx();
+        let ctx = self.shared.epochs.correlated();
         let observed = match width {
             AmoWidth::W32 => {
                 let values = [replacement as u32];
@@ -2713,8 +3710,75 @@ impl<M: StateModel> Lane<M> {
             }
         };
         // SAFETY: one reclaim of the live ctx.
-        unsafe { FiTransport::drop_ctx(ctx) };
+        unsafe { FiInner::<M, F::Cq>::release(ctx) };
         observed
+    }
+
+    /// Post the write of an nb put handle; returns its correlated context,
+    /// which the handle claims and releases.
+    ///
+    /// # Safety
+    ///
+    /// `data` stays valid and unmodified until the returned context's
+    /// completion is claimed (the handle owns the buffer).
+    #[inline]
+    unsafe fn post_put_nb(
+        &self,
+        peer: &FiPeerEndpoint,
+        data: &[u8],
+        target: SymAddr,
+    ) -> Result<*mut c_void> {
+        let (key, remote) = FiTransport::remote(peer, target)?;
+        let ctx = self.shared.epochs.correlated();
+        // SAFETY: as `put_blocking`, with the buffer owned by the caller's
+        // handle at a stable heap address for as long as the op may be in
+        // flight (the caller's contract).
+        let posted = unsafe {
+            self.post_counted(
+                &OwnRounds,
+                |ctx| self.ep.write(data, peer.fi_addr, remote, key, ctx),
+                ctx,
+            )
+        };
+        if let Err(error) = posted {
+            // SAFETY: the refused post's context, released once.
+            unsafe { FiInner::<M, F::Cq>::release(ctx) };
+            return Err(error);
+        }
+        self.mark_dirty(peer, DIRTY_RMA);
+        Ok(ctx)
+    }
+
+    /// Post the read of an nb get handle; returns its correlated context.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::post_put_nb`], with `buffer` the region the provider
+    /// fills until the completion is claimed.
+    #[inline]
+    unsafe fn post_get_nb(
+        &self,
+        peer: &FiPeerEndpoint,
+        buffer: &mut [u8],
+        target: SymAddr,
+    ) -> Result<*mut c_void> {
+        let (key, remote) = FiTransport::remote(peer, target)?;
+        let ctx = self.shared.epochs.correlated();
+        // SAFETY: as `get_blocking`, with the buffer owned by the caller's
+        // handle (the caller's contract).
+        let posted = unsafe {
+            self.post_counted(
+                &OwnRounds,
+                |ctx| self.ep.read(&mut *buffer, peer.fi_addr, remote, key, ctx),
+                ctx,
+            )
+        };
+        if let Err(error) = posted {
+            // SAFETY: the refused post's context, released once.
+            unsafe { FiInner::<M, F::Cq>::release(ctx) };
+            return Err(error);
+        }
+        Ok(ctx)
     }
 }
 
@@ -2732,10 +3796,10 @@ impl Transport for FiTransport {
         Self::with_config(estimated_num_eps, FiConfig::from_env()?)
     }
 
-    /// As [`Self::new`], with [`FiConfig::requested`] set: SERIALIZED and
-    /// MULTIPLE hint `FI_THREAD_DOMAIN` ([`threading_hint`]; the
-    /// `progress-thread` build's SAFE hint wins). A refused DOMAIN hint is
-    /// retried unhinted and does not fail init.
+    /// As [`Self::new`], with [`FiConfig::requested`] set: SERIALIZED
+    /// hints `FI_THREAD_DOMAIN` and MULTIPLE hints `FI_THREAD_SAFE`
+    /// ([`threading_hint`]; the `progress-thread` build's SAFE hint wins).
+    /// A refused level hint is retried unhinted and does not fail init.
     fn new_with_thread_level(
         estimated_num_eps: usize,
         requested: crate::thread::ThreadLevel,
@@ -2745,10 +3809,12 @@ impl Transport for FiTransport {
         Self::with_config(estimated_num_eps, config)
     }
 
-    /// [`crate::thread::ThreadLevel::granted`] of this domain's
-    /// [`thread_ceiling`]: SERIALIZED for a SERIALIZED or MULTIPLE request
-    /// on a `FI_THREAD_DOMAIN`/`FI_THREAD_SAFE` grant, FUNNELED for one on
-    /// any other grant, SINGLE/FUNNELED as requested. Never MULTIPLE.
+    /// [`crate::thread::ThreadLevel::granted`] of this transport's
+    /// ceiling: MULTIPLE for a MULTIPLE request on the `SafeDomain` stack
+    /// (a granted `FI_THREAD_SAFE`), else [`thread_ceiling`] of the grant:
+    /// SERIALIZED for a SERIALIZED or MULTIPLE request on a
+    /// `FI_THREAD_DOMAIN`/`FI_THREAD_SAFE` grant, FUNNELED for one on any
+    /// other grant, SINGLE/FUNNELED as requested.
     fn provided_thread_level(
         &self,
         requested: crate::thread::ThreadLevel,
@@ -2793,12 +3859,12 @@ impl Transport for FiTransport {
         data: Option<PeerSegment<'_>>,
     ) -> Result<Self::Ep> {
         let parsed = parse_peer_record(address, heap_descriptor, heap_base, data)?;
-        let fi_addr = self.av.insert(parsed.name).map_err(Error::from)?;
+        let fi_addr = on_stack!(self, stack => insert_peer(stack, parsed.name))?;
         if fi_addr == libfabric_rs::FI_ADDR_UNSPEC {
             return Err(Error::Internal("fi_av_insert rejected the peer address"));
         }
         // The read-fence tables (init time only; see `Lane::fence`).
-        let index = self.lane.fence.with(|tables| {
+        let index = on_stack!(self, stack => stack.lane.fence.with(|tables| {
             let index = u32::try_from(tables.peers.len())
                 .map_err(|_| Error::Internal("too many libfabric peer endpoints"))?;
             tables.peers.push(FencePeer {
@@ -2807,7 +3873,7 @@ impl Transport for FiTransport {
             });
             tables.dirty.push(0);
             Ok::<u32, Error>(index)
-        })?;
+        }))?;
         // The one insert of this name: a context resolves it here.
         self.addresses
             .borrow_mut()
@@ -2873,7 +3939,7 @@ impl Transport for FiTransport {
             MrAccess::READ | MrAccess::WRITE | MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE,
         )
         .requested_key(HEAP_MR_KEY);
-        let mr = self.domain.mr_regattr(bytes, &attr).map_err(Error::from)?;
+        let mr = on_stack!(self, stack => register_on(stack, bytes, &attr))?;
         let key = mr.key();
         // mr_mode 0 (no FI_MR_PROV_KEY): the requested key IS the key.
         // A provider that assigns its own keys would break the
@@ -2924,7 +3990,7 @@ impl Transport for FiTransport {
             MrAccess::READ | MrAccess::WRITE | MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE,
         )
         .requested_key(DATA_MR_KEY);
-        let mr = self.domain.mr_regattr(bytes, &attr).map_err(Error::from)?;
+        let mr = on_stack!(self, stack => register_on(stack, bytes, &attr))?;
         if mr.key() != DATA_MR_KEY {
             return Err(Error::Internal(
                 "the libfabric provider did not honor the requested data-segment \
@@ -2945,27 +4011,28 @@ impl Transport for FiTransport {
     /// Run `operation` against the progress handle — a direct call.
     /// libfabric has no worker; the handle is the transport's shared
     /// progress state and the closure runs inline on the calling
-    /// thread with no crate lock (sound because only one application
-    /// thread is inside the library at a time — the init thread at
-    /// FUNNELED, one at a time at SERIALIZED on a DOMAIN/SAFE grant; see
+    /// thread with no crate lock (sound on the raw stack because only one
+    /// application thread is inside the library at a time — the init
+    /// thread at FUNNELED, one at a time at SERIALIZED on a DOMAIN/SAFE
+    /// grant — and on the MULTIPLE stack because its state is `Sync`; see
     /// the module docs).
     fn with_worker<F, T>(&self, operation: F) -> T
     where
         F: FnOnce(&Self::Worker) -> T,
     {
         operation(&FiWorker {
-            shared: Arc::clone(&self.lane.shared),
+            shared: self.default_inner(),
         })
     }
 
     /// Blocking put on the default lane ([`Lane::put_blocking`]).
     fn put_blocking(&self, peer: &Self::Ep, data: &[u8], target: SymAddr) -> Result<()> {
-        self.lane.put_blocking(&OwnRounds, peer, data, target)
+        on_stack!(self, stack => stack.lane.put_blocking(&OwnRounds, peer, data, target))
     }
 
     /// Blocking get on the default lane ([`Lane::get_blocking`]).
     fn get_blocking(&self, peer: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<()> {
-        self.lane.get_blocking(&OwnRounds, peer, buf, target)
+        on_stack!(self, stack => stack.lane.get_blocking(&OwnRounds, peer, buf, target))
     }
 
     /// Post an ownership-transferring non-blocking put on `peer`.
@@ -2974,30 +4041,20 @@ impl Transport for FiTransport {
     /// (claimed by pointer identity); an empty `data` is never posted
     /// and hands back an already-complete handle.
     fn put_nb(&self, peer: &Self::Ep, data: Vec<u8>, target: SymAddr) -> Result<Self::PutOp> {
-        let lane = &self.lane;
+        let shared = self.default_inner();
         if data.is_empty() {
             return Ok(FiPutOp {
-                shared: Arc::clone(&lane.shared),
+                shared,
                 ctx: std::ptr::null_mut(),
                 buffer: Some(data),
                 completed: true,
             });
         }
-        let (key, remote) = Self::remote(peer, target)?;
-        let ctx = Self::new_ctx();
-        // SAFETY: as `Lane::put_blocking`, with the buffer owned by the
-        // returned handle at a stable heap address for as long as the
-        // op may be in flight.
-        unsafe {
-            lane.post_counted(
-                &OwnRounds,
-                |ctx| lane.ep.write(&data, peer.fi_addr, remote, key, ctx),
-                ctx,
-            )?;
-        }
-        lane.mark_dirty(peer, DIRTY_RMA);
+        // SAFETY: the buffer moves into the returned handle (a stable heap
+        // address), which keeps it until the completion is claimed.
+        let ctx = on_stack!(self, stack => unsafe { stack.lane.post_put_nb(peer, &data, target) })?;
         Ok(FiPutOp {
-            shared: Arc::clone(&lane.shared),
+            shared,
             ctx,
             buffer: Some(data),
             completed: false,
@@ -3009,29 +4066,21 @@ impl Transport for FiTransport {
     /// filled on the completing poll; a zero `len` is never posted and
     /// hands back an empty buffer.
     fn get_nb(&self, peer: &Self::Ep, len: usize, target: SymAddr) -> Result<Self::GetOp> {
-        let lane = &self.lane;
+        let shared = self.default_inner();
         if len == 0 {
             return Ok(FiGetOp {
-                shared: Arc::clone(&lane.shared),
+                shared,
                 ctx: std::ptr::null_mut(),
                 buffer: Some(Vec::new()),
                 completed: true,
             });
         }
-        let (key, remote) = Self::remote(peer, target)?;
-        let ctx = Self::new_ctx();
         let mut buffer = vec![0_u8; len];
-        // SAFETY: as `Lane::get_blocking`, with the buffer owned by the
-        // returned handle.
-        unsafe {
-            lane.post_counted(
-                &OwnRounds,
-                |ctx| lane.ep.read(&mut buffer, peer.fi_addr, remote, key, ctx),
-                ctx,
-            )?;
-        }
+        // SAFETY: as `put_nb`: the buffer moves into the returned handle.
+        let ctx =
+            on_stack!(self, stack => unsafe { stack.lane.post_get_nb(peer, &mut buffer, target) })?;
         Ok(FiGetOp {
-            shared: Arc::clone(&lane.shared),
+            shared,
             ctx,
             buffer: Some(buffer),
             completed: false,
@@ -3048,7 +4097,9 @@ impl Transport for FiTransport {
     ) -> Result<()> {
         // SAFETY: forwarded caller contract; the completion point is the
         // default lane's quiet, which `quiet`/`fence` run.
-        unsafe { self.lane.put_nbi(&OwnRounds, peer, source, len, target) }
+        on_stack!(self, stack => unsafe {
+            stack.lane.put_nbi(&OwnRounds, peer, source, len, target)
+        })
     }
 
     /// Handle-less get on the default lane ([`Lane::get_nbi`]).
@@ -3060,7 +4111,9 @@ impl Transport for FiTransport {
         target: SymAddr,
     ) -> Result<()> {
         // SAFETY: as `put_nbi`.
-        unsafe { self.lane.get_nbi(&OwnRounds, peer, dest, len, target) }
+        on_stack!(self, stack => unsafe {
+            stack.lane.get_nbi(&OwnRounds, peer, dest, len, target)
+        })
     }
 
     /// Complete every operation outstanding on the DEFAULT lane remotely
@@ -3071,7 +4124,7 @@ impl Transport for FiTransport {
     /// names the peers. No context's lane is touched (`rma::quiet` is
     /// the default context's quiet, §shmem_quiet).
     fn quiet(&self, _eps: &[&Self::Ep]) -> Result<()> {
-        self.lane.complete_remote(&OwnRounds)
+        on_stack!(self, stack => stack.lane.complete_remote(&OwnRounds))
     }
 
     /// Complete outstanding operations for one PE. The drain count
@@ -3079,7 +4132,7 @@ impl Transport for FiTransport {
     /// transmits, every dirty peer, of the default lane): stricter than
     /// the scoped contract (see the module docs).
     fn quiet_ep(&self, _peer: &Self::Ep) -> Result<()> {
-        self.lane.complete_remote(&OwnRounds)
+        on_stack!(self, stack => stack.lane.complete_remote(&OwnRounds))
     }
 
     /// Order operations issued before this call before operations issued
@@ -3091,7 +4144,7 @@ impl Transport for FiTransport {
     /// completion would not order them. Both are stronger than the
     /// ordering-only contract.
     fn fence(&self) -> Result<()> {
-        self.lane.complete_remote(&OwnRounds)
+        on_stack!(self, stack => stack.lane.complete_remote(&OwnRounds))
     }
 
     /// Strict AMO on the default lane ([`Lane::amo`]).
@@ -3103,7 +4156,7 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        self.lane.amo(&OwnRounds, peer, op, width, operand, target)
+        on_stack!(self, stack => stack.lane.amo(&OwnRounds, peer, op, width, operand, target))
     }
 
     /// Posted AMO on the default lane ([`Lane::amo_post`]): complete at
@@ -3116,8 +4169,7 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        self.lane
-            .amo_post(&OwnRounds, peer, op, width, operand, target)
+        on_stack!(self, stack => stack.lane.amo_post(&OwnRounds, peer, op, width, operand, target))
     }
 
     /// Fetching AMO on the default lane ([`Lane::amo_fetch`]).
@@ -3129,8 +4181,7 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        self.lane
-            .amo_fetch(&OwnRounds, peer, op, width, operand, target)
+        on_stack!(self, stack => stack.lane.amo_fetch(&OwnRounds, peer, op, width, operand, target))
     }
 
     /// Compare-and-swap on the default lane ([`Lane::amo_cswap`]).
@@ -3142,8 +4193,9 @@ impl Transport for FiTransport {
         replacement: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        self.lane
-            .amo_cswap(&OwnRounds, peer, width, expected, replacement, target)
+        on_stack!(self, stack => stack.lane.amo_cswap(
+            &OwnRounds, peer, width, expected, replacement, target
+        ))
     }
 
     /// Pre-teardown at `finalize`: complete every operation outstanding
@@ -3170,7 +4222,7 @@ impl Transport for FiTransport {
     /// what a peer's `shmem_global_exit` leaves behind. `finalize`
     /// reports it after the deferral.
     fn close_peers(&self, peers: Vec<Self::Ep>) -> Vec<super::TeardownFailure> {
-        let failures = match self.lane.complete_remote(&OwnRounds) {
+        let failures = match on_stack!(self, stack => stack.lane.complete_remote(&OwnRounds)) {
             Ok(()) => Vec::new(),
             Err(error) => {
                 let line = format!("openshmem: libfabric teardown completion failed: {error:?}\n");
@@ -3202,14 +4254,23 @@ impl Transport for FiTransport {
     /// keep the init-time remote-completion mode (defense in depth: the
     /// same record cannot lose its granted `FI_DELIVERY_COMPLETE`).
     ///
-    /// `threading` needs no endpoint mode of its own: a `Serialized`
-    /// context may be entered from several threads one at a time only
-    /// when the provided level is SERIALIZED, which [`thread_ceiling`]
-    /// grants only on a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain;
-    /// below that the program may call from the init thread only.
+    /// `threading` picks the lane (module docs, *Thread levels*). On the
+    /// raw stack every context is a [`OneThread`] lane on raw handles: a
+    /// `Serialized` context may be entered from several threads one at a
+    /// time only when the provided level is SERIALIZED, which
+    /// [`thread_ceiling`] grants only on a `FI_THREAD_DOMAIN` or
+    /// `FI_THREAD_SAFE` domain; below that the program may call from the
+    /// init thread only. On the `SafeDomain` stack (MULTIPLE) `crate::ctx`
+    /// hands a shareable context `Multi` and a `SHMEM_CTX_SERIALIZED` one
+    /// `Serialized`: both are a [`Shareable`] lane on `SafeDomain`
+    /// handles, which any number of threads may enter at once (for
+    /// `Serialized`, stronger than the SERIALIZED promise). A PRIVATE
+    /// (`Single`) context is a [`OneThread`] lane on `SafeDomain` handles,
+    /// `!Sync` as a whole, entered only by its creator (checked by
+    /// `crate::ctx`). `Multi` on the raw stack is refused: `crate::ctx`
+    /// only hands out `Multi` at a provided MULTIPLE, which only the
+    /// `SafeDomain` stack provides.
     fn ctx_create(&self, threading: CtxThreading, peers: Arc<[PeerRecord]>) -> Result<FiCtx> {
-        let _ = threading;
-        let (lane, rx_cntr) = self.open_lane::<OneThread>(peers.len())?;
         // The address table is complete once init returned (the bootstrap
         // made every `create_endpoint` call); this first context freezes
         // it, under the lifecycle mutex `crate::ctx::ctx_create` holds.
@@ -3217,14 +4278,23 @@ impl Transport for FiTransport {
             self.ctx_addresses
                 .get_or_init(|| self.addresses.borrow().clone().into()),
         );
-        let slots = peers.len();
-        Ok(FiCtx {
-            lane,
-            rx_cntr,
-            peers: (0..slots).map(|_| OnceSlot::empty()).collect(),
-            directory: peers,
-            addresses,
-        })
+        let core = match (&self.stack, threading) {
+            (FiStack::Raw(stack), CtxThreading::Single | CtxThreading::Serialized) => {
+                CtxKind::Raw(CtxCore::open(stack, &self.info, peers, addresses)?)
+            }
+            (FiStack::Raw(_), CtxThreading::Multi) => {
+                return Err(Error::Internal(
+                    "libfabric: a Multi context needs the SafeDomain stack (MULTIPLE provided)",
+                ));
+            }
+            (FiStack::Safe(stack), CtxThreading::Single) => {
+                CtxKind::Single(CtxCore::open(stack, &self.info, peers, addresses)?)
+            }
+            (FiStack::Safe(stack), CtxThreading::Serialized | CtxThreading::Multi) => {
+                CtxKind::Shared(CtxCore::open(stack, &self.info, peers, addresses)?)
+            }
+        };
+        Ok(FiCtx { core })
     }
 
     /// `ctx_quiet` on the context's lane, then the endpoint closes (and
@@ -3239,9 +4309,10 @@ impl Transport for FiTransport {
     }
 
     fn ctx_put_blocking(&self, ctx: &FiCtx, pe: u32, data: &[u8], target: SymAddr) -> Result<()> {
-        let peer = ctx.peer(pe)?;
-        ctx.lane
-            .put_blocking(&self.ctx_rounds(), &peer, data, target)
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            core.lane.put_blocking(&rounds, &peer, data, target)
+        })
     }
 
     fn ctx_get_blocking(
@@ -3251,9 +4322,10 @@ impl Transport for FiTransport {
         buf: &mut [u8],
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
-        ctx.lane
-            .get_blocking(&self.ctx_rounds(), &peer, buf, target)
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            core.lane.get_blocking(&rounds, &peer, buf, target)
+        })
     }
 
     unsafe fn ctx_put_nbi(
@@ -3264,13 +4336,12 @@ impl Transport for FiTransport {
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
-        // SAFETY: forwarded caller contract; the completion point is this
-        // context's lane's quiet (`ctx_quiet` / `ctx_destroy`).
-        unsafe {
-            ctx.lane
-                .put_nbi(&self.ctx_rounds(), &peer, source, len, target)
-        }
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            // SAFETY: forwarded caller contract; the completion point is
+            // this context's lane's quiet (`ctx_quiet` / `ctx_destroy`).
+            unsafe { core.lane.put_nbi(&rounds, &peer, source, len, target) }
+        })
     }
 
     unsafe fn ctx_get_nbi(
@@ -3281,12 +4352,11 @@ impl Transport for FiTransport {
         len: usize,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
-        // SAFETY: as `ctx_put_nbi`.
-        unsafe {
-            ctx.lane
-                .get_nbi(&self.ctx_rounds(), &peer, dest, len, target)
-        }
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            // SAFETY: as `ctx_put_nbi`.
+            unsafe { core.lane.get_nbi(&rounds, &peer, dest, len, target) }
+        })
     }
 
     fn ctx_amo(
@@ -3298,9 +4368,10 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
-        ctx.lane
-            .amo(&self.ctx_rounds(), &peer, op, width, operand, target)
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            core.lane.amo(&rounds, &peer, op, width, operand, target)
+        })
     }
 
     /// The same NULL-context `fi_atomic` post as the default context's
@@ -3315,9 +4386,10 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<()> {
-        let peer = ctx.peer(pe)?;
-        ctx.lane
-            .amo_post(&self.ctx_rounds(), &peer, op, width, operand, target)
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            core.lane.amo_post(&rounds, &peer, op, width, operand, target)
+        })
     }
 
     fn ctx_amo_fetch(
@@ -3329,9 +4401,10 @@ impl Transport for FiTransport {
         operand: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        let peer = ctx.peer(pe)?;
-        ctx.lane
-            .amo_fetch(&self.ctx_rounds(), &peer, op, width, operand, target)
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            core.lane.amo_fetch(&rounds, &peer, op, width, operand, target)
+        })
     }
 
     fn ctx_amo_cswap(
@@ -3343,57 +4416,60 @@ impl Transport for FiTransport {
         replacement: u64,
         target: SymAddr,
     ) -> Result<u64> {
-        let peer = ctx.peer(pe)?;
-        ctx.lane.amo_cswap(
-            &self.ctx_rounds(),
-            &peer,
-            width,
-            expected,
-            replacement,
-            target,
-        )
+        on_ctx!(self, ctx, core, rounds => {
+            let peer = core.peer(pe)?;
+            core.lane
+                .amo_cswap(&rounds, &peer, width, expected, replacement, target)
+        })
     }
 
     /// §shmem_ctx_quiet: remote completion of this context's lane only
-    /// ([`Lane::complete_remote`]: its CQ drain count against its own
-    /// posted count, then, in read-fence mode, a fence read of each of
-    /// ITS dirty peers on ITS endpoint). The default lane is progressed
+    /// ([`Lane::complete_remote`]: its CQ drain against its own posted
+    /// operations, then, in read-fence mode, a fence read of each of ITS
+    /// dirty peers on ITS endpoint). The default endpoint is progressed
     /// once per wait round and never waited on; no other context's lane
     /// is touched.
     fn ctx_quiet(&self, ctx: &FiCtx) -> Result<()> {
-        ctx.lane.complete_remote(&self.ctx_rounds())
+        on_ctx!(self, ctx, core, rounds => core.lane.complete_remote(&rounds))
     }
 
     /// §shmem_ctx_fence: as the default `fence`, on this context's lane
     /// (completion, which implies the per-PE delivery order).
     fn ctx_fence(&self, ctx: &FiCtx) -> Result<()> {
-        ctx.lane.complete_remote(&self.ctx_rounds())
+        on_ctx!(self, ctx, core, rounds => core.lane.complete_remote(&rounds))
     }
 }
 
-/// One non-default communication context's libfabric resources: its own
-/// [`Lane`] (endpoint, TX counter, CQs, posted count, read-fence tables),
-/// its own RX counter, and its per-PE addressing, resolved on first touch.
-///
-/// ## Field drop order is load-bearing
-///
-/// `lane` drops first (its endpoint closes before its TX counter and
-/// CQs), then `rx_cntr`, which the endpoint is also bound to. The AV and
-/// domain are process-lifetime ([`FiTransport`]).
+/// One non-default communication context's libfabric resources, of the
+/// lane kind its options and the provided level select
+/// ([`Transport::ctx_create`]).
 ///
 /// ## Threading
 ///
-/// `!Send + !Sync`, like [`FiTransport`] (the libfabric-rs handles and the
-/// `Cell`/`RefCell` state). One thread at a time enters it: the init
-/// thread at FUNNELED, one thread at a time at SERIALIZED (the program's
-/// serialization orders the `Cell` state; the provided level is
-/// SERIALIZED only on a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` grant,
-/// [`thread_ceiling`]), and for a single-threaded context only
-/// its creator (`crate::ctx` checks the thread). A context wait also
-/// drains the DEFAULT lane's CQs ([`CtxRounds`]) on the same thread, which
-/// the same rule covers. libfabric has no thread affinity (fi_domain(3)
-/// threading models constrain concurrency, not which thread), so a
-/// context left for `finalize` may be destroyed on the finalize thread.
+/// `!Send + !Sync` as a type (the raw and one-thread variants hold
+/// libfabric-rs raw handles or `Cell`/`RefCell` state). Who enters it:
+///
+/// - [`CtxKind::Raw`] (every context below MULTIPLE): one thread at a
+///   time — the init thread at FUNNELED, one thread at a time at
+///   SERIALIZED (the program's serialization orders the `Cell` state; the
+///   provided level is SERIALIZED only on a `FI_THREAD_DOMAIN` or
+///   `FI_THREAD_SAFE` grant, [`thread_ceiling`]), and for a
+///   single-threaded context only its creator (`crate::ctx` checks the
+///   thread). Its waits also drain the DEFAULT lane's CQs
+///   ([`CtxRounds`]) on the same thread, which the same rule covers.
+/// - [`CtxKind::Single`] (PRIVATE at MULTIPLE): [`OneThread`] state over
+///   `SafeDomain` handles, so the context as a whole is `!Sync`. It is
+///   entered only by its creator (`crate::ctx` checks it). Its waits read
+///   the default RX counter ([`SafeCtxRounds`]), a `Sync` handle, so they
+///   never touch the default lane's state while other threads use it.
+/// - [`CtxKind::Shared`] (a shareable or `SHMEM_CTX_SERIALIZED` context at
+///   MULTIPLE): `Send + Sync` (pinned at compile time: `SafeDomain`
+///   handles and [`Shareable`] state); any number of threads enter it at
+///   once.
+///
+/// libfabric has no thread affinity (fi_domain(3) threading models
+/// constrain concurrency, not which thread), so a context left for
+/// `finalize` may be destroyed on the finalize thread.
 ///
 /// ```compile_fail
 /// use openshmem::transport::libfabric::FiCtx;
@@ -3401,15 +4477,39 @@ impl Transport for FiTransport {
 /// assert_send::<FiCtx>();
 /// ```
 pub struct FiCtx {
-    lane: Lane,
+    core: CtxKind,
+}
+
+/// The three lane kinds a context can be ([`FiCtx`]'s `## Threading`).
+enum CtxKind {
+    /// Raw handles, [`OneThread`] state: every context below MULTIPLE.
+    Raw(CtxCore<OneThread, Raw>),
+    /// `SafeDomain` handles, [`OneThread`] state: PRIVATE at MULTIPLE.
+    Single(CtxCore<OneThread, Safe>),
+    /// `SafeDomain` handles, [`Shareable`] state: shareable or
+    /// `SHMEM_CTX_SERIALIZED` at MULTIPLE.
+    Shared(CtxCore<Shareable, Safe>),
+}
+
+/// One context's lane, its own RX counter, and its per-PE addressing,
+/// resolved on first touch.
+///
+/// ## Field drop order is load-bearing
+///
+/// `lane` drops first (its endpoint closes before its TX counter and
+/// CQs), then `rx_cntr`, which the endpoint is also bound to. The AV and
+/// domain are process-lifetime ([`Stack`]).
+struct CtxCore<M: FiModel, F: Flavor> {
+    lane: Lane<M, F>,
     /// The context endpoint's RX counter (bound `FI_RECV`). Never read;
     /// it exists because the endpoint constructor binds one, and it is
     /// deliberately not the default's progress counter.
     #[allow(dead_code)]
-    rx_cntr: Cntr<'static>,
+    rx_cntr: F::Cntr,
     /// Per-PE addressing, filled on the first operation to each PE
-    /// ([`OneThread`] slots: `OnceCell`).
-    peers: Box<[<OneThread as StateModel>::Once<FiPeerEndpoint>]>,
+    /// (`OnceCell` on a [`OneThread`] lane, `OnceLock` on a
+    /// [`Shareable`] one).
+    peers: Box<[M::Once<FiPeerEndpoint>]>,
     /// Every PE's bootstrap records (shared by every context of this
     /// init), indexed by PE.
     directory: Arc<[PeerRecord]>,
@@ -3425,22 +4525,70 @@ type AddressTable = Arc<[(Vec<u8>, libfabric_rs::FiAddr)]>;
 
 impl std::fmt::Debug for FiCtx {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, posted, connected) = match &self.core {
+            CtxKind::Raw(core) => ("raw", core.lane.posted.get(), core.connected_peers()),
+            CtxKind::Single(core) => (
+                "safe-single",
+                core.lane.posted.get(),
+                core.connected_peers(),
+            ),
+            CtxKind::Shared(core) => (
+                "safe-shared",
+                core.lane.posted.get(),
+                core.connected_peers(),
+            ),
+        };
         formatter
             .debug_struct("FiCtx")
-            .field("posted", &self.lane.posted.get())
-            .field(
-                "connected",
-                &self
-                    .peers
-                    .iter()
-                    .filter(|slot| slot.get().is_some())
-                    .count(),
-            )
+            .field("kind", &kind)
+            .field("posted", &posted)
+            .field("connected", &connected)
             .finish_non_exhaustive()
     }
 }
 
 impl FiCtx {
+    /// How many PEs this context has resolved so far (test-only).
+    #[cfg(test)]
+    pub(crate) fn connected_peers(&self) -> usize {
+        match &self.core {
+            CtxKind::Raw(core) => core.connected_peers(),
+            CtxKind::Single(core) => core.connected_peers(),
+            CtxKind::Shared(core) => core.connected_peers(),
+        }
+    }
+
+    /// Which lane kind this context is: `"raw"`, `"safe-single"` or
+    /// `"safe-shared"` (test-only).
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> &'static str {
+        match &self.core {
+            CtxKind::Raw(_) => "raw",
+            CtxKind::Single(_) => "safe-single",
+            CtxKind::Shared(_) => "safe-shared",
+        }
+    }
+}
+
+impl<M: FiModel, F: Flavor> CtxCore<M, F> {
+    /// A fresh context on `stack`'s domain and AV (no peer touched yet).
+    fn open<D: FiModel>(
+        stack: &Stack<F, D>,
+        info: &FabricInfo,
+        directory: Arc<[PeerRecord]>,
+        addresses: AddressTable,
+    ) -> Result<Self> {
+        let slots = directory.len();
+        let (lane, rx_cntr) = stack.open_lane::<M>(info, slots)?;
+        Ok(Self {
+            lane,
+            rx_cntr,
+            peers: (0..slots).map(|_| OnceSlot::empty()).collect(),
+            directory,
+            addresses,
+        })
+    }
+
     /// This context's addressing for `pe`, resolved on first touch.
     ///
     /// The peer's bootstrap record is parsed and cross-checked exactly as
@@ -3488,16 +4636,17 @@ impl FiCtx {
                 key: parsed.key,
             };
         });
-        // One thread at a time enters this context, so the slot is still
-        // empty and `set` succeeds; the value is a pure function of the
-        // directory either way.
+        // A [`OneThread`] context: one thread at a time enters, so the
+        // slot is still empty and `set` succeeds. A [`Shareable`] one: two
+        // threads' first touches may race, and the loser's `set` hands its
+        // value back. Either way the value (and the fence slot written
+        // above) is a pure function of the directory, so both are equal.
         let _ = slot.set(peer);
         Ok(peer)
     }
 
-    /// How many PEs this context has resolved so far (test-only).
-    #[cfg(test)]
-    pub(crate) fn connected_peers(&self) -> usize {
+    /// How many PEs this context has resolved so far.
+    fn connected_peers(&self) -> usize {
         self.peers
             .iter()
             .filter(|slot| slot.get().is_some())
@@ -3508,7 +4657,8 @@ impl FiCtx {
 /// A posted non-blocking put handle: the correlation context and the
 /// owned source buffer.
 pub struct FiPutOp {
-    shared: Arc<FiInner>,
+    /// The default lane's progress state (either stack).
+    shared: DefaultInner,
     /// The op's correlation identity. `null` for the never-posted
     /// short-circuit; leaked (never reclaimed) if abandoned in flight.
     ctx: *mut c_void,
@@ -3529,7 +4679,7 @@ impl PutOpHandle for FiPutOp {
                 self.completed = true;
                 // SAFETY: the ctx is live (never reclaimed or leaked
                 // before this) and this is its single reclaim.
-                unsafe { FiTransport::drop_ctx(self.ctx) };
+                unsafe { self.shared.release(self.ctx) };
                 self.ctx = std::ptr::null_mut();
                 self.buffer = None;
                 Ok(true)
@@ -3537,7 +4687,7 @@ impl PutOpHandle for FiPutOp {
             Some(Some(error)) => {
                 self.completed = true;
                 // SAFETY: as the success arm.
-                unsafe { FiTransport::drop_ctx(self.ctx) };
+                unsafe { self.shared.release(self.ctx) };
                 self.ctx = std::ptr::null_mut();
                 self.buffer = None;
                 Err(error.into())
@@ -3578,7 +4728,7 @@ impl Drop for FiPutOp {
 /// A posted non-blocking get handle: the correlation context and the
 /// owned destination buffer.
 pub struct FiGetOp {
-    shared: Arc<FiInner>,
+    shared: DefaultInner,
     ctx: *mut c_void,
     buffer: Option<Vec<u8>>,
     completed: bool,
@@ -3607,7 +4757,7 @@ impl GetOpHandle for FiGetOp {
             Some(None) => {
                 self.completed = true;
                 // SAFETY: the single reclaim of the live ctx.
-                unsafe { FiTransport::drop_ctx(self.ctx) };
+                unsafe { self.shared.release(self.ctx) };
                 self.ctx = std::ptr::null_mut();
                 let mut buffer = self.buffer.take().expect("buffer lives until completion");
                 // SAFETY: the completion is claimed; the volatile
@@ -3620,7 +4770,7 @@ impl GetOpHandle for FiGetOp {
             Some(Some(error)) => {
                 self.completed = true;
                 // SAFETY: as the success arm.
-                unsafe { FiTransport::drop_ctx(self.ctx) };
+                unsafe { self.shared.release(self.ctx) };
                 self.ctx = std::ptr::null_mut();
                 self.buffer = None;
                 Err(error.into())
@@ -3662,9 +4812,39 @@ impl FiTransport {
         op: FetchAtomicOp,
         width: AmoWidth,
     ) -> std::result::Result<usize, FiError> {
-        match width {
-            AmoWidth::W32 => self.lane.ep.fetch_atomic_valid::<u32>(op),
-            AmoWidth::W64 => self.lane.ep.fetch_atomic_valid::<u64>(op),
+        on_stack!(self, stack => match width {
+            AmoWidth::W32 => stack.lane.ep.fetch_atomic_valid::<u32>(op),
+            AmoWidth::W64 => stack.lane.ep.fetch_atomic_valid::<u64>(op),
+        })
+    }
+
+    /// The raw default stack (unit tests that drive the FUNNELED /
+    /// SERIALIZED stack's lane directly). Panics on the `SafeDomain`
+    /// stack.
+    fn raw(&self) -> &Stack<Raw, OneThread> {
+        match &self.stack {
+            FiStack::Raw(stack) => stack,
+            FiStack::Safe(_) => panic!("the default stack is the SafeDomain one, not raw"),
+        }
+    }
+
+    /// The `SafeDomain` default stack (unit tests). Panics on the raw
+    /// stack.
+    fn safe(&self) -> &Stack<Safe, Shareable> {
+        match &self.stack {
+            FiStack::Safe(stack) => stack,
+            FiStack::Raw(_) => panic!("the default stack is the raw one, not SafeDomain"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl FiCtx {
+    /// A raw-stack context's core (unit tests). Panics on any other kind.
+    fn raw(&self) -> &CtxCore<OneThread, Raw> {
+        match &self.core {
+            CtxKind::Raw(core) => core,
+            _ => panic!("not a raw-stack context"),
         }
     }
 }
@@ -4126,8 +5306,8 @@ mod tests {
                 )
             }
             .expect("post nbi put");
-            let outstanding =
-                lb.transport.lane.posted.get() - lb.transport.lane.shared.completed.get();
+            let outstanding = lb.transport.raw().lane.posted.get()
+                - lb.transport.raw().lane.shared.completed.get();
             assert!(
                 outstanding <= crate::transport::NBI_OUTSTANDING_BOUND as u64,
                 "{outstanding} transmits outstanding after nbi put {i}"
@@ -4179,6 +5359,7 @@ mod tests {
             thread_safe: cfg!(feature = "progress-thread"),
             requested: crate::thread::ThreadLevel::Funneled,
             fake_grant: None,
+            force_hint: None,
         }
     }
 
@@ -4263,7 +5444,9 @@ mod tests {
     /// reach SERIALIZED, everything else stays FUNNELED. Composed with the
     /// shared [`crate::thread::ThreadLevel::granted`], a mutant that
     /// returns the requested level, or that treats only SAFE as
-    /// SERIALIZED, fails here. MULTIPLE is never the answer.
+    /// SERIALIZED, fails here. MULTIPLE is never the raw stack's answer:
+    /// only the `SafeDomain` stack reports a MULTIPLE ceiling
+    /// (`multiple_on_a_safe_grant_publishes_the_safe_domain_stack`).
     #[test]
     fn thread_ceiling_is_serialized_for_domain_or_safe_only() {
         use crate::thread::ThreadLevel::{Funneled, Multiple, Serialized, Single};
@@ -4310,8 +5493,9 @@ mod tests {
         assert_eq!(threading_hint(&cfg), None);
         cfg.requested = crate::thread::ThreadLevel::Serialized;
         assert_eq!(threading_hint(&cfg), Some(Threading::Domain));
+        // MULTIPLE needs the SafeDomain stack, which needs a SAFE grant.
         cfg.requested = crate::thread::ThreadLevel::Multiple;
-        assert_eq!(threading_hint(&cfg), Some(Threading::Domain));
+        assert_eq!(threading_hint(&cfg), Some(Threading::Safe));
         cfg.thread_safe = true;
         assert_eq!(threading_hint(&cfg), Some(Threading::Safe));
     }
@@ -4335,7 +5519,7 @@ mod tests {
         if !on_rxm(&lb.transport) {
             return;
         }
-        assert_eq!(lb.transport.domain.threading(), Threading::Safe);
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Safe);
         assert_eq!(lb.transport.level_grant, Threading::Safe);
         assert_eq!(
             lb.transport
@@ -4360,7 +5544,7 @@ mod tests {
         );
         if on_rxm(&lb.transport) {
             assert_eq!(
-                lb.transport.domain.threading(),
+                lb.transport.raw().domain.threading(),
                 Threading::Safe,
                 "the fake must not rewrite the opened domain"
             );
@@ -4382,22 +5566,350 @@ mod tests {
         );
     }
 
-    /// MULTIPLE is not wired. A grant that allows SERIALIZED provides
-    /// SERIALIZED, not MULTIPLE.
+    /// A MULTIPLE request on a grant that is not `FI_THREAD_SAFE` keeps
+    /// the raw stack and provides what the grant supports: SERIALIZED on
+    /// DOMAIN, FUNNELED on FID. Init succeeds and the data path still
+    /// works. (The real rxm grant is SAFE, so a mutant that ignores the
+    /// fake opens the SafeDomain stack and fails the first assert; the
+    /// real refusal by `SafeDomain::new` is the sockets child below.)
     #[test]
-    fn multiple_provides_serialized_when_the_grant_allows() {
-        let mut cfg = serialized_config(Some(Threading::Safe));
-        cfg.requested = crate::thread::ThreadLevel::Multiple;
-        let lb = loopback_with(cfg, 4096).expect("MULTIPLE must not fail init");
-        assert_eq!(
-            lb.transport.thread_ceiling,
-            crate::thread::ThreadLevel::Serialized
+    fn multiple_on_a_grant_that_is_not_safe_keeps_the_raw_stack() {
+        use crate::thread::ThreadLevel::{Funneled, Multiple, Serialized};
+        for (fake, expect) in [(Threading::Domain, Serialized), (Threading::Fid, Funneled)] {
+            let mut cfg = serialized_config(Some(fake));
+            cfg.requested = Multiple;
+            let lb = loopback_with(cfg, 4096).expect("MULTIPLE must not fail init");
+            assert!(!lb.transport.uses_safe_domain(), "{fake:?}: raw stack");
+            assert_eq!(lb.transport.level_grant, fake);
+            let provided = lb.transport.provided_thread_level(Multiple);
+            assert_eq!(provided, expect, "{fake:?}");
+            assert_ne!(provided, Multiple, "{fake:?}");
+            lb.transport
+                .put_blocking(&lb.peer, &[0x7E; 8], SymAddr::heap(0))
+                .expect("put");
+            lb.transport.quiet(&[&lb.peer]).expect("quiet");
+            assert_eq!(heap_u64(&lb, 0), u64::from_ne_bytes([0x7E; 8]));
+        }
+    }
+
+    /// Acceptance (#151, unit half): `init_thread(MULTIPLE)` on a GRANTED
+    /// `FI_THREAD_SAFE` (Beast's `tcp;ofi_rxm`) opens the `SafeDomain`
+    /// stack: the ceiling and the provided level are MULTIPLE, the
+    /// default lane runs every data operation (blocking, nb, nbi, AMOs,
+    /// quiet, the worker's progress), a PRIVATE context is a one-thread
+    /// lane on `SafeDomain` handles and a shareable (`Serialized`) one is
+    /// a `Shareable` lane. On main the provided level is SERIALIZED
+    /// (`multiple_provides_serialized_when_the_grant_allows`, deleted
+    /// here).
+    #[test]
+    fn multiple_on_a_safe_grant_publishes_the_safe_domain_stack() {
+        use crate::thread::ThreadLevel::Multiple;
+        use crate::transport::PutOpHandle;
+        let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+        cfg.requested = Multiple;
+        let lb = loopback_with(cfg, 64 * 1024).expect("MULTIPLE init");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        let t = &lb.transport;
+        assert!(
+            t.uses_safe_domain(),
+            "a SAFE grant opens the SafeDomain stack"
         );
-        let provided = lb
-            .transport
-            .provided_thread_level(crate::thread::ThreadLevel::Multiple);
-        assert_eq!(provided, crate::thread::ThreadLevel::Serialized);
-        assert_ne!(provided, crate::thread::ThreadLevel::Multiple);
+        assert_eq!(t.safe().domain.threading(), Threading::Safe);
+        assert_eq!(t.thread_ceiling, Multiple);
+        assert_eq!(t.provided_thread_level(Multiple), Multiple);
+
+        t.put_blocking(&lb.peer, &[0x11; 8], SymAddr::heap(0))
+            .expect("put");
+        let mut back = [0_u8; 8];
+        t.get_blocking(&lb.peer, &mut back, SymAddr::heap(0))
+            .expect("get");
+        assert_eq!(back, [0x11; 8]);
+        t.amo_post(
+            &lb.peer,
+            AmoPostOp::Add,
+            AmoWidth::W64,
+            5,
+            SymAddr::heap(64),
+        )
+        .expect("posted add");
+        t.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(heap_u64(&lb, 64), 5);
+        t.amo(&lb.peer, AmoOp::Add, AmoWidth::W32, 2, SymAddr::heap(96))
+            .expect("strict add");
+        assert_eq!(
+            t.amo_fetch(
+                &lb.peer,
+                FetchAmoOp::Add,
+                AmoWidth::W64,
+                1,
+                SymAddr::heap(64)
+            )
+            .expect("fetch add"),
+            5
+        );
+        assert_eq!(
+            t.amo_cswap(&lb.peer, AmoWidth::W64, 6, 9, SymAddr::heap(64))
+                .expect("cswap"),
+            6
+        );
+        let word = 0xC0FF_EE00_u64;
+        // SAFETY: `word` lives, unmodified, past the quiet below.
+        unsafe {
+            t.put_nbi(
+                &lb.peer,
+                std::ptr::from_ref(&word).cast(),
+                8,
+                SymAddr::heap(192),
+            )
+        }
+        .expect("nbi put");
+        t.fence().expect("fence");
+        t.quiet(&[&lb.peer]).expect("quiet");
+        assert_eq!(heap_u64(&lb, 64), 9);
+        assert_eq!(heap_u64(&lb, 192), word);
+        let mut put = t
+            .put_nb(&lb.peer, vec![0x22; 16], SymAddr::heap(128))
+            .expect("nb put");
+        while !put.poll().expect("poll put") {}
+        let mut get = t.get_nb(&lb.peer, 16, SymAddr::heap(128)).expect("nb get");
+        let fetched = loop {
+            if let Some(bytes) = get.poll().expect("poll get") {
+                break bytes;
+            }
+        };
+        assert_eq!(fetched, vec![0x22; 16]);
+        t.with_worker(|worker| worker.progress());
+
+        let private = t
+            .ctx_create(CtxThreading::Single, self_directory(&lb))
+            .expect("PRIVATE context");
+        assert_eq!(private.kind(), "safe-single");
+        let shared = t
+            .ctx_create(CtxThreading::Serialized, self_directory(&lb))
+            .expect("shareable context");
+        assert_eq!(shared.kind(), "safe-shared");
+        for (ctx, at) in [(&private, 256), (&shared, 320)] {
+            t.ctx_put_blocking(ctx, 0, &(at as u64).to_ne_bytes(), SymAddr::heap(at))
+                .expect("ctx put");
+            t.ctx_amo_post(
+                ctx,
+                0,
+                AmoPostOp::Add,
+                AmoWidth::W64,
+                3,
+                SymAddr::heap(at + 8),
+            )
+            .expect("ctx posted add");
+            t.ctx_quiet(ctx).expect("ctx quiet");
+            assert_eq!(heap_u64(&lb, at), at as u64);
+            assert_eq!(
+                t.ctx_amo_fetch(
+                    ctx,
+                    0,
+                    FetchAmoOp::Add,
+                    AmoWidth::W64,
+                    0,
+                    SymAddr::heap(at + 8)
+                )
+                .expect("ctx fetch"),
+                3
+            );
+            assert_eq!(ctx.connected_peers(), 1);
+        }
+        t.ctx_destroy(private).expect("destroy PRIVATE");
+        t.ctx_destroy(shared).expect("destroy shareable");
+    }
+
+    /// The `SafeDomain` stack's shareable lanes under real concurrency:
+    /// four threads at once post blocking puts, posted AMOs and quiets on
+    /// the default lane, and strict AMOs, nbi puts and quiets on one
+    /// shareable context, with no crate lock around any of it (the lanes
+    /// are `Sync`; pinned at compile time). Every count and every word
+    /// lands, and every ledger drains. A thread's quiet waits only for
+    /// what was posted before it (the epoch ledger), so the other threads'
+    /// continuous posting cannot starve it.
+    #[test]
+    fn safe_domain_lanes_take_concurrent_threads() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 200;
+        let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+        cfg.requested = crate::thread::ThreadLevel::Multiple;
+        let lb = loopback_with(cfg, 64 * 1024).expect("MULTIPLE init");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        let t = &lb.transport;
+        let stack = t.safe();
+        let shared = t
+            .ctx_create(CtxThreading::Serialized, self_directory(&lb))
+            .expect("shareable context");
+        let CtxKind::Shared(core) = &shared.core else {
+            panic!("a shareable context at MULTIPLE is a Shareable lane");
+        };
+        let rounds = stack.ctx_rounds();
+        let peer = lb.peer;
+        let ctx_peer = core.peer(0).expect("first touch");
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let rounds = &rounds;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let word = (thread as u64) << 32 | round as u64;
+                        stack
+                            .lane
+                            .put_blocking(
+                                &OwnRounds,
+                                &peer,
+                                &word.to_ne_bytes(),
+                                SymAddr::heap(8 * thread),
+                            )
+                            .expect("default put");
+                        stack
+                            .lane
+                            .amo_post(
+                                &OwnRounds,
+                                &peer,
+                                AmoPostOp::Add,
+                                AmoWidth::W64,
+                                1,
+                                SymAddr::heap(1024),
+                            )
+                            .expect("default posted add");
+                        core.lane
+                            .amo(
+                                rounds,
+                                &ctx_peer,
+                                AmoOp::Add,
+                                AmoWidth::W64,
+                                1,
+                                SymAddr::heap(2048),
+                            )
+                            .expect("context add");
+                        // SAFETY: `word` lives, unmodified, past the
+                        // context quiet right after.
+                        unsafe {
+                            core.lane.put_nbi(
+                                rounds,
+                                &ctx_peer,
+                                std::ptr::from_ref(&word).cast(),
+                                8,
+                                SymAddr::heap(4096 + 8 * thread),
+                            )
+                        }
+                        .expect("context nbi put");
+                        core.lane.complete_remote(rounds).expect("context quiet");
+                        stack
+                            .lane
+                            .complete_remote(&OwnRounds)
+                            .expect("default quiet");
+                    }
+                });
+            }
+        });
+        let total = (THREADS * ROUNDS) as u64;
+        assert_eq!(heap_u64(&lb, 1024), total, "every default posted add");
+        assert_eq!(heap_u64(&lb, 2048), total, "every context add");
+        for thread in 0..THREADS {
+            let last = (thread as u64) << 32 | (ROUNDS - 1) as u64;
+            assert_eq!(heap_u64(&lb, 8 * thread), last, "default slot {thread}");
+            assert_eq!(
+                heap_u64(&lb, 4096 + 8 * thread),
+                last,
+                "context slot {thread}"
+            );
+        }
+        assert_eq!(stack.lane.outstanding(), 0);
+        assert_eq!(core.lane.outstanding(), 0);
+        t.ctx_destroy(shared).expect("destroy");
+    }
+
+    /// The shareable completion ledger is per epoch, not a count: with
+    /// two threads on one lane the provider may complete a later post
+    /// first, and "the drain saw as many completions as were posted when
+    /// I started" then holds while an earlier post is still in flight.
+    /// Here `a` and `b` are posted, a quiet marks, `c` is posted after
+    /// the mark, and `c` and `b` complete first: the count comparison
+    /// ([`NoEpochs`], the one-thread ledger) says done; the epoch ledger
+    /// waits for `a`. A refused post leaves its epoch drainable.
+    #[test]
+    fn epoch_ledger_is_not_fooled_by_a_later_post_completing_first() {
+        let book = EpochBook::new();
+        let a = book.detached();
+        let b = book.correlated();
+        let mark = book.mark(2);
+        let c = book.detached();
+        // SAFETY: each context is this ledger's and completes once.
+        unsafe {
+            assert!(!book.completed(c), "a detached op is not claimed");
+            assert!(book.completed(b), "a correlated op goes to the inbox");
+        }
+        assert!(
+            NoEpochs.reached(NoEpochs.mark(2), 2),
+            "the count comparison would return here"
+        );
+        assert!(
+            !book.reached(mark, 2),
+            "`a`, posted before the mark, is in flight"
+        );
+        // SAFETY: as above.
+        unsafe { book.completed(a) };
+        assert!(book.reached(mark, 3));
+        let later = book.mark(3);
+        assert!(book.reached(later, 3), "`c`'s epoch drained too");
+        // SAFETY: `b` was claimed above; released once.
+        unsafe { EpochBook::release(b) };
+
+        let d = book.correlated();
+        let mark = book.mark(0);
+        assert!(!book.reached(mark, 0), "`d` counts until it is refused");
+        // SAFETY: `d` is this ledger's; its post was never queued.
+        unsafe { book.refused(d) };
+        assert!(book.reached(mark, 0));
+        // SAFETY: a refused correlated context stays with its caller.
+        unsafe { EpochBook::release(d) };
+    }
+
+    /// FUNNELED (and SINGLE, SERIALIZED) never pay for MULTIPLE: on the
+    /// same SAFE grant they publish the raw stack and its one-thread lane,
+    /// whose ledger half and default rounds are zero-sized (the code the
+    /// no-ctx path ran before slice 26: no lock, no atomic, no epoch).
+    #[test]
+    fn funneled_publishes_the_raw_one_thread_stack() {
+        use crate::thread::ThreadLevel::{Funneled, Serialized, Single};
+        for level in [Single, Funneled, Serialized] {
+            let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+            cfg.requested = level;
+            let lb = loopback_with(cfg, 4096).expect("loopback");
+            assert!(!lb.transport.uses_safe_domain(), "{level:?}: raw stack");
+            let _: &Stack<Raw, OneThread> = lb.transport.raw();
+            assert_ne!(
+                lb.transport.thread_ceiling,
+                crate::thread::ThreadLevel::Multiple,
+                "{level:?}"
+            );
+        }
+        assert_eq!(std::mem::size_of::<NoEpochs>(), 0);
+        assert_eq!(std::mem::size_of::<OwnRounds>(), 0);
+    }
+
+    /// The one-thread lanes and every context type are not `Sync` (the
+    /// shareable ones are pinned `Sync` at compile time next to their
+    /// definitions): safe code cannot share a PRIVATE context's lane.
+    #[test]
+    fn one_thread_lanes_are_not_sync() {
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        struct IsSync;
+        impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
+        <Lane<OneThread, Raw> as AmbiguousIfSync<_>>::check();
+        <Lane<OneThread, Safe> as AmbiguousIfSync<_>>::check();
+        <CtxCore<OneThread, Safe> as AmbiguousIfSync<_>>::check();
+        <FiCtx as AmbiguousIfSync<_>>::check();
+        <FiTransport as AmbiguousIfSync<_>>::check();
     }
 
     /// sockets grants FI_THREAD_DOMAIN for a DOMAIN hint (probed 1.22.0).
@@ -4424,7 +5936,10 @@ mod tests {
         assert!(
             out.status.success()
                 && stdout.contains("sockets-domain: grant=Domain provided=SERIALIZED")
-                && stdout.contains("sockets-domain: trait new_with_thread_level grant="),
+                && stdout.contains("sockets-domain: trait new_with_thread_level grant=")
+                && stdout.contains(
+                    "sockets-domain: multiple grant=Domain stack=raw provided=SERIALIZED"
+                ),
             "sockets DOMAIN child failed or did not run:\n{stdout}\n{stderr}"
         );
     }
@@ -4443,7 +5958,7 @@ mod tests {
         );
         let lb = loopback_with(serialized_config(None), 4096)
             .expect("sockets must open under a DOMAIN hint");
-        assert_eq!(lb.transport.domain.threading(), Threading::Domain);
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Domain);
         assert_eq!(lb.transport.level_grant, Threading::Domain);
         assert_eq!(
             lb.transport
@@ -4470,14 +5985,14 @@ mod tests {
             crate::thread::ThreadLevel::Serialized,
         )
         .expect("trait constructor at SERIALIZED");
-        assert_eq!(via_trait.domain.threading(), expect_trait_grant);
+        assert_eq!(via_trait.raw().domain.threading(), expect_trait_grant);
         assert_eq!(
             via_trait.provided_thread_level(crate::thread::ThreadLevel::Serialized),
             crate::thread::ThreadLevel::Serialized
         );
         let unhinted = <FiTransport as Transport>::new(1).expect("FUNNELED constructor");
         assert_ne!(
-            unhinted.domain.threading(),
+            unhinted.raw().domain.threading(),
             Threading::Domain,
             "sockets unhinted must not already be DOMAIN, or the trait check above has no teeth"
         );
@@ -4487,9 +6002,29 @@ mod tests {
         );
         println!(
             "sockets-domain: trait new_with_thread_level grant={:?}, new grant={:?}",
-            via_trait.domain.threading(),
-            unhinted.domain.threading()
+            via_trait.raw().domain.threading(),
+            unhinted.raw().domain.threading()
         );
+        // MULTIPLE through a grant libfabric-rs's `SafeDomain::new` really
+        // refuses: the hint is forced to DOMAIN (sockets grants exactly
+        // that), the domain is DOMAIN, the wrap hands it back, and init
+        // keeps the raw stack and provides SERIALIZED. No fake grant.
+        let mut multiple = serialized_config(None);
+        multiple.requested = crate::thread::ThreadLevel::Multiple;
+        multiple.force_hint = Some(Threading::Domain);
+        let lb = loopback_with(multiple, 4096).expect("MULTIPLE on a real DOMAIN grant");
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Domain);
+        assert!(!lb.transport.uses_safe_domain());
+        assert_eq!(
+            lb.transport
+                .provided_thread_level(crate::thread::ThreadLevel::Multiple),
+            crate::thread::ThreadLevel::Serialized
+        );
+        lb.transport
+            .put_blocking(&lb.peer, &[0x3D; 8], SymAddr::heap(0))
+            .expect("put after the refused wrap");
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        println!("sockets-domain: multiple grant=Domain stack=raw provided=SERIALIZED");
     }
 
     /// FUNNELED keeps today's grant and does not upgrade when the
@@ -4501,7 +6036,7 @@ mod tests {
         if !on_rxm(&lb.transport) {
             return;
         }
-        assert_eq!(lb.transport.domain.threading(), Threading::Safe);
+        assert_eq!(lb.transport.raw().domain.threading(), Threading::Safe);
         // The ceiling allows SERIALIZED, and FUNNELED is still FUNNELED.
         assert_eq!(
             lb.transport.thread_ceiling,
@@ -4645,7 +6180,7 @@ mod tests {
             return;
         }
         assert_eq!(dc.quiet_mode(), QuietMode::DeliveryComplete);
-        assert_eq!(dc.domain.data_progress(), Progress::Manual);
+        assert_eq!(dc.raw().domain.data_progress(), Progress::Manual);
         assert!(!dc.auto_progress_verified());
         let fence =
             FiTransport::with_config(1, config(DataProgress::Manual, QuietRequest::ReadFence))
@@ -4663,8 +6198,12 @@ mod tests {
         let lb = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
             .expect("loopback");
         let t = &lb.transport;
-        let before = t.lane.posted.get();
-        assert_eq!(t.lane.tx_cntr.read(), before, "only counted posts so far");
+        let before = t.raw().lane.posted.get();
+        assert_eq!(
+            t.raw().lane.tx_cntr.read(),
+            before,
+            "only counted posts so far"
+        );
         t.put_blocking(&lb.peer, &[7; 64], SymAddr::heap(0))
             .expect("put");
         let mut buf = [0_u8; 64];
@@ -4704,10 +6243,10 @@ mod tests {
         }
         .expect("nbi");
         t.quiet(&[&lb.peer]).expect("quiet");
-        let posted = t.lane.posted.get();
+        let posted = t.raw().lane.posted.get();
         assert_eq!(posted - before, 9, "nine operations posted");
         assert_eq!(
-            t.lane.tx_cntr.read(),
+            t.raw().lane.tx_cntr.read(),
             posted,
             "the TX counter must count every RMA and AMO the endpoint initiated"
         );
@@ -4743,26 +6282,30 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("posted amo");
-        assert_eq!(t.lane.dirty_list(), vec![index as u32]);
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
-        let before = t.lane.posted.get();
+        assert_eq!(t.raw().lane.dirty_list(), vec![index as u32]);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
+        let before = t.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("quiet");
         assert_eq!(
-            t.lane.posted.get() - before,
+            t.raw().lane.posted.get() - before,
             2,
             "one RMA read and one atomic read"
         );
-        assert!(t.lane.dirty_list().is_empty());
-        assert_eq!(t.lane.dirty_bits(index), 0);
+        assert!(t.raw().lane.dirty_list().is_empty());
+        assert_eq!(t.raw().lane.dirty_bits(index), 0);
         let base = lb.heap.local_base() as usize;
         // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
         unsafe {
             assert_eq!(std::ptr::read_volatile((base + 128) as *const u8), 0xA5);
             assert_eq!(std::ptr::read_volatile((base + 256) as *const u64), 3);
         }
-        let before = t.lane.posted.get();
+        let before = t.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("clean quiet");
-        assert_eq!(t.lane.posted.get(), before, "nothing dirty, nothing fenced");
+        assert_eq!(
+            t.raw().lane.posted.get(),
+            before,
+            "nothing dirty, nothing fenced"
+        );
         // A get or a fetching AMO needs no fence.
         let mut buf = [0_u8; 8];
         t.get_blocking(&lb.peer, &mut buf, SymAddr::heap(0))
@@ -4775,13 +6318,17 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("fetch");
-        assert!(t.lane.dirty_list().is_empty());
+        assert!(t.raw().lane.dirty_list().is_empty());
         // fence = the full quiet here.
         t.put_blocking(&lb.peer, &[1; 8], SymAddr::heap(512))
             .expect("put");
-        let before = t.lane.posted.get();
+        let before = t.raw().lane.posted.get();
         t.fence().expect("fence");
-        assert_eq!(t.lane.posted.get() - before, 1, "fence posts the RMA read");
+        assert_eq!(
+            t.raw().lane.posted.get() - before,
+            1,
+            "fence posts the RMA read"
+        );
 
         // Delivery complete marks nothing.
         let dc = loopback_with(config(DataProgress::Manual, QuietRequest::Auto), 64 * 1024)
@@ -4789,7 +6336,7 @@ mod tests {
         dc.transport
             .put_blocking(&dc.peer, &[1; 8], SymAddr::heap(0))
             .expect("put");
-        assert!(dc.transport.lane.dirty_list().is_empty());
+        assert!(dc.transport.raw().lane.dirty_list().is_empty());
     }
 
     /// A read fence whose drain-count wait fails must leave its peers
@@ -4825,35 +6372,38 @@ mod tests {
             SymAddr::heap(256),
         )
         .expect("posted amo");
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
 
-        t.lane.fail_next_fence_wait.set(true);
-        let before = t.lane.posted.get();
+        t.raw().lane.fail_next_fence_wait.set(true);
+        let before = t.raw().lane.posted.get();
         let failed = t.quiet(&[&lb.peer]);
-        assert!(!t.lane.fail_next_fence_wait.get(), "the fence wait ran");
+        assert!(
+            !t.raw().lane.fail_next_fence_wait.get(),
+            "the fence wait ran"
+        );
         assert!(failed.is_err(), "the injected fence-wait error surfaces");
         assert_eq!(
-            t.lane.posted.get() - before,
+            t.raw().lane.posted.get() - before,
             2,
             "both fence reads were posted"
         );
         assert_eq!(
-            t.lane.dirty_list(),
+            t.raw().lane.dirty_list(),
             vec![index as u32],
             "a failed fence wait must re-mark the peer"
         );
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA | DIRTY_AMO);
 
         // The retry re-fences.
-        let before = t.lane.posted.get();
+        let before = t.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("retried quiet");
         assert_eq!(
-            t.lane.posted.get() - before,
+            t.raw().lane.posted.get() - before,
             2,
             "the retried quiet must post the RMA read and the atomic read again"
         );
-        assert!(t.lane.dirty_list().is_empty());
-        assert_eq!(t.lane.dirty_bits(index), 0);
+        assert!(t.raw().lane.dirty_list().is_empty());
+        assert_eq!(t.raw().lane.dirty_bits(index), 0);
         let base = lb.heap.local_base() as usize;
         // SAFETY: inside the 64 KiB heap; volatile reads observe the writes.
         unsafe {
@@ -4885,9 +6435,12 @@ mod tests {
         assert!(t.close_peers(Vec::new()).is_empty(), "nothing to complete");
         t.put_blocking(&lb.peer, &[0x5A; 16], SymAddr::heap(128))
             .expect("put");
-        t.lane.fail_next_fence_wait.set(true);
+        t.raw().lane.fail_next_fence_wait.set(true);
         let failures = t.close_peers(Vec::new());
-        assert!(!t.lane.fail_next_fence_wait.get(), "the fence wait ran");
+        assert!(
+            !t.raw().lane.fail_next_fence_wait.get(),
+            "the fence wait ran"
+        );
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             matches!(failures[0].error, Error::Internal(_)),
@@ -4931,7 +6484,7 @@ mod tests {
         if !on_rxm(&lb.transport) {
             return;
         }
-        assert_eq!(lb.transport.domain.data_progress(), Progress::Auto);
+        assert_eq!(lb.transport.raw().domain.data_progress(), Progress::Auto);
         assert!(lb.transport.auto_progress_verified());
         // SAFETY: the heap's first word; the self-test restored it to 0.
         let word = unsafe { std::ptr::read_volatile(lb.heap.local_base() as *const u64) };
@@ -5246,6 +6799,54 @@ mod tests {
         );
     }
 
+    /// At MULTIPLE the progress thread enters only `Sync` handles: its
+    /// source is the `SafeDomain` stack's own default RX counter
+    /// (`SafeCntr`), not a raw `ProgressHandle`, and it lands a loopback
+    /// write while this thread makes no libfabric call.
+    #[cfg(feature = "progress-thread")]
+    #[test]
+    fn progress_thread_at_multiple_runs_on_the_safe_counter() {
+        let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+        cfg.requested = crate::thread::ThreadLevel::Multiple;
+        let lb = loopback_with(cfg, 64 * 1024).expect("loopback");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        assert!(lb.transport.uses_safe_domain());
+        assert!(
+            lb.transport.progress_handle().is_none(),
+            "no raw ProgressHandle"
+        );
+        let source = lb
+            .transport
+            .progress_source()
+            .expect("FI_THREAD_SAFE grant")
+            .expect("manual progress: the thread is needed");
+        assert!(matches!(source, FiProgress::Safe(_)), "the Sync SafeCntr");
+        let mut thread = crate::progress::ProgressThread::spawn(source, Duration::from_micros(100))
+            .expect("spawn");
+        let pattern = AUTO_SELF_TEST_PATTERN;
+        // SAFETY: `pattern` outlives the quiet below.
+        unsafe {
+            lb.transport.put_nbi(
+                &lb.peer,
+                std::ptr::from_ref(&pattern).cast(),
+                8,
+                SymAddr::heap(4096),
+            )
+        }
+        .expect("post");
+        let word = (lb.heap.local_base() as usize + 4096) as *const u64;
+        // SAFETY: inside the live heap.
+        let landed = unsafe { self_test_window(word) };
+        thread.stop();
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        assert!(
+            landed.is_some(),
+            "the progress thread did not land the write within {AUTO_SELF_TEST_BUDGET:?}"
+        );
+    }
+
     /// The loopback PE's own records, as `crate::init` hands contexts
     /// their peer directory (PE 0 = this process).
     fn self_directory(lb: &Loopback) -> Arc<[PeerRecord]> {
@@ -5281,13 +6882,13 @@ mod tests {
             .ctx_create(CtxThreading::Single, self_directory(&lb))
             .expect("ctx_create");
         assert_eq!(ctx.connected_peers(), 0, "no peer is touched at create");
-        let default_before = t.lane.posted.get();
+        let default_before = t.raw().lane.posted.get();
 
         t.ctx_put_blocking(&ctx, 0, &7_u64.to_ne_bytes(), SymAddr::heap(0))
             .expect("ctx put");
         assert_eq!(ctx.connected_peers(), 1);
         assert_eq!(
-            ctx.peers[0].get().expect("resolved").fi_addr,
+            ctx.raw().peers[0].get().expect("resolved").fi_addr,
             lb.peer.fi_addr,
             "the context reuses the init-time AV entry"
         );
@@ -5354,15 +6955,15 @@ mod tests {
         t.ctx_fence(&ctx).expect("ctx fence");
         assert_eq!(heap_u64(&lb, 128), 99);
 
-        let posted = ctx.lane.posted.get();
+        let posted = ctx.raw().lane.posted.get();
         assert!(posted >= 8, "eight data operations posted on the context");
         assert_eq!(
-            ctx.lane.tx_cntr.read(),
+            ctx.raw().lane.tx_cntr.read(),
             posted,
             "the context's TX counter counts every RMA and AMO it initiated"
         );
         assert_eq!(
-            t.lane.posted.get(),
+            t.raw().lane.posted.get(),
             default_before,
             "no context operation is posted on, or waited for on, the default lane"
         );
@@ -5504,11 +7105,11 @@ mod tests {
                 "{what}: fi_cntr_wait must be refused (FI_WAIT_NONE counter)"
             );
         };
-        refuses_wait(&t.lane.tx_cntr, "default TX counter");
-        refuses_wait(t.rx_cntr, "default RX counter");
+        refuses_wait(&t.raw().lane.tx_cntr, "default TX counter");
+        refuses_wait(t.raw().rx_cntr, "default RX counter");
         for ctx in &contexts {
-            refuses_wait(&ctx.lane.tx_cntr, "context TX counter");
-            refuses_wait(&ctx.rx_cntr, "context RX counter");
+            refuses_wait(&ctx.raw().lane.tx_cntr, "context TX counter");
+            refuses_wait(&ctx.raw().rx_cntr, "context RX counter");
         }
 
         for ctx in contexts {
@@ -5539,7 +7140,7 @@ mod tests {
         )
         .expect("loopback");
         let t = &lb.transport;
-        assert_eq!(t.lane.quiet, QuietMode::ReadFence);
+        assert_eq!(t.raw().lane.quiet, QuietMode::ReadFence);
         let a = t
             .ctx_create(CtxThreading::Single, self_directory(&lb))
             .expect("A");
@@ -5547,7 +7148,7 @@ mod tests {
             .ctx_create(CtxThreading::Serialized, self_directory(&lb))
             .expect("B");
         assert_eq!(
-            a.lane.quiet,
+            a.raw().lane.quiet,
             QuietMode::ReadFence,
             "the mode is per endpoint, unchanged"
         );
@@ -5555,18 +7156,26 @@ mod tests {
         // Post on B: only B's peer is dirty.
         t.ctx_put_blocking(&b, 0, &[0xB; 8], SymAddr::heap(0))
             .expect("put on B");
-        assert_eq!(b.lane.dirty_list(), vec![0]);
-        assert_eq!(b.lane.dirty_bits(0), DIRTY_RMA);
-        assert!(a.lane.dirty_list().is_empty());
-        assert!(t.lane.dirty_list().is_empty());
+        assert_eq!(b.raw().lane.dirty_list(), vec![0]);
+        assert_eq!(b.raw().lane.dirty_bits(0), DIRTY_RMA);
+        assert!(a.raw().lane.dirty_list().is_empty());
+        assert!(t.raw().lane.dirty_list().is_empty());
 
         // Quiet A (A clean): no fence read anywhere; B still dirty.
-        let (a_before, b_before) = (a.lane.posted.get(), b.lane.posted.get());
+        let (a_before, b_before) = (a.raw().lane.posted.get(), b.raw().lane.posted.get());
         t.ctx_quiet(&a).expect("quiet A");
-        assert_eq!(a.lane.posted.get(), a_before, "A had nothing to fence");
-        assert_eq!(b.lane.posted.get(), b_before, "quiet A posted nothing on B");
-        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
-        assert_eq!(b.lane.dirty_bits(0), DIRTY_RMA);
+        assert_eq!(
+            a.raw().lane.posted.get(),
+            a_before,
+            "A had nothing to fence"
+        );
+        assert_eq!(
+            b.raw().lane.posted.get(),
+            b_before,
+            "quiet A posted nothing on B"
+        );
+        assert_eq!(b.raw().lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert_eq!(b.raw().lane.dirty_bits(0), DIRTY_RMA);
 
         // Dirty A and the default too; quiet A fences A's peer only.
         t.ctx_amo_post(&a, 0, AmoPostOp::Add, AmoWidth::W64, 1, SymAddr::heap(64))
@@ -5574,44 +7183,52 @@ mod tests {
         t.put_blocking(&lb.peer, &[0xD; 8], SymAddr::heap(128))
             .expect("default put");
         let index = lb.peer.index as usize;
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA);
+        assert_eq!(t.raw().lane.dirty_bits(index), DIRTY_RMA);
         let (a_before, b_before, d_before) = (
-            a.lane.posted.get(),
-            b.lane.posted.get(),
-            t.lane.posted.get(),
+            a.raw().lane.posted.get(),
+            b.raw().lane.posted.get(),
+            t.raw().lane.posted.get(),
         );
         t.ctx_quiet(&a).expect("quiet A");
         assert_eq!(
-            a.lane.posted.get() - a_before,
+            a.raw().lane.posted.get() - a_before,
             1,
             "A's one atomic fence read"
         );
-        assert!(a.lane.dirty_list().is_empty());
-        assert_eq!(b.lane.posted.get(), b_before);
-        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert!(a.raw().lane.dirty_list().is_empty());
+        assert_eq!(b.raw().lane.posted.get(), b_before);
+        assert_eq!(b.raw().lane.dirty_list(), vec![0], "B's peer still dirty");
         assert_eq!(
-            t.lane.posted.get(),
+            t.raw().lane.posted.get(),
             d_before,
             "no fence on the default lane"
         );
-        assert_eq!(t.lane.dirty_bits(index), DIRTY_RMA, "default still dirty");
+        assert_eq!(
+            t.raw().lane.dirty_bits(index),
+            DIRTY_RMA,
+            "default still dirty"
+        );
 
         // The default quiet fences the default's peer only.
-        let b_before = b.lane.posted.get();
+        let b_before = b.raw().lane.posted.get();
         t.quiet(&[&lb.peer]).expect("default quiet");
         assert_eq!(
-            t.lane.posted.get() - d_before,
+            t.raw().lane.posted.get() - d_before,
             1,
             "the default's RMA fence read"
         );
-        assert!(t.lane.dirty_list().is_empty());
-        assert_eq!(b.lane.posted.get(), b_before);
-        assert_eq!(b.lane.dirty_list(), vec![0], "B's peer still dirty");
+        assert!(t.raw().lane.dirty_list().is_empty());
+        assert_eq!(b.raw().lane.posted.get(), b_before);
+        assert_eq!(b.raw().lane.dirty_list(), vec![0], "B's peer still dirty");
 
         // B's own fence (ctx_fence = completion) cleans B.
         t.ctx_fence(&b).expect("fence B");
-        assert_eq!(b.lane.posted.get() - b_before, 1, "B's RMA fence read");
-        assert!(b.lane.dirty_list().is_empty());
+        assert_eq!(
+            b.raw().lane.posted.get() - b_before,
+            1,
+            "B's RMA fence read"
+        );
+        assert!(b.raw().lane.dirty_list().is_empty());
         assert_eq!(heap_u64(&lb, 0), u64::from_ne_bytes([0xB; 8]));
         assert_eq!(heap_u64(&lb, 64), 1);
         t.ctx_destroy(a).expect("destroy A");
@@ -5641,7 +7258,7 @@ mod tests {
                 .ctx_put_blocking(&ctx, 0, &[1; 8], SymAddr::heap(0))
                 .expect_err(label);
             assert!(matches!(error, Error::Internal(_)), "{label}: {error:?}");
-            assert_eq!(ctx.lane.posted.get(), 0, "{label}: nothing posted");
+            assert_eq!(ctx.raw().lane.posted.get(), 0, "{label}: nothing posted");
             assert_eq!(ctx.connected_peers(), 0, "{label}: nothing cached");
             t.ctx_destroy(ctx).expect("destroy");
         }
@@ -5686,18 +7303,18 @@ mod tests {
             }
             .expect("A nbi put");
         }
-        assert_eq!(a.lane.posted.get(), 6, "A counts its own posts");
-        assert_eq!(b.lane.posted.get(), 0, "B does not see A's posts");
+        assert_eq!(a.raw().lane.posted.get(), 6, "A counts its own posts");
+        assert_eq!(b.raw().lane.posted.get(), 0, "B does not see A's posts");
         t.ctx_quiet(&b).expect("quiet B");
         t.quiet(&[&lb.peer]).expect("default quiet");
-        assert_eq!(b.lane.outstanding(), 0);
+        assert_eq!(b.raw().lane.outstanding(), 0);
         assert_eq!(
-            a.lane.posted.get(),
+            a.raw().lane.posted.get(),
             6,
             "other quiets do not touch A's ledger"
         );
         t.ctx_quiet(&a).expect("quiet A");
-        assert_eq!(a.lane.outstanding(), 0, "A's quiet drains A");
+        assert_eq!(a.raw().lane.outstanding(), 0, "A's quiet drains A");
         for (i, word) in words.iter().enumerate() {
             assert_eq!(heap_u64(&lb, i * 8), *word);
         }
@@ -5705,9 +7322,15 @@ mod tests {
         t.ctx_destroy(b).expect("destroy B");
 
         // Shareable lanes over the same generic code.
-        let rounds = t.ctx_rounds();
-        let (sa, sa_rx) = t.open_lane::<Shareable>(1).expect("shareable A");
-        let (sb, sb_rx) = t.open_lane::<Shareable>(1).expect("shareable B");
+        let rounds = t.raw().ctx_rounds();
+        let (sa, sa_rx) = t
+            .raw()
+            .open_lane::<Shareable>(&t.info, 1)
+            .expect("shareable A");
+        let (sb, sb_rx) = t
+            .raw()
+            .open_lane::<Shareable>(&t.info, 1)
+            .expect("shareable B");
         for (i, word) in words.iter().enumerate() {
             // SAFETY: as above.
             unsafe {
@@ -5753,8 +7376,11 @@ mod tests {
         )
         .expect("loopback");
         let t = &lb.transport;
-        let rounds = t.ctx_rounds();
-        let (lane, rx) = t.open_lane::<Shareable>(1).expect("shareable lane");
+        let rounds = t.raw().ctx_rounds();
+        let (lane, rx) = t
+            .raw()
+            .open_lane::<Shareable>(&t.info, 1)
+            .expect("shareable lane");
         let peer = FiPeerEndpoint {
             index: 0,
             ..lb.peer

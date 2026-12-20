@@ -10,9 +10,16 @@
 //! the transport's grant supports it: on UCX a Serialized (or Multi)
 //! worker, on libfabric a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE`
 //! domain. Otherwise it provides [`ThreadLevel::Funneled`] and init
-//! still succeeds. [`ThreadLevel::Multiple`] is not provided: a
-//! MULTIPLE request gets that same SERIALIZED-or-FUNNELED answer until
-//! slices 25/26. Each backend reduces its grant to a ceiling, and one
+//! still succeeds. [`ThreadLevel::Multiple`] is provided by
+//! `init_thread(MULTIPLE)` on UCX when UCX grants the default worker
+//! `ThreadMode::Multi` (a UCX built with `--enable-mt`; slice 25): the
+//! default context is then a ucx-rs `MultiWorker`, with no crate mutex;
+//! and on libfabric when the domain grant is `FI_THREAD_SAFE` (slice
+//! 26): the default context is then built on libfabric-rs's `SafeDomain`
+//! handles, with no crate mutex. Otherwise (a non-MT UCX, a libfabric
+//! grant that is not SAFE) a MULTIPLE request gets the
+//! SERIALIZED-or-FUNNELED answer. Each backend reduces its grant to a
+//! ceiling, and one
 //! function, [`ThreadLevel::granted`], turns request plus ceiling into
 //! the provided level for both. The worker mode and the threading hint
 //! are chosen in `src/transport/{ucx,libfabric}.rs`, not here. The
@@ -47,7 +54,11 @@ pub enum ThreadLevel {
     /// (UCX: a Serialized worker; libfabric: a `FI_THREAD_DOMAIN` or
     /// `FI_THREAD_SAFE` domain). Not by `shmem_init`.
     Serialized = 2,
-    /// Concurrent calls. Not provided (slices 25/26).
+    /// Concurrent calls. Provided by `init_thread(MULTIPLE)` when the
+    /// transport's grant implements it without a crate mutex (UCX: a
+    /// `ThreadMode::Multi` worker, slice 25; libfabric: a granted
+    /// `FI_THREAD_SAFE`, the `SafeDomain` stack, slice 26). Not by
+    /// `shmem_init`.
     Multiple = 3,
 }
 
@@ -88,16 +99,27 @@ impl ThreadLevel {
     /// [`Self::Funneled`].
     ///
     /// `SINGLE` and `FUNNELED` are provided as requested; the grant never
-    /// raises them (`shmem_init` stays FUNNELED, D1). `SERIALIZED` and
-    /// `MULTIPLE` provide `SERIALIZED` when `ceiling` reaches it, else
-    /// `FUNNELED`. Never `MULTIPLE`, whatever `ceiling` says (slices
-    /// 25/26). Init does not fail on a low ceiling.
+    /// raises them (`shmem_init` stays FUNNELED, D1). `SERIALIZED`
+    /// provides `SERIALIZED` when `ceiling` reaches it, else `FUNNELED`,
+    /// and is never raised to `MULTIPLE`. `MULTIPLE` is provided only on
+    /// a [`Self::Multiple`] ceiling, which a backend reports only for a
+    /// grant that implements MULTIPLE without a crate mutex (UCX: a
+    /// worker UCX granted `ThreadMode::Multi`, published as ucx-rs
+    /// `MultiWorker`, slice 25; libfabric: the `SafeDomain` stack on a
+    /// granted `FI_THREAD_SAFE`, slice 26). Below that, a `MULTIPLE`
+    /// request gets the `SERIALIZED`-or-`FUNNELED` answer. Init does not
+    /// fail on a low ceiling.
     pub(crate) const fn granted(self, ceiling: Self) -> Self {
         match self {
             Self::Single => Self::Single,
             Self::Funneled => Self::Funneled,
-            Self::Serialized | Self::Multiple => match ceiling {
+            Self::Serialized => match ceiling {
                 Self::Serialized | Self::Multiple => Self::Serialized,
+                Self::Single | Self::Funneled => Self::Funneled,
+            },
+            Self::Multiple => match ceiling {
+                Self::Multiple => Self::Multiple,
+                Self::Serialized => Self::Serialized,
                 Self::Single | Self::Funneled => Self::Funneled,
             },
         }
@@ -158,18 +180,22 @@ mod tests {
     }
 
     #[test]
-    fn granted_follows_the_ceiling_and_never_multiple() {
+    fn granted_follows_the_ceiling_and_multiple_needs_a_multiple_ceiling() {
         // The one decision both backends call. A mutant that returns the
         // request fails the FUNNELED-ceiling rows; one that raises
-        // FUNNELED on a SERIALIZED ceiling fails the D1 rows. The backend
+        // FUNNELED on a SERIALIZED ceiling fails the D1 rows; one that
+        // grants MULTIPLE on a SERIALIZED ceiling (a mutex is not
+        // MULTIPLE) fails the SERIALIZED-ceiling row. The backend
         // ceilings are `default_worker_is_stworker_and_serialized_follows_the_request`
+        // and `multiple_request_publishes_multiworker_when_ucx_grants_multi`
         // (UCX) and `thread_ceiling_is_serialized_for_domain_or_safe_only`
+        // plus `multiple_on_a_safe_grant_publishes_the_safe_domain_stack`
         // (libfabric).
         use ThreadLevel::{Funneled, Multiple, Serialized, Single};
         for ceiling in [Single, Funneled, Serialized, Multiple] {
             assert_eq!(Single.granted(ceiling), Single, "{ceiling:?}");
             assert_eq!(Funneled.granted(ceiling), Funneled, "{ceiling:?}");
-            assert_ne!(Multiple.granted(ceiling), Multiple, "{ceiling:?}");
+            assert_ne!(Serialized.granted(ceiling), Multiple, "{ceiling:?}");
         }
         for ceiling in [Single, Funneled] {
             assert_eq!(Serialized.granted(ceiling), Funneled, "{ceiling:?}");
@@ -177,8 +203,9 @@ mod tests {
         }
         for ceiling in [Serialized, Multiple] {
             assert_eq!(Serialized.granted(ceiling), Serialized, "{ceiling:?}");
-            assert_eq!(Multiple.granted(ceiling), Serialized, "{ceiling:?}");
         }
+        assert_eq!(Multiple.granted(Serialized), Serialized);
+        assert_eq!(Multiple.granted(Multiple), Multiple);
     }
 
     #[test]

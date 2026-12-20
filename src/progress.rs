@@ -21,8 +21,13 @@
 //!
 //! The two backends hand it different sources (#59 added libfabric):
 //!
-//! - **UCX**: a clone of the Serialized-mode `MtWorker`; a burst is
-//!   `ucp_worker_progress` until it reports no more work.
+//! - **UCX**: a clone of the default worker's cross-thread handle; a
+//!   burst is `ucp_worker_progress` until it reports no more work. At
+//!   SINGLE/FUNNELED/SERIALIZED that is the Serialized-mode `MtWorker`;
+//!   after `init_thread(MULTIPLE)` on a Multi grant it is ucx-rs
+//!   `MultiWorker` ([`UcxProgress`]). The thread never enters a
+//!   `ThreadMode::Single` worker: PRIVATE contexts' workers are progressed
+//!   only by their creator, inside its calls.
 //! - **libfabric**: libfabric-rs's `ProgressHandle` over the endpoint's
 //!   RX counter; a burst is one `fi_cntr_read`, which runs the provider's
 //!   progress engine for every endpoint bound to that counter. The handle
@@ -34,10 +39,13 @@
 //!
 //! ## Why it is not the default
 //!
-//! Under this feature the UCX worker runs in `ThreadMode::Serialized`
-//! behind ucx-rs's `MtWorker` mutex instead of the lock-free
-//! `ThreadMode::Single` `StWorker` handle: every RMA/AMO/quiet takes that
-//! mutex, and the progress thread contends for it every interval. The
+//! Under this feature the UCX worker at SINGLE/FUNNELED/SERIALIZED runs
+//! in `ThreadMode::Serialized` behind ucx-rs's `MtWorker` mutex instead
+//! of the lock-free `ThreadMode::Single` `StWorker` handle: every
+//! RMA/AMO/quiet takes that mutex, and the progress thread contends for
+//! it every interval. (At MULTIPLE the worker is `ThreadMode::Multi`
+//! with or without this feature; the thread then adds UCX's own lock
+//! contention, not a crate mutex.) The
 //! default build pays none of this. On libfabric the feature adds no crate
 //! lock (see *Soundness*), but the provider's own `FI_THREAD_SAFE` locks
 //! are then contended by the thread, and the thread costs CPU (about 1 %
@@ -52,14 +60,20 @@
 //!
 //! ## Soundness
 //!
-//! - **UCX**: the thread owns one clone of the transport's `MtWorker`
-//!   (ucx-rs's audited `Send + Sync` Serialized-mode handle) and touches
-//!   nothing else: not the endpoints, not the rkeys, not the crate's state.
-//!   Every ucp call the backend makes already runs inside the worker's
-//!   `with` closure, which under this feature holds the same mutex — so the
-//!   thread's `ucp_worker_progress` and the application thread's operations
-//!   are serialized, which is exactly what `ThreadMode::Serialized`
-//!   requires.
+//! - **UCX**: the thread owns one clone of the default worker's
+//!   cross-thread handle and touches nothing else: not the endpoints, not
+//!   the rkeys, not the crate's state, never a context's worker. On the
+//!   Serialized worker that is the transport's `MtWorker` (ucx-rs's
+//!   audited `Send + Sync` Serialized-mode handle): every ucp call the
+//!   backend makes already runs inside the worker's `with` closure, which
+//!   under this feature holds the same mutex — so the thread's
+//!   `ucp_worker_progress` and the application thread's operations are
+//!   serialized, which is exactly what `ThreadMode::Serialized` requires.
+//!   On the Multi worker (MULTIPLE) it is the `MultiWorker` (ucx-rs's
+//!   audited `Send + Sync` handle, constructed only on a checked MULTI
+//!   grant): concurrent `ucp_worker_progress` with the application
+//!   threads' calls is what that grant permits, and no crate lock is
+//!   involved.
 //! - **libfabric**: the thread owns a `ProgressHandle` (libfabric-rs's one
 //!   `Send` type, constructed only under a checked `FI_THREAD_SAFE` grant)
 //!   and touches nothing else. The application thread's posts and CQ reads
@@ -78,8 +92,9 @@
 //! `init_thread(SERIALIZED)` provides SERIALIZED on the same grant the
 //! feature already requires (UCX Serialized worker, libfabric
 //! `FI_THREAD_SAFE`), so another application thread may call while no
-//! other application thread is inside the library. The progress thread
-//! is not one of those callers.
+//! other application thread is inside the library; `init_thread(MULTIPLE)`
+//! provides MULTIPLE exactly when it does without the feature (UCX: a
+//! Multi grant). The progress thread is not one of those callers.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -122,6 +137,43 @@ impl ProgressSource for ucx_sys::worker::MtWorker {
     }
 }
 
+/// `init_thread(MULTIPLE)` on a Multi grant (slice 25): the thread drives
+/// the default worker through `MultiWorker::progress`, which takes no
+/// crate lock (UCX takes its own worker lock inside each call). The
+/// application threads' calls on the same worker are never blocked by
+/// this thread for longer than one UCX call.
+#[cfg(feature = "ucx")]
+impl ProgressSource for ucx_sys::worker::MultiWorker {
+    fn progress_burst(&self) {
+        while self.progress() {}
+    }
+}
+
+/// The UCX progress source the published default worker hands out: the
+/// Serialized worker's `MtWorker` clone (SINGLE, FUNNELED, SERIALIZED,
+/// and MULTIPLE without a Multi grant), or the `MultiWorker` clone
+/// (MULTIPLE on a Multi grant). Never a Single worker: a
+/// `progress-thread` init refuses to publish one, and PRIVATE context
+/// workers are never handed to this thread.
+#[cfg(feature = "ucx")]
+#[derive(Debug)]
+pub(crate) enum UcxProgress {
+    /// The Serialized default worker's mutex-guarded handle.
+    Serialized(ucx_sys::worker::MtWorker),
+    /// The Multi default worker (no crate mutex).
+    Multi(ucx_sys::worker::MultiWorker),
+}
+
+#[cfg(feature = "ucx")]
+impl ProgressSource for UcxProgress {
+    fn progress_burst(&self) {
+        match self {
+            Self::Serialized(worker) => worker.progress_burst(),
+            Self::Multi(worker) => worker.progress_burst(),
+        }
+    }
+}
+
 #[cfg(feature = "libfabric")]
 impl ProgressSource for libfabric_rs::ProgressHandle<'static> {
     fn progress_burst(&self) {
@@ -129,6 +181,16 @@ impl ProgressSource for libfabric_rs::ProgressHandle<'static> {
         // of every endpoint bound to the counter. The value is only
         // informational (libfabric-rs docs).
         let _ = self.progress();
+    }
+}
+
+/// The libfabric backend's source: the raw stack's `ProgressHandle`, or
+/// at MULTIPLE the `SafeDomain` stack's `Sync` RX counter. The same one
+/// `fi_cntr_read` per burst either way.
+#[cfg(feature = "libfabric")]
+impl ProgressSource for crate::transport::libfabric::FiProgress {
+    fn progress_burst(&self) {
+        self.progress();
     }
 }
 
