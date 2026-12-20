@@ -1516,8 +1516,10 @@ mod tests {
         ///   the level decision sees FID, the wrap is skipped, and
         ///   FUNNELED is provided.
         ///
-        /// Red on a mutant that ignores the grant and always wraps (the
-        /// sockets launch opens the SafeDomain stack, first assert).
+        /// Red on a mutant that ignores the fake grant (the FID launch then
+        /// opens the SafeDomain stack: the `uses_safe_domain` assert) and on
+        /// one that fails init when `SafeDomain::new` refuses (the sockets
+        /// launch: the `init_thread` expect).
         #[cfg(feature = "libfabric")]
         #[test]
         #[ignore = "requires a PMIx DVM and the env described in the doc comment"]
