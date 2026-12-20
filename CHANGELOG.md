@@ -45,6 +45,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **UCX `init_thread(MULTIPLE)` provides MULTIPLE (#150, slice 25 of
+  #126).** On a UCX that grants `ThreadMode::Multi` (a UCX built with
+  `--enable-mt`; Beast: `~/.local/ucx-mt`), `init_thread(MULTIPLE)`
+  publishes the default worker as ucx-rs `MultiWorker` and provides
+  MULTIPLE. That path takes no crate mutex: every wait on it (blocking
+  RMA/AMO, `quiet`, the nbi bound drain, the barrier's waits) is a
+  progress + poll loop on the calling thread, `fence` is
+  `MultiWorker::fence` (a flush; UCX's strong `ucp_worker_fence` waits
+  holding its worker lock), and the default context's released-nbi count
+  is the `Shareable` atomic. At MULTIPLE a shareable `shmem_ctx_create`
+  gets its own Multi worker with `Shareable` state; `SHMEM_CTX_PRIVATE`
+  stays a `ThreadMode::Single` `StWorker` on its creator thread and
+  `SHMEM_CTX_SERIALIZED` stays Serialized. Every context wait still runs a
+  round on the default worker, which at MULTIPLE takes no crate lock, and
+  the `progress-thread` thread calls `MultiWorker::progress` and never
+  enters a Single worker. A UCX built without `--enable-mt` grants Single
+  for a Multi request; init then creates a Serialized worker and provides
+  SERIALIZED, as before. `shmem_init` is unchanged (StWorker, FUNNELED):
+  the release `shmem_putmem`, `shmem_getmem`, `shmem_putmem_nbi`,
+  `shmem_getmem_nbi`, `shmem_quiet`, `shmem_fence` and the `long` AMOs
+  disassemble identically to main's, callees included; the wait/test
+  family's progress loop gained one predicted compare for the third
+  worker arm (no lock, no atomic). libfabric is unchanged (SERIALIZED for a
+  MULTIPLE request; #151). Evidence: unit tests (Multi handle published,
+  two threads on the Multi default and on a shareable context, a quiet
+  blocked on a silent tcp peer does not stop another thread, the progress
+  source is the `MultiWorker`), the DVM test
+  `dvm_ctx_multiple_private_contexts_run_concurrently` (two PRIVATE
+  contexts on two threads; B's put + quiet rounds complete inside A's
+  quiets) and `tests-c/init_multiple.c` with `dvm_smoke.sh` rows. The
+  `query_thread multiple` and `init_multiple` rows expect MULTIPLE exactly
+  when the loaded libucp's `ucx_info -b` says `ENABLE_MT 1`
+  (`OSH_EXPECT_MULTIPLE=0|1` overrides the probe).
 - **C API context RMA (#146, slice 19 of #126).** `libopenshmem` exports
   every v1.4 `shmem_ctx_*` routine of §shmem_put, §shmem_get,
   §shmem_put_nbi, §shmem_get_nbi, §shmem_iput, §shmem_iget, §shmem_p and
