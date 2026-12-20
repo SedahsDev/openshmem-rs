@@ -6791,6 +6791,54 @@ mod tests {
         );
     }
 
+    /// At MULTIPLE the progress thread enters only `Sync` handles: its
+    /// source is the `SafeDomain` stack's own default RX counter
+    /// (`SafeCntr`), not a raw `ProgressHandle`, and it lands a loopback
+    /// write while this thread makes no libfabric call.
+    #[cfg(feature = "progress-thread")]
+    #[test]
+    fn progress_thread_at_multiple_runs_on_the_safe_counter() {
+        let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
+        cfg.requested = crate::thread::ThreadLevel::Multiple;
+        let lb = loopback_with(cfg, 64 * 1024).expect("loopback");
+        if !on_rxm(&lb.transport) {
+            return;
+        }
+        assert!(lb.transport.uses_safe_domain());
+        assert!(
+            lb.transport.progress_handle().is_none(),
+            "no raw ProgressHandle"
+        );
+        let source = lb
+            .transport
+            .progress_source()
+            .expect("FI_THREAD_SAFE grant")
+            .expect("manual progress: the thread is needed");
+        assert!(matches!(source, FiProgress::Safe(_)), "the Sync SafeCntr");
+        let mut thread = crate::progress::ProgressThread::spawn(source, Duration::from_micros(100))
+            .expect("spawn");
+        let pattern = AUTO_SELF_TEST_PATTERN;
+        // SAFETY: `pattern` outlives the quiet below.
+        unsafe {
+            lb.transport.put_nbi(
+                &lb.peer,
+                std::ptr::from_ref(&pattern).cast(),
+                8,
+                SymAddr::heap(4096),
+            )
+        }
+        .expect("post");
+        let word = (lb.heap.local_base() as usize + 4096) as *const u64;
+        // SAFETY: inside the live heap.
+        let landed = unsafe { self_test_window(word) };
+        thread.stop();
+        lb.transport.quiet(&[&lb.peer]).expect("quiet");
+        assert!(
+            landed.is_some(),
+            "the progress thread did not land the write within {AUTO_SELF_TEST_BUDGET:?}"
+        );
+    }
+
     /// The loopback PE's own records, as `crate::init` hands contexts
     /// their peer directory (PE 0 = this process).
     fn self_directory(lb: &Loopback) -> Arc<[PeerRecord]> {
