@@ -28,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "harnesses pass the opt-out" rule; before, only `unit145` and
   `multiple145` did). The report lists the 1.4
   example run's `shmem_ctx` as `deferred` (it runs in M1/M3's `spec_ctx`).
+  The `ctx_rma` scope row clears `OPENSHMEM_RS_FI_PROGRESS` so C4's exported
+  `=auto` does not make that row refuse to pass. The run of record is
+  `docs/conformance/7c807172790133f9a3afc58792f2dfd554b65e64.md`.
 
 - **MULTIPLE claim rows M1 and M3 (#152, slice 27).**
   `tools/conformance_run.sh` records two MULTIPLE configurations, not gated

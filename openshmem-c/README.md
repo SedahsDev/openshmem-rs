@@ -1,4 +1,4 @@
-# openshmem-c — the OpenSHMEM 1.3 C API for openshmem-rs
+# openshmem-c — the OpenSHMEM 1.4 C API for openshmem-rs
 
 `libopenshmem.so` / `libopenshmem.a` + `shmem.h` / `shmemx.h` + `oshcc` /
 `oshrun`. The C library sits on top of the `openshmem` Rust crate in this
@@ -7,29 +7,32 @@ arguments and calls the crate, so the Rust and C surfaces share one
 implementation (the exceptions: the deprecated cache-management no-ops,
 and the C combine helper of the `long double` / complex reductions).
 
-**Conformance:** `libopenshmem` **conforms to OpenSHMEM 1.3 with respect to
-the C language** in four configurations, measured on one host: the default
-build with UCX's default transport selection (shared memory: `sysv`/`posix`
-+ `cma`; C1), the `progress-thread` build on UCX `UCX_TLS=tcp,self` (C2),
-the libfabric `progress-thread` build on libfabric 1.22.0
-`FI_PROVIDER='tcp;ofi_rxm'` (C3), and the libfabric default build on
-`tcp;ofi_rxm` with `OPENSHMEM_RS_FI_PROGRESS=auto` (C4). No Fortran or C++ bindings are provided. The specification's
-*Language Bindings and Conformance* section allows a C-only claim when it is
-documented. The claim, its conditions, the evidence run of record and the
-ignored or out-of-scope tests are in
+**Conformance:** `libopenshmem` **conforms to OpenSHMEM 1.4 with respect to
+the C language** (#149) in four configurations, measured on one host: the
+default build with UCX's default transport selection (shared memory:
+`sysv`/`posix` + `cma`; C1), the `progress-thread` build on UCX
+`UCX_TLS=tcp,self` (C2), the libfabric `progress-thread` build on libfabric
+1.22.0 `FI_PROVIDER='tcp;ofi_rxm'` (C3), and the libfabric default build on
+`tcp;ofi_rxm` with `OPENSHMEM_RS_FI_PROGRESS=auto` (C4). In those four,
+`shmem_init` provides `SHMEM_THREAD_FUNNELED`. `SHMEM_THREAD_MULTIPLE` is
+provided on request (`shmem_init_thread`) and measured in two more
+configurations: M1 (the C2 library on an `--enable-mt` UCX, `UCX_TLS=tcp,self`)
+and M3 (the C3 library). No Fortran or C++ bindings are provided. The
+specification's *Language Bindings and Conformance* section allows a C-only
+claim when it is documented. The claim, its conditions, the evidence run of
+record and the ignored or out-of-scope tests are in
 [`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md). The default build on a
 transport without offload (UCX `tcp`, or libfabric `tcp;ofi_rxm` with its
-default manual progress) is **not** conformant: see the
-progress caveat below. Every v1.3 routine is exported (the symbol audit's
-v1.3 baseline is 226/226) and every `spec/expected-fail-*.txt` list is
-empty. `spec/expected-missing.txt` lists only symbols of the v1.4
-inventory that are not exported yet; no v1.3 routine may appear on it.
-`shmem.h` already declares the whole 1.4 surface (#128): a 1.4 routine that
-is not exported yet is a link error, and the version macros stay 1 / 3.
+default manual progress) is **not** conformant: see the progress caveat
+below. Every v1.4 routine is exported (the symbol audit reads
+`901/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226`), and
+`spec/expected-missing.txt` holds no symbol. `SHMEM_MAJOR_VERSION` /
+`SHMEM_MINOR_VERSION` are 1 / 4, and `shmem_info_get_version` returns them.
 
 ## Conformance and progress (read this)
 
-OpenSHMEM 1.3 §Execution Model, *Progress of OpenSHMEM Operations*, has
+OpenSHMEM §Execution Model, *Progress of OpenSHMEM Operations* (the same
+requirement in 1.3 and 1.4), has
 one requirement this library meets only under certain conditions. A PE
 that is **computing and makes no OpenSHMEM calls** must still let its peers
 complete puts, gets, and AMOs that target it.
@@ -41,7 +44,7 @@ complete puts, gets, and AMOs that target it.
   UCX rc/dc (InfiniBand/RoCE) and libfabric CXI (Slingshot) and verbs are
   expected to satisfy it too, but they are **not** part of the claim. See
   [`docs/CONFORMANCE.md`](../docs/CONFORMANCE.md#configurations).
-- **Transports without offload are NOT 1.3-conformant in the default
+- **Transports without offload are NOT conformant in the default
   build.** Examples are UCX `tcp` (RMA emulated over active messages) and
   libfabric `tcp;ofi_rxm` (manual progress). On these, a target makes
   progress only while it is inside a library call. Every blocking routine
@@ -171,15 +174,16 @@ prototypes. The generated header contains:
   the routine is declared first and is reachable after
   `#undef shmem_wait_until`.
 
-`SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION` stay 1 / 3: they name the
-version the library claims (`docs/CONFORMANCE.md`), and the 1.4 claim
-(#149) is the commit that moves them.
+`SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION` are 1 / 4 since the 1.4
+claim (#149): they name the version the library claims
+(`docs/CONFORMANCE.md`), and `shmem_info_get_version` returns the same pair
+(a unit test in `src/lib.rs` checks both). The `_SHMEM_MAJOR_VERSION` /
+`_SHMEM_MINOR_VERSION` spellings are plain aliases of them.
 
 CI runs `gen_header.py --check`, so a hand edit of the header fails the
-build. The header declares the **whole** 1.4 surface. A routine that is not
-implemented yet (`spec/expected-missing.txt`, including every context RMA
-and AMO routine) causes a link error, never a silent stub. That includes a
-context-arity generic call.
+build. The header declares the **whole** 1.4 surface, and the library
+exports all of it (`tools/symbol_audit.py`); a routine on
+`spec/expected-missing.txt` would be a link error, never a silent stub.
 
 `<mpp/shmem.h>` and `<mpp/shmemx.h>` (the deprecated but still required
 `mpp` header directory) only include `shmem.h` / `shmemx.h`. There is no
@@ -283,7 +287,7 @@ into a copy of the headers and asserts that the check fails.
 
 ```sh
 python3 openshmem-c/tools/symbol_audit.py target/release/libopenshmem.so
-# 531/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226
+# 901/901 implemented (v1.4), handles 1/1, v1.3 baseline 226/226
 ```
 
 The audit compares the library's exports with the v1.4 inventory and fails
@@ -521,14 +525,13 @@ on any of these:
   is `FI_THREAD_SAFE` (`tcp;ofi_rxm`; the `SafeDomain` stack, #151), and
   the `SERIALIZED`-or-`FUNNELED` answer on any other grant (a non-MT UCX,
   a libfabric grant that is not SAFE; see `docs/CONFORMANCE.md`,
-  **Threading**). This is behaviour, not a claim: the 1.3 claim does not
-  cover the thread API (slice 22). The MULTIPLE tests are
-  `tools/conformance_run.sh`'s M1 and M3 rows (#152, recorded, not gated;
-  see "Conformance evidence run" below).
-- **Communication contexts** (1.4, #145). `shmem_ctx_create`,
-  `shmem_ctx_destroy`, `shmem_ctx_quiet`, `shmem_ctx_fence` and
-  `SHMEM_CTX_DEFAULT` are exported; the context RMA and AMO routines are
-  not yet. A failed create returns nonzero, writes nothing to `*ctx`, and
+  **Threading**). The 1.4 claim measures MULTIPLE in
+  `tools/conformance_run.sh`'s gated M1 and M3 rows (#152, #149; see
+  "Conformance evidence run" below).
+- **Communication contexts** (1.4, #145-#147). `shmem_ctx_create`,
+  `shmem_ctx_destroy`, `shmem_ctx_quiet`, `shmem_ctx_fence`,
+  `SHMEM_CTX_DEFAULT`, the context RMA routines (#146) and the context AMOs
+  (#147) are exported. A failed create returns nonzero, writes nothing to `*ctx`, and
   leaves the library usable: unknown option bits, all 255 non-default
   slots in use, a worker (UCX) or endpoint (libfabric) the transport
   cannot create, a call before init, or a NULL `ctx`. Destroy quiets the
@@ -696,13 +699,13 @@ put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then
 `unset OSHMEM_LIBDIR` again.
 
 `SPEC_VERSION=1.4` runs the v1.4 programs (30 C files, tag `v1.4` /
-`bc79f9a`, `tools/spec_examples14.tsv`) instead of replacing this 1.3 run.
-The 1.3 claim was measured on the 1.3 programs, so that suite stays the
-default until the 1.4 claim. Today 29 of the 30 pass at np 2 3, 1 is deferred and
-none is expected-fail; `shmem_ctx` is deferred: it asks for
-`SHMEM_THREAD_MULTIPLE` and is not built by the default FUNNELED run.
-`THREAD_LEVEL=MULTIPLE` builds it, with `-fopenmp` (#152), and
-`tools/conformance_run.sh`'s M1 and M3 rows run it there.
+`bc79f9a`, `tools/spec_examples14.tsv`). The default stays the 1.3 set;
+the 1.4 claim's `tools/conformance_run.sh` runs both in every matrix
+configuration (suites `spec_examples` and `spec_examples14`). In a FUNNELED
+run 29 of the 30 pass at np 2 3 4 and none is expected-fail; `shmem_ctx` is
+deferred: it asks for `SHMEM_THREAD_MULTIPLE` and is not built by the
+default FUNNELED run. `THREAD_LEVEL=MULTIPLE` builds it, with `-fopenmp`
+(#152), and `tools/conformance_run.sh`'s M1 and M3 rows run it there.
 
 The 1.4 expected-fail list (`spec/expected-fail-examples14.txt`) is
 generated by `tools/spec_examples14_xfail.py`, and the harness runs its
@@ -786,11 +789,18 @@ Tag v1.4.0 and later target 1.4.
   1.3.x release has that directory. SOS created it in 2019 from its 1.4
   context tests and its `shmemx` team and multi-element wait/test tests,
   and v1.4.5 is the first release that ships it. `tools/sos_spec_example.tsv`
-  lists its 16 files. Each was read in full, and none uses only the 1.3
-  API, so every row is out of scope and nothing is built (the run reports
-  `0/0 pass, ... 16 out of scope`). Its expected-fail list is
-  `spec/expected-fail-sos-spec-example.txt` (empty). The 1.3
-  specification's own examples are the `spec_examples.sh` suite.
+  lists its 16 files. Each was read in full. One is in scope for the 1.4
+  claim: `shmem_ctx_pipelined_reduce.c`, which calls `shmem_init` (#149).
+  `shmem_ctx.c` needs MULTIPLE and runs in `SOS_SUITE=multiple145`; the
+  rest use `shmemx` teams or pointwise waits (1.5) or are not tests. Its
+  expected-fail list is `spec/expected-fail-sos-spec-example.txt` (empty).
+  The specification's own examples are the `spec_examples.sh` suite.
+- **`SOS_SUITE=unit145`** runs SOS v1.4.5 `test/unit` (the same tarball):
+  the in-scope class of `spec/sos145-scope.txt` (82 programs), with
+  `spec/expected-fail-sos145.txt` (empty). **`SOS_SUITE=multiple145`** runs
+  the `needs-multiple` class (8 programs) and is meaningful only where
+  `init_thread(MULTIPLE)` provides MULTIPLE (M1/M3). Every suite compiles
+  with `-DSHMEM_NO_DEPRECATION_WARNINGS`.
 - **Negative checks.** `tools/sos_tests_negative.sh` runs `sos_tests.sh`
   on broken copies of its inputs, for both suites. It asserts the refusal
   (exit 2) for an unknown suite, a tampered archive, a table that is
@@ -807,14 +817,15 @@ export LD_LIBRARY_PATH=$HOME/projects/prrte/scratch/install/lib:$HOME/.local/ucx
 export OSHRUN_LAUNCHER=$HOME/projects/prrte/scratch/install/bin/prterun
 export FI_PREFIX=$HOME/opt/libfabric       # the libfabric configurations
 export MT_UCX_PREFIX=$HOME/.local/ucx-mt  # M1: an --enable-mt UCX (the default)
-openshmem-c/tools/conformance_run.sh      # NPS="2 3 4" CONFIGS="C1 C2 N1 C3 C4 N2 SOS145 M1 M3"
+openshmem-c/tools/conformance_run.sh      # NPS="2 3 4" CONFIGS="C1 C2 N1 C3 C4 N2 M1 M3"
 ```
 
-`tools/conformance_run.sh` (#58) builds the library four times (default,
-`progress-thread`, libfabric, libfabric + `progress-thread`) and runs the
-existing tools unchanged. The symbol audit, `spec_examples.sh`,
-`sos_tests.sh` (both suites) and `dvm_smoke.sh` run at np 2, 3 and 4 in each
-of these configurations:
+`tools/conformance_run.sh` (#58; the 1.4 matrix since #149) builds the
+library four times (default, `progress-thread`, libfabric, libfabric +
+`progress-thread`) and runs the existing tools unchanged. The symbol audit,
+`spec_examples.sh` (the 1.3 set, and `SPEC_VERSION=1.4`), `sos_tests.sh`
+(`unit`, `unit145` and `spec-example`) and `dvm_smoke.sh` run at np 2, 3 and
+4 in each of these configurations:
 
 | id | build | transport | role |
 |---|---|---|---|
@@ -824,8 +835,8 @@ of these configurations:
 | C3 | libfabric + `progress-thread` | `FI_PROVIDER='tcp;ofi_rxm'` | claim, gated |
 | C4 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'`, `OPENSHMEM_RS_FI_PROGRESS=auto` | claim, gated |
 | N2 | libfabric | `FI_PROVIDER='tcp;ofi_rxm'`, manual progress (env unset) | documented non-conformant: recorded, not gated |
-| M1 | `progress-thread` (the C2 library) | `UCX_TLS=tcp,self`, an `--enable-mt` libucp first on `LD_LIBRARY_PATH` (`MT_UCX_PREFIX`, default `~/.local/ucx-mt`), `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` | MULTIPLE: recorded, not gated until slice 22 |
-| M3 | libfabric + `progress-thread` (the C3 library) | `FI_PROVIDER='tcp;ofi_rxm'` (an `FI_THREAD_SAFE` grant), `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` | MULTIPLE: recorded, not gated until slice 22 |
+| M1 | `progress-thread` (the C2 library) | `UCX_TLS=tcp,self`, an `--enable-mt` libucp first on `LD_LIBRARY_PATH` (`MT_UCX_PREFIX`, default `~/.local/ucx-mt`), `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` | MULTIPLE claim, gated |
+| M3 | libfabric + `progress-thread` (the C3 library) | `FI_PROVIDER='tcp;ofi_rxm'` (an `FI_THREAD_SAFE` grant), `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` | MULTIPLE claim, gated |
 
 The M1 and M3 rows (#152) are the exception: instead of those suites they run `thread_level`
 (`tests-c/query_thread.c`: `shmem_init` on that same library still provides
@@ -838,7 +849,7 @@ THREAD_LEVEL=MULTIPLE ONLY=shmem_ctx tools/spec_examples.sh`, built with
 `spec-example/shmem_ctx.c`) with their own expected-fail list. On a host whose
 transport does not grant MULTIPLE, `thread_level` is `NOTRUN` with the
 provided level and the other two are `NOTRUN` too; none of that counts as a
-pass. OpenMP is a test dependency only. C1 and C3 also record a
+pass, and since #149 it fails the run. OpenMP is a test dependency only. C1 and C3 also record a
 `serialized` suite (`init_thread(SERIALIZED)` + `shmem_query_thread`), not
 gated.
 
@@ -871,6 +882,9 @@ HEAD commit, and the worktree must be clean outside `docs/conformance/`
 (`ALLOW_DIRTY=1` runs anyway and labels the results `<sha>-dirty`). The
 TSV has one row per suite, per test verdict and per launch. The markdown
 (`tools/conformance_report.py`) has the suite matrix, every test that did
-not pass with its failing launches, and a per-test pass list. The script
-exits 0 only when every H, P, C1, C2, C3 and C4 row is OK. Full logs stay in
+not pass with its failing launches, and a per-test pass list (a test
+DEFERred for its thread level is listed as `deferred`). The script
+exits 0 only when every H, P, C1, C2, C3, C4, M1 and M3 row is OK (the
+C1/C3 `serialized` suites excepted); a run on a narrower `CONFIGS` or `NPS`
+says so in its last line. Full logs stay in
 `OUT` (default `${TMPDIR:-/tmp}/oshmem-conformance/<sha>`).

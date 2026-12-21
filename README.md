@@ -2,10 +2,11 @@
 
 An OpenSHMEM-style PGAS library for Rust, built on the SedahsDev `pmix-rs`,
 `ucx-rs`, `libfabric-rs`, and optional `ucc-rs` bindings, plus an OpenSHMEM
-1.3 C library (`openshmem-c`, see below).
+1.4 C library (`openshmem-c`, see below).
 
-The Rust API is OpenSHMEM-*style*: one job-wide team and no communication
-contexts. `init` provides FUNNELED. `init_thread(SERIALIZED)` provides
+The Rust API is OpenSHMEM-*style*: one job-wide team, with communication
+contexts (`ctx::ctx_create`, the `rma::ctx_*` routines). `init` provides
+FUNNELED. `init_thread(SERIALIZED)` provides
 SERIALIZED when the transport's grant supports it (UCX: a Serialized worker;
 libfabric: a `FI_THREAD_DOMAIN` or `FI_THREAD_SAFE` domain) and FUNNELED
 otherwise. `init_thread(MULTIPLE)` provides MULTIPLE on UCX when UCX grants
@@ -16,9 +17,9 @@ libfabric when the domain grant is `FI_THREAD_SAFE` (`tcp;ofi_rxm`; the
 non-MT UCX, any other libfabric grant; see the threading bullet in
 `docs/CONFORMANCE.md`). `query_thread` reports the level provided. It makes no
 claim of conformance to any OpenSHMEM version. The conformance claim belongs
-to the C library, and it is for OpenSHMEM **1.3**. Teams, contexts, and the
-other 1.4+ features are not provided (see
-[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md#not-part-of-a-13-claim)).
+to the C library, and it is for OpenSHMEM **1.4**. Teams and the other 1.5+
+features are not provided (see
+[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md#not-part-of-the-14-claim)).
 
 ## The compile-time transport option: UCX or libfabric
 
@@ -44,23 +45,28 @@ The libfabric backend serves the private-heap mode
 `collectives` feature are UCX-only and refuse under `libfabric` with clear
 errors.
 
-## C API (OpenSHMEM 1.3)
+## C API (OpenSHMEM 1.4)
 
 The `openshmem-c` workspace member builds `libopenshmem.{so,a}` with a
 spec-generated `shmem.h`, plus the `oshcc` and `oshrun` wrappers.
-**`libopenshmem` conforms to OpenSHMEM 1.3 with respect to the C language**
-(no Fortran) in four configurations, measured on one host: the default
+**`libopenshmem` conforms to OpenSHMEM 1.4 with respect to the C language**
+(no Fortran, no C++) in four configurations, measured on one host: the default
 build with UCX's default transport selection (shared memory, C1), the
 `progress-thread` build on UCX `UCX_TLS=tcp,self` (C2), the libfabric
 `progress-thread` build on libfabric 1.22.0 `FI_PROVIDER='tcp;ofi_rxm'`
 (C3), and the libfabric default build on `tcp;ofi_rxm` with
-`OPENSHMEM_RS_FI_PROGRESS=auto` (C4). The claim,
+`OPENSHMEM_RS_FI_PROGRESS=auto` (C4). `shmem_init` provides
+`SHMEM_THREAD_FUNNELED`, `shmem_init_thread(SHMEM_THREAD_SERIALIZED)`
+provides SERIALIZED, and `shmem_init_thread(SHMEM_THREAD_MULTIPLE)` provides
+MULTIPLE where the transport grants it, measured as M1 (the C2 library on
+an `--enable-mt` UCX) and M3 (the C3 library). The version macros and
+`shmem_info_get_version` say 1.4. The claim,
 its conditions and the evidence run are in
 [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md). Usage is described in
 [`openshmem-c/README.md`](openshmem-c/README.md).
 
 **Progress.** Without hardware one-sided offload (e.g. UCX `tcp`, libfabric
-`tcp;ofi_rxm`), the default build does **not** conform to OpenSHMEM 1.3
+`tcp;ofi_rxm`), the default build does **not** conform to OpenSHMEM
 §Progress: a PE that computes without calling the library does not serve
 its peers. The opt-in `progress-thread` feature adds a per-PE progress
 thread that fixes this, at the cost of a worker mutex per operation on UCX
