@@ -306,6 +306,9 @@ def main():
         w("### %s" % SUITES.get(s, s))
         w("")
         if not names:
+            if all(data[c][s]["result"] == "NOTRUN" for c in cs):
+                w("Not run: %s" % "; ".join("%s %s" % (c, data[c][s]["summary"]) for c in cs))
+                continue
             w("No in-scope tests: %s" % "; ".join("%s %s" % (c, data[c][s]["summary"]) for c in cs))
             continue
         w("| test | " + " | ".join(cs) + " |")
