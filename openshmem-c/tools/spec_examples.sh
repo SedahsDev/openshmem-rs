@@ -54,7 +54,15 @@
 #      reads the `cflags` array below, so its objects are built the same
 #      way. That is the compile stage;
 #      then link with `oshcc -lm` (link stage; a routine libopenshmem does
-#      not export yet fails here);
+#      not export yet fails here). An example whose source holds an
+#      `#pragma omp` line (1.4: shmem_ctx.c only, which also requests
+#      MULTIPLE and is DEFERred below THREAD_LEVEL=MULTIPLE) is compiled
+#      and linked with -fopenmp as well (#152). oshcc must define _OPENMP
+#      under -fopenmp (exit 2 otherwise) and the linked binary must load
+#      libgomp (a link-stage failure otherwise): without OpenMP the pragma
+#      is ignored and the program runs on one thread, which would pass
+#      vacuously. OpenMP is a test dependency only; libopenshmem never
+#      links it;
 #   2. run it through oshrun at every requested np its rule admits (others
 #      are SKIPped), each launch in a fresh empty directory, under
 #      timeout(1). A run PASSes when the job status equals the table's rc
@@ -309,20 +317,42 @@ for i in "${!names[@]}"; do
         continue
     fi
     clog=$out/log/$name.compile.log llog=$out/log/$name.link.log
-    if ! LC_ALL=C "$here/bin/oshcc" "${cflags[@]}" -c -o "$out/obj/$name.o" "$src" > "$clog" 2>&1; then
+    # OpenMP examples (see step 1 above): -fopenmp at compile and link.
+    ompflags=()
+    if grep -q '^[[:space:]]*#[[:space:]]*pragma[[:space:]]\+omp' "$src"; then
+        if [ -z "${omp_checked:-}" ]; then
+            omp_macros=$(LC_ALL=C "$here/bin/oshcc" -fopenmp -dM -E -x c /dev/null 2>/dev/null)
+            if ! grep -q '^#define _OPENMP ' <<< "$omp_macros"; then
+                echo "FAIL: oshcc -fopenmp does not define _OPENMP; $name would run single-threaded"
+                exit 2
+            fi
+            omp_checked=1
+        fi
+        ompflags=(-fopenmp)
+    fi
+    if ! LC_ALL=C "$here/bin/oshcc" "${cflags[@]}" "${ompflags[@]}" -c -o "$out/obj/$name.o" "$src" > "$clog" 2>&1; then
         outcome[$name]=fail stage[$name]=compile
         missed[$name]=$(compile_names "$clog")
         detail[$name]=$(grep -m1 -E "error:" "$clog" | sed 's/^[^:]*:[0-9]*:[0-9]*: //')
         printf '%-6s %-27s %s (%s)\n' CCFAIL "$name" "compile: missing ${missed[$name]:--}: ${detail[$name]}" "$clog"
         continue
     fi
-    if ! LC_ALL=C "$here/bin/oshcc" -O2 -o "$bin" "$out/obj/$name.o" -lm > "$llog" 2>&1; then
+    if ! LC_ALL=C "$here/bin/oshcc" -O2 "${ompflags[@]}" -o "$bin" "$out/obj/$name.o" -lm > "$llog" 2>&1; then
         outcome[$name]=fail stage[$name]=link
         missed[$name]=$(grep -o "undefined reference to \`[^']*'" "$llog" |
             sed "s/undefined reference to \`//; s/'\$//" | LC_ALL=C sort -u | paste -sd, -)
         detail[$name]="undefined ${missed[$name]:-?}"
         printf '%-6s %-27s %s (%s)\n' LDFAIL "$name" "link: ${detail[$name]}" "$llog"
         continue
+    fi
+    if [ ${#ompflags[@]} -gt 0 ]; then
+        deps=$(ldd "$bin" 2>&1)
+        if ! grep -q libgomp <<< "$deps"; then
+            outcome[$name]=fail stage[$name]=link missed[$name]=-
+            detail[$name]="built with -fopenmp but does not load libgomp"
+            printf '%-6s %-27s %s (%s)\n' LDFAIL "$name" "link: ${detail[$name]}" "$llog"
+            continue
+        fi
     fi
     if [ "$linked_reported" -eq 0 ]; then
         # Which libopenshmem the binaries run against (RUNPATH + resolution).

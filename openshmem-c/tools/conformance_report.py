@@ -41,22 +41,37 @@ CONFIGS = {
            "recorded, not gated (§Execution Model, progress without offload)"),
     "SOS145": ("recorded", "default", "UCX, UCX_TLS unset (sysv/posix + cma on one host)", False,
                "SOS v1.4.5 in-scope unit tests; recorded, not gated until slice 22"),
+    "M1": ("MULTIPLE (recorded)", "progress-thread (the C2 library)",
+           "UCX, UCX_TLS=tcp,self, an --enable-mt libucp (MT_UCX_PREFIX), shmem_init_thread(SHMEM_THREAD_MULTIPLE)",
+           False, "recorded, not gated until slice 22"),
+    "M3": ("MULTIPLE (recorded)", "libfabric + progress-thread (the C3 library)",
+           "libfabric, FI_PROVIDER='tcp;ofi_rxm' (FI_THREAD_SAFE grant: SafeDomain), "
+           "shmem_init_thread(SHMEM_THREAD_MULTIPLE)", False, "recorded, not gated until slice 22"),
 }
 SUITES = {
     "sos_negative": "SOS harness negative checks",
     "progress_matrix": "passive progress (tests-c/passive_progress.c, tools/progress_matrix.sh)",
     "init_mode": "libfabric init mode (examples/hello.c with SMA_DEBUG=1)",
+    "thread_level": "thread level (tests-c/query_thread.c init + multiple, SMA_DEBUG=1)",
     "symbols": "symbol audit (tools/symbol_audit.py)",
     "spec_examples": "OpenSHMEM 1.3 specification example_code (74902a8, tools/spec_examples.sh)",
+    "spec_ctx": "OpenSHMEM 1.4 example_code/shmem_ctx.c (bc79f9a, SPEC_VERSION=1.4 THREAD_LEVEL=MULTIPLE "
+                "tools/spec_examples.sh, OpenMP)",
     "sos_unit": "SOS v1.3.5 test/unit (tools/sos_tests.sh)",
     "sos_spec_example": "SOS v1.4.5 test/spec-example (SOS_SUITE=spec-example tools/sos_tests.sh)",
     "sos_unit145": "SOS v1.4.5 test/unit in-scope (SOS_SUITE=unit145 tools/sos_tests.sh)",
+    "sos_multiple145": "SOS v1.4.5 needs-multiple (SOS_SUITE=multiple145 tools/sos_tests.sh)",
     "smoke": "openshmem-c/examples (tools/dvm_smoke.sh)",
+    "serialized": "SERIALIZED smoke (tests-c/query_thread.c serialized, SMA_DEBUG=1; recorded, not gated)",
 }
-ORDER = ["sos_negative", "progress_matrix", "init_mode", "symbols", "spec_examples", "sos_unit",
-         "sos_spec_example", "sos_unit145", "smoke"]
+ORDER = ["sos_negative", "progress_matrix", "init_mode", "thread_level", "symbols", "spec_examples",
+         "spec_ctx", "sos_unit", "sos_spec_example", "sos_unit145", "sos_multiple145", "smoke", "serialized"]
+# Suites whose tools print per-launch PASS/FAIL lines and no verdict list.
+RUN_ONLY = ("smoke", "progress_matrix", "init_mode", "thread_level", "serialized")
+# Suites whose tools print the expected-fail harness verdict list.
+VERDICT_SUITES = ("spec_examples", "spec_ctx", "sos_unit", "sos_spec_example", "sos_unit145", "sos_multiple145")
 
-RUN_RE = re.compile(r"^(PASS|FAIL|SKIP)\s+np(\d+)\s+(\S+)\s*(.*)$")
+RUN_RE = re.compile(r"^(PASS|FAIL|SKIP|NOTRUN)\s+np(\d+)\s+(\S+)\s*(.*)$")
 VERDICT_RE = re.compile(r"^(pass|xfail|STALE|FAIL|ignored|skip|NOTE)\s+(\S+)\s*(.*)$")
 BUILD_RE = re.compile(r"^(CCFAIL|LDFAIL)\s+(\S+)\s+(.*)$")
 SMOKE_BUILD_RE = re.compile(r"^BUILD FAIL (\S+)")
@@ -125,7 +140,7 @@ def parse_suite(suite, log, out):
             t = test(m.group(1))
             t["verdict"], t["detail"] = "FAIL", "build failed"
             continue
-        if suite in ("spec_examples", "sos_unit", "sos_spec_example", "sos_unit145"):
+        if suite in VERDICT_SUITES:
             m = VERDICT_RE.match(line)
             if m:
                 t = test(m.group(2))
@@ -138,12 +153,15 @@ def parse_suite(suite, log, out):
         t = tests.get("symbol_audit")
         if t:
             t["verdict"] = "FAIL" if "FAIL:" in t["detail"] else "pass"
-    if suite in ("smoke", "progress_matrix", "init_mode"):
+    if suite in RUN_ONLY:
         for t in tests.values():
             if t["verdict"] is None:
-                bad = [np for np, res, _ in t["runs"] if res != "PASS"]
-                t["verdict"] = "FAIL" if bad else "pass"
-                t["detail"] = ("fails at " + " ".join(bad)) if bad else ""
+                bad = [np for np, res, _ in t["runs"] if res not in ("PASS", "NOTRUN")]
+                notrun = [np for np, res, _ in t["runs"] if res == "NOTRUN"]
+                # NOTRUN (the transport did not grant the level) is never a pass.
+                t["verdict"] = "FAIL" if bad else ("notrun" if notrun else "pass")
+                t["detail"] = ("fails at " + " ".join(bad)) if bad else (
+                    ("not run at " + " ".join(notrun)) if notrun else "")
     return tests
 
 
@@ -177,7 +195,7 @@ def main():
         # and the tool's final "<tool>: OK" (the result column has it).
         summary = re.sub(r"\s*\([^)]*\)", "", clean(summary, out))
         summary = re.sub(r"\s*(spec_examples|sos_tests): (OK|FAIL)", "", summary).strip()
-        if suite in ("smoke", "sos_negative", "progress_matrix", "init_mode") and tests:
+        if suite in RUN_ONLY + ("sos_negative",) and tests:
             # These tools print no count line: count their per-test verdicts.
             npass = sum(1 for t in tests.values() if t["verdict"] == "pass")
             summary = "%d/%d %s" % (npass, len(tests), "checks hold" if suite == "sos_negative" else "pass")
@@ -220,8 +238,8 @@ def main():
     w("")
     w("| | |")
     w("|---|---|")
-    for k in (["commit", "date", "host", "nps", "launcher", "cc", "rustc", "fi_info",
-               "lib_default", "lib_progress-thread", "lib_libfabric", "lib_libfabric-progress-thread"]
+    for k in (["commit", "date", "host", "nps", "launcher", "cc", "rustc", "fi_info", "omp_num_threads",
+               "lib_default", "lib_progress-thread", "lib_libfabric", "lib_libfabric-progress-thread", "ucx_M1"]
               + ["init_mode_" + c for c in CONFIGS]):
         if k in meta:
             w("| %s | `%s` |" % (k, clean(meta[k], out).replace("|", "\\|")))
@@ -288,6 +306,9 @@ def main():
         w("### %s" % SUITES.get(s, s))
         w("")
         if not names:
+            if all(data[c][s]["result"] == "NOTRUN" for c in cs):
+                w("Not run: %s" % "; ".join("%s %s" % (c, data[c][s]["summary"]) for c in cs))
+                continue
             w("No in-scope tests: %s" % "; ".join("%s %s" % (c, data[c][s]["summary"]) for c in cs))
             continue
         w("| test | " + " | ".join(cs) + " |")
