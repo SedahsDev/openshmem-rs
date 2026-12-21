@@ -16,13 +16,14 @@ No Fortran or C++ bindings are provided, so this is a C-language claim only.
 OpenSHMEM 1.4 §Language Bindings and Conformance
 (`content/language_bindings_and_conformance.tex` at `bc79f9a`) permits exactly
 this. The quote is that file's text with the specification's macros expanded
-to their short forms (`\Cstd` is C, not "ISO C"; `\Fortran[90]` is Fortran 90;
+to their short forms (`\Cstd` expands to "ISO C", so the sentence reads
+"ISO C and Fortran 90"; `\Fortran[90]` is Fortran 90;
 `\shmemprefix` is `SHMEM_`; `\shmemprefixC` is `_SHMEM_`; `\ac{API}` /
-`\acp{API}` are API / APIs):
+`\acp{API}` are API / APIs; the `Section~\ref{...}` is left unexpanded):
 
-> OpenSHMEM provides C and Fortran 90 language bindings. As of OpenSHMEM
+> OpenSHMEM provides ISO C and Fortran 90 language bindings. As of OpenSHMEM
 > 1.4, the Fortran API is deprecated. For rationale and considerations of
-> future Fortran use of OpenSHMEM, see Section `subsec:deprecate-fortran`.
+> future Fortran use of OpenSHMEM, see Section \ref{subsec:deprecate-fortran}.
 >
 > Any implementation that provides both C and Fortran bindings can claim
 > conformance to the specification. Alternatively, an implementation may
