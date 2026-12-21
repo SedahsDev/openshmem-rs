@@ -11,6 +11,9 @@
 #   noreason   out-of-scope row without a reason         -> exit 2
 #   badstage   expected-fail entry with an unknown stage -> exit 2
 #   unknown    expected-fail entry naming no in-scope test -> exit 1
+# for SOS_SUITE=multiple145 (#152), before anything is built:
+#   multiple145-noomp      a cc whose -fopenmp does not define _OPENMP -> exit 2
+#   multiple145-badstage   expected-fail entry with an unknown stage    -> exit 2
 # and, for the unit suite only (they launch `hello` through oshrun, so they
 # need the launcher environment and a built libopenshmem):
 #   stale      expected-fail entry for a test that passes -> exit 1, STALE
@@ -48,6 +51,27 @@ expect() {
 }
 
 expect suite-unknown 2 "SOS_SUITE='bogus'" SOS_SUITE=bogus
+
+# multiple145 (#152): two refusals that stop the run before anything is built
+# or launched. A compiler whose -fopenmp does not define _OPENMP (here a cc
+# wrapper that drops the flag) would build shmem_ctx single-threaded: exit 2.
+# An expected-fail entry with an unknown stage: exit 2, as for the other
+# suites (the list is the suite's own, spec/expected-fail-sos-multiple145.txt).
+mkdir -p "$out/multiple145"
+cat > "$out/multiple145/cc-noomp" << 'EOF'
+#!/bin/sh
+# Test-only cc wrapper: drop -fopenmp, keep every other argument.
+for a in "$@"; do
+    shift
+    [ "$a" = -fopenmp ] || set -- "$@" "$a"
+done
+exec cc "$@"
+EOF
+chmod +x "$out/multiple145/cc-noomp"
+expect multiple145-noomp 2 "does not define _OPENMP" SOS_SUITE=multiple145 OSHCC_CC="$out/multiple145/cc-noomp"
+echo "web bogus reason" > "$out/multiple145/badstage.txt"
+expect multiple145-badstage 2 "entry 'web' has stage 'bogus'" SOS_SUITE=multiple145 \
+    EXPECTED_FAIL="$out/multiple145/badstage.txt"
 
 for suite in unit spec-example; do
     if [ "$suite" = unit ]; then
