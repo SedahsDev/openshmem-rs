@@ -698,8 +698,8 @@ put the libfabric lib dir on `LD_LIBRARY_PATH`, as in the DVM smoke. Then
 `SPEC_VERSION=1.4` runs the v1.4 programs (30 C files, tag `v1.4` /
 `bc79f9a`, `tools/spec_examples14.tsv`) instead of replacing this 1.3 run.
 The 1.3 claim was measured on the 1.3 programs, so that suite stays the
-default until the 1.4 claim. Today 29 of the 30 pass at np 2 3 and none is
-expected-fail; `shmem_ctx` is deferred: it asks for
+default until the 1.4 claim. Today 29 of the 30 pass at np 2 3, 1 is deferred and
+none is expected-fail; `shmem_ctx` is deferred: it asks for
 `SHMEM_THREAD_MULTIPLE` and is not built by the default FUNNELED run.
 `THREAD_LEVEL=MULTIPLE` builds it, with `-fopenmp` (#152), and
 `tools/conformance_run.sh`'s M1 and M3 rows run it there.
