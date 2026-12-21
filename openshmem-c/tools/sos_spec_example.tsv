@@ -12,15 +12,23 @@
 #
 # Every file was read in full (inspection notes: the #58 part-1 PR body); the
 # git blob id of each extracted file also matched the GitHub contents API at
-# the tag. None uses only the OpenSHMEM 1.3 API, so every row is out of scope
-# (§Language Bindings and Conformance; OpenSHMEM 1.4+ features and shmemx
-# extensions are not part of a 1.3 claim): verified, never built or run. The
-# 1.3 specification's own example programs run in tools/spec_examples.sh.
+# the tag. One program is in scope for the OpenSHMEM 1.4 C-language claim
+# (#149): shmem_ctx_pipelined_reduce.c, which calls shmem_init (FUNNELED),
+# so it runs in every FUNNELED configuration. It returns its error count
+# (rc 0 when correct, but a count that is a multiple of 256 would read 0) and
+# prints "<pe>: out_buf[<i>] = <v>, expected <e>" per bad element, so its
+# fail_re is that line. Its classification matches spec/sos145-scope.txt
+# (in-scope). Every other row is out of scope (§Language Bindings and
+# Conformance; shmemx extensions and later versions are not part of a 1.4
+# claim): verified, never built or run. shmem_ctx.c needs
+# SHMEM_THREAD_MULTIPLE and runs in SOS_SUITE=multiple145 (the M rows of
+# conformance_run.sh). The specification's own example programs run in
+# tools/spec_examples.sh.
 #
-# file                              sha256                                                            scope reason
+# file                              sha256                                                            scope reason (out) | nps tmo rc fail_re (in)
 Makefile.am                         8251c87094d4479a4edc536338ee48ae45b19692a0724c02bff2b15fd493145b  out  SOS automake build script: inspected (check_PROGRAMS, HAVE_OPENMP, SHMEMX_TESTS), never run
-shmem_ctx.c                         605ca051ca55a7558ce64c2668860d963600fe23569e0381869df991976cc662  out  shmem_init_thread(SHMEM_THREAD_MULTIPLE) + shmem_ctx_create/destroy + shmem_ctx_long_atomic_fetch_inc under OpenMP (thread levels, contexts and the atomic_* names are OpenSHMEM 1.4)
-shmem_ctx_pipelined_reduce.c        cddff8d53994064b9bf4ff21fff1dc6fe80d8a1e44dc52e4997eb340c966da40  out  shmem_ctx_create + shmem_ctx_int_put_nbi + shmem_ctx_quiet + shmem_sync_all (contexts and shmem_sync_all are OpenSHMEM 1.4)
+shmem_ctx.c                         605ca051ca55a7558ce64c2668860d963600fe23569e0381869df991976cc662  out  shmem_init_thread(SHMEM_THREAD_MULTIPLE) + PRIVATE contexts under OpenMP: needs MULTIPLE, so it runs in SOS_SUITE=multiple145 (conformance_run.sh M1/M3), not in this FUNNELED suite
+shmem_ctx_pipelined_reduce.c        cddff8d53994064b9bf4ff21fff1dc6fe80d8a1e44dc52e4997eb340c966da40  1+   60   0  out_buf.*expected
 shmemx_team_alltoall.c              e1ef11ae636f44136fbbbe7666e98a146c7cecc9008a55c59c54662369d6a08a  out  shmemx.h teams: shmemx_team_sync + shmemx_int64_alltoall on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)
 shmemx_team_alltoalls.c             a8cec900ca875760975e3a41c2e9d850230f532e5a76e28dc8a853d00d586076  out  shmemx.h teams: shmemx_team_sync + shmemx_int64_alltoalls on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)
 shmemx_team_broadcast.c             ac76b656454311ec5e4651706cc3a125b130d434dec8ff860a88f17ecbfe4270  out  shmemx.h teams: shmemx_long_broadcast on SHMEMX_TEAM_WORLD (teams are OpenSHMEM 1.5)

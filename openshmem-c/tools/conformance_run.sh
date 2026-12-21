@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# conformance_run.sh — the OpenSHMEM 1.3 C-language conformance evidence
-# matrix (#58) in one command, with its results written under
-# docs/conformance/ named by the commit they were produced from.
+# conformance_run.sh — the OpenSHMEM 1.4 C-language conformance evidence
+# matrix (#58 for 1.3, #149 for 1.4) in one command, with its results written
+# under docs/conformance/ named by the commit they were produced from.
 #
 # Usage: openshmem-c/tools/conformance_run.sh       (exit 0 = every gated row OK)
 #
-# Configurations (Phase 6 decision on the claim; see the issue):
+# Configurations (the Phase 6 claim configurations C1-C4, N1, N2, plus the
+# MULTIPLE configurations M1 and M3 of slice 27, gated since the 1.4 claim):
 #   C1  claim     default build, UCX default transport selection (UCX_TLS
 #                 unset: sysv/posix + cma between the PEs of one host)
 #   C2  claim     `progress-thread` build, UCX_TLS=tcp,self
@@ -25,11 +26,7 @@
 #                 progress (OPENSHMEM_RS_FI_PROGRESS unset): documented as NOT
 #                 conformant for the same §Progress reason as N1 (#59
 #                 decision). Recorded, never gated.
-#   SOS145 recorded default build, UCX_TLS unset: SOS v1.4.5 test/unit
-#                 in-scope class only (SOS_SUITE=unit145). Recorded, never
-#                 gated, so the matrix can show the number without failing
-#                 the 1.3 claim. Slice 22 adds the gated row.
-#   M1  recorded  the C2 library (`progress-thread` build), UCX_TLS=tcp,self,
+#   M1  claim     the C2 library (`progress-thread` build), UCX_TLS=tcp,self,
 #                 run against an --enable-mt UCX: LD_LIBRARY_PATH starts with
 #                 $MT_UCX_PREFIX/lib (default ~/.local/ucx-mt), and the
 #                 library must resolve libucp there (BUILD FAIL otherwise; its
@@ -38,19 +35,19 @@
 #                 shmem_init_thread(SHMEM_THREAD_MULTIPLE) (#152, slice 27).
 #                 The progress thread stays on: on tcp a PE whose every user
 #                 thread is inside a PRIVATE-context fetch does not progress
-#                 incoming AMOs otherwise. Recorded, not gated: slice 22
-#                 gates M1 and M3.
-#   M3  recorded  the C3 library (libfabric `progress-thread` build),
+#                 incoming AMOs otherwise. Gated (#149).
+#   M3  claim     the C3 library (libfabric `progress-thread` build),
 #                 FI_PROVIDER='tcp;ofi_rxm' (an FI_THREAD_SAFE grant: the
 #                 SafeDomain stack), OPENSHMEM_RS_FI_PROGRESS /
 #                 OPENSHMEM_RS_PROGRESS_THREAD unset; the same programs.
-#                 Recorded, not gated.
+#                 Gated (#149).
 #   M1 and M3 use the same libopenshmem as C2 and C3 (decision D5: MULTIPLE
 #   is a different init, not a different binary), so their thread_level
 #   suite also checks that shmem_init on that library still provides
 #   FUNNELED. A configuration whose transport does not grant MULTIPLE on
 #   this host records thread_level as NOTRUN with the provided level, and
-#   its other suites as NOTRUN; a NOTRUN row is never a pass.
+#   its other suites as NOTRUN; a NOTRUN row is never a pass, so a gated M
+#   row that could not run fails the run.
 #   OMP_NUM_THREADS is the caller's (unset: libgomp's default, one thread
 #   per online cpu); the metadata records it.
 # Suites per M1/M3 configuration:
@@ -75,10 +72,20 @@
 #                     names it (decision D5: the same binary as the
 #                     FUNNELED claim).
 # Suites per C1/C2/N1/C3/C4/N2 configuration, each one an existing tool run
-# unchanged:
+# unchanged (the specification and SOS programs here request at most FUNNELED,
+# except a MULTIPLE program, which is DEFERred or out of the suite; the smoke
+# also runs its own thread-level probes):
 #   symbols           tools/symbol_audit.py <that build's libopenshmem.so>
-#   spec_examples     tools/spec_examples.sh $NPS
+#                     (the v1.4 inventory, 901 routines, plus the v1.3
+#                     baseline of 226)
+#   spec_examples     tools/spec_examples.sh $NPS        (1.3 example_code,
+#                     still a subset of the 1.4 surface, decision D6)
+#   spec_examples14   SPEC_VERSION=1.4 tools/spec_examples.sh $NPS (1.4
+#                     example_code; shmem_ctx.c requests MULTIPLE and is
+#                     DEFERred here: it runs in M1/M3's spec_ctx)
 #   sos_unit          tools/sos_tests.sh $NPS                    (SOS v1.3.5 test/unit)
+#   sos_unit145       SOS_SUITE=unit145 tools/sos_tests.sh $NPS  (SOS v1.4.5 test/unit,
+#                     the in-scope class of spec/sos145-scope.txt)
 #   sos_spec_example  SOS_SUITE=spec-example tools/sos_tests.sh $NPS (SOS v1.4.5)
 #   smoke             tools/dvm_smoke.sh $NPS
 # The libfabric configurations (C3 C4 N2) first run one more suite,
@@ -142,10 +149,13 @@
 # $TMPDIR/oshmem-conformance/<label>), not in the results.
 #
 # Environment: OSHRUN_LAUNCHER, LD_LIBRARY_PATH (PRRTE lib dir FIRST),
+# SPEC_DIR (a specification checkout holding v1.3 74902a8 and v1.4 bc79f9a,
+# default ~/projects/openshmem-spec; tools/spec_examples.sh),
 # PKG_CONFIG_PATH for UCX, FI_PREFIX (default ~/opt/libfabric; its lib dir is
 # prepended to LD_LIBRARY_PATH for the libfabric builds and rows), NPS
 # (default "2 3 4", every configuration), CONFIGS (default
-# "C1 C2 N1 C3 C4 N2 SOS145 M1 M3"), SUITE_TIMEOUT (seconds per suite run, default 5400; a
+# "C1 C2 N1 C3 C4 N2 M1 M3"; the metadata records the list, and a run on a
+# narrower list says so in its last line), SUITE_TIMEOUT (seconds per suite run, default 5400; a
 # suite that hits it is recorded as TIMEOUT), OUT, RESULTS_DIR, ALLOW_DIRTY,
 # MT_UCX_PREFIX (M1's --enable-mt UCX, default ~/.local/ucx-mt),
 # OMP_NUM_THREADS (M1/M3's OpenMP programs; unset = libgomp's default).
@@ -154,14 +164,18 @@
 # OPENSHMEM_RS_FI_PROGRESS / OPENSHMEM_RS_FI_QUIET /
 # OPENSHMEM_RS_PROGRESS_THREAD (unset unless the configuration names it).
 #
-# Gated rows: H, P, C1, C2, C3, C4 (N1, N2, SOS145, M1 and M3 are recorded
-# only, and so is the serialized suite of C1 and C3).
+# Gated rows: H, P, C1, C2, C3, C4, M1, M3 (N1 and N2 are recorded only, and
+# so is the serialized suite of C1 and C3).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$here/.." && pwd)
 read -r -a nps <<< "${NPS:-2 3 4}"
-read -r -a configs <<< "${CONFIGS:-C1 C2 N1 C3 C4 N2 SOS145 M1 M3}"
+all_configs="C1 C2 N1 C3 C4 N2 M1 M3"
+read -r -a configs <<< "${CONFIGS:-$all_configs}"
+for c in "${configs[@]}"; do
+    [[ " $all_configs " == *" $c "* ]] || { echo "FAIL: unknown configuration '$c' in CONFIGS (want some of: $all_configs)"; exit 2; }
+done
 suite_timeout=${SUITE_TIMEOUT:-5400}
 fi_prefix=${FI_PREFIX:-$HOME/opt/libfabric}
 mt_ucx=${MT_UCX_PREFIX:-$HOME/.local/ucx-mt}
@@ -200,6 +214,7 @@ echo "conformance run $label -> $out (results: $results)"
     echo "date	$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "host	$(uname -n) $(uname -m) Linux $(uname -r), $(nproc) cpus"
     echo "nps	${nps[*]}"
+    echo "configs	${configs[*]}"
     echo "launcher	${OSHRUN_LAUNCHER:-prterun} ($("${OSHRUN_LAUNCHER:-prterun}" --version 2>&1 | grep -m1 .))"
     echo "cc	$(${CC:-cc} --version 2>&1 | head -1)"
     echo "rustc	$(rustc --version 2>&1)"
@@ -299,7 +314,9 @@ matrix_suites() { # <config> <libdir> <ld path>
     local cfg=$1 lib=$2 ldp=$3
     suite "$cfg" symbols "$lib" "$ldp" python3 "$here/tools/symbol_audit.py" "$lib/libopenshmem.so"
     suite "$cfg" spec_examples "$lib" "$ldp" "$here/tools/spec_examples.sh" "${nps[@]}"
+    suite "$cfg" spec_examples14 "$lib" "$ldp" env SPEC_VERSION=1.4 "$here/tools/spec_examples.sh" "${nps[@]}"
     suite "$cfg" sos_unit "$lib" "$ldp" env SOS_SUITE=unit "$here/tools/sos_tests.sh" "${nps[@]}"
+    suite "$cfg" sos_unit145 "$lib" "$ldp" env SOS_SUITE=unit145 "$here/tools/sos_tests.sh" "${nps[@]}"
     suite "$cfg" sos_spec_example "$lib" "$ldp" env SOS_SUITE=spec-example "$here/tools/sos_tests.sh" "${nps[@]}"
     suite "$cfg" smoke "$lib" "$ldp" "$here/tools/dvm_smoke.sh" "${nps[@]}"
 }
@@ -454,7 +471,7 @@ declare -A libdir_of
 
 want() { [[ " ${configs[*]} " == *" $1 "* ]]; }
 
-if want C1 || want N1 || want SOS145; then
+if want C1 || want N1; then
     if build default "$base_target" && identity default "$libdir/libopenshmem.so" "$ucx_ldp"; then
         libdir_of[default]=$libdir
     fi
@@ -532,12 +549,6 @@ for cfg in "${configs[@]}"; do
              else
                  lf_config N2 "$lib" manual
              fi) ;;
-        SOS145)
-            lib=${libdir_of[default]:-}
-            [ -n "$lib" ] || { row SOS145 build BUILDFAIL "$out/build-default.log" - - - "default build failed"; continue; }
-            echo "== SOS145 default build, SOS_SUITE=unit145 (recorded, not gated)"
-            (unset UCX_TLS FI_PROVIDER OPENSHMEM_RS_FI_PROGRESS OPENSHMEM_RS_FI_QUIET OPENSHMEM_RS_PROGRESS_THREAD
-             suite SOS145 sos_unit145 "$lib" "$ucx_ldp" env SOS_SUITE=unit145 "$here/tools/sos_tests.sh" "${nps[@]}") ;;
         M1)
             lib=${libdir_of[progress-thread]:-}
             [ -n "$lib" ] || { row M1 build BUILDFAIL "$out/build-progress-thread.log" - - - "progress-thread build failed"; continue; }
@@ -554,14 +565,14 @@ for cfg in "${configs[@]}"; do
             mtv=$(LD_LIBRARY_PATH=$mt_ucx/lib "$mt_ucx/bin/ucx_info" -v 2>&1)
             mtb=$(LD_LIBRARY_PATH=$mt_ucx/lib "$mt_ucx/bin/ucx_info" -b 2>&1)
             echo "ucx_M1	$ucp; $(grep -m1 'Library version' <<< "$mtv" | sed 's/^# //'); $(grep -m1 'define ENABLE_MT ' <<< "$mtb" | tr -s ' ' | sed 's/^#define //'); configured with $(grep -m1 'Configured with' <<< "$mtv" | sed 's/^# Configured with: //')" >> "$out/meta.tsv"
-            echo "== M1 progress-thread build (the C2 library), UCX_TLS=tcp,self, libucp $ucp, init_thread(MULTIPLE) (recorded, not gated)"
+            echo "== M1 progress-thread build (the C2 library), UCX_TLS=tcp,self, libucp $ucp, init_thread(MULTIPLE)"
             (export UCX_TLS=tcp,self
              unset FI_PROVIDER OPENSHMEM_RS_PROGRESS_THREAD
              m_config M1 "$lib" "$m1_ldp") ;;
         M3)
             lib=${libdir_of[libfabric-progress-thread]:-}
             [ -n "$lib" ] || { row M3 build BUILDFAIL "$out/build-libfabric-progress-thread.log" - - - "libfabric progress-thread build failed"; continue; }
-            echo "== M3 libfabric progress-thread build (the C3 library), FI_PROVIDER='tcp;ofi_rxm', init_thread(MULTIPLE) (recorded, not gated)"
+            echo "== M3 libfabric progress-thread build (the C3 library), FI_PROVIDER='tcp;ofi_rxm', init_thread(MULTIPLE)"
             (export FI_PROVIDER='tcp;ofi_rxm'
              unset UCX_TLS OPENSHMEM_RS_FI_PROGRESS OPENSHMEM_RS_FI_QUIET OPENSHMEM_RS_PROGRESS_THREAD
              m_config M3 "$lib" "$lf_ldp") ;;
@@ -572,13 +583,17 @@ done
 # ------------------------------------------------------------ the report
 python3 "$here/tools/conformance_report.py" "$out" "$results" || { echo "FAIL: report generation"; exit 2; }
 
-# Gated rows: H, P, C1, C2, C3, C4 (N1, N2, SOS145, M1 and M3 are recorded
-# only, and so is the serialized suite of C1 and C3).
+# Gated rows: H, P, C1, C2, C3, C4, M1, M3 (N1 and N2 are recorded only, and
+# so is the serialized suite of C1 and C3). A NOTRUN, BUILDFAIL, TIMEOUT or
+# LINKAGE row of a gated configuration fails the run like a FAIL.
 fail=0
 while IFS=$'\t' read -r cfg name result _; do
-    case $cfg in N1|N2|SOS145|M1|M3) continue ;; esac
+    case $cfg in N1|N2) continue ;; esac
     [ "$name" = serialized ] && continue
     [ "$result" = OK ] || { fail=1; echo "gated row not OK: $cfg $name $result"; }
 done < "$matrix"
-[ "$fail" -eq 0 ] && echo "conformance_run: OK ($label)" || echo "conformance_run: FAIL ($label)"
+scope=""
+[ "${configs[*]}" = "$all_configs" ] || scope="; partial run, CONFIGS=${configs[*]}: not every claim configuration ran"
+[ "${nps[*]}" = "2 3 4" ] || scope="$scope; partial run, NPS=${nps[*]}"
+[ "$fail" -eq 0 ] && echo "conformance_run: OK ($label$scope)" || echo "conformance_run: FAIL ($label$scope)"
 exit "$fail"

@@ -151,7 +151,7 @@ info_rows() {
             rc=$? ok=1
             [ "$rc" -eq 0 ] || ok=0
             local rank0 others=0
-            rank0=$(count "^openshmem-rs [0-9]+\.[0-9]+\.[0-9]+ \(OpenSHMEM 1\.3, [a-z]+ transport\)$" "$row_dir/rank0.out")
+            rank0=$(count "^openshmem-rs [0-9]+\.[0-9]+\.[0-9]+ \(OpenSHMEM 1\.4, [a-z]+ transport\)$" "$row_dir/rank0.out")
             for ((r = 1; r < np; r++)); do
                 others=$((others + $(count "openshmem-rs [0-9]" "$row_dir/rank$r.out")))
             done

@@ -1,4 +1,5 @@
-/* hello.c - lifecycle + query routines (OpenSHMEM 1.3). */
+/* hello.c - lifecycle + query routines (OpenSHMEM 1.4; the query results
+ * must equal the header's SHMEM_MAJOR_VERSION / SHMEM_MINOR_VERSION). */
 #include <shmem.h>
 #include <stdio.h>
 #include <string.h>

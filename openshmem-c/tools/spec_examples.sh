@@ -6,9 +6,10 @@
 # Usage: openshmem-c/tools/spec_examples.sh [np ...]     (default: 2 3 4)
 #        SPEC_VERSION=1.4 openshmem-c/tools/spec_examples.sh [np ...]
 #
-# SPEC_VERSION picks the example set. The default stays 1.3, the set the
-# 1.3 claim in docs/CONFORMANCE.md was measured on, until the 1.4 claim
-# (slice 22) supersedes it:
+# SPEC_VERSION picks the example set. The default is 1.3. The 1.4 claim in
+# docs/CONFORMANCE.md (#149) runs both sets: tools/conformance_run.sh runs
+# the 1.3 set (still a subset of the 1.4 surface, decision D6) and the 1.4
+# set in every matrix configuration:
 #
 #   version  commit   C files  table                      lists (spec/)
 #   1.3      74902a8  26       tools/spec_examples.tsv    expected-fail-examples.txt

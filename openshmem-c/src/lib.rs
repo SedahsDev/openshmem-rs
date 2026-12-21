@@ -1,8 +1,8 @@
-//! # openshmem-c — the OpenSHMEM 1.3 C API over openshmem-rs
+//! # openshmem-c — the OpenSHMEM 1.4 C API over openshmem-rs
 //!
 //! This crate builds `libopenshmem.so` / `libopenshmem.a`: `extern "C"`
 //! entry points with the exact names and signatures `include/shmem.h`
-//! declares (generated from the v1.3 specification's own synopses, see
+//! declares (generated from the v1.4 specification's own synopses, see
 //! `tools/gen_header.py`). Every routine with communication semantics is a
 //! thin translation onto the `openshmem` core crate — C pointers and ints
 //! in, core calls out — so those semantics live in ONE place (the Rust
@@ -17,9 +17,10 @@
 //!
 //! C language only (the specification's Language Bindings and Conformance
 //! section allows a C-only claim when documented); no Fortran bindings.
-//! The header declares the whole 1.4 surface (#128; the version macros
-//! and the claim stay 1.3); `tools/symbol_audit.py`
-//! reports which routines this library exports so far (tracking issue #51).
+//! The header declares the whole 1.4 surface (#128), and the version
+//! macros and `shmem_info_get_version` say 1.4 (the 1.4 claim, #149;
+//! `docs/CONFORMANCE.md`); `tools/symbol_audit.py` checks that this
+//! library exports every routine the header declares.
 //!
 //! ## Error model
 //!
@@ -73,9 +74,11 @@ mod wait;
 
 /// `SHMEM_VENDOR_STRING` (NUL-terminated), kept identical to the header's.
 const VENDOR_STRING: &[u8] = b"openshmem-rs\0";
-/// `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION`.
+/// `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION`: the version the library
+/// claims conformance to (1.4 since #149), kept identical to the header's
+/// (`version_tests` checks both).
 const SPEC_MAJOR: c_int = 1;
-const SPEC_MINOR: c_int = 3;
+const SPEC_MINOR: c_int = 4;
 
 /// Set before any job-terminating exit so the implicit-finalize `atexit`
 /// handler does not run a COLLECTIVE finalize on a dying job (it would wait
@@ -527,4 +530,57 @@ pub extern "C" fn shmem_quiet() {
 #[unsafe(no_mangle)]
 pub extern "C" fn shmem_barrier_all() {
     check("shmem_barrier_all", shmem::barrier::barrier_all());
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// The value of `#define <name> <value>` in the generated header.
+    fn header_define(header: &str, name: &str) -> Option<String> {
+        header.lines().find_map(|l| {
+            let rest = l.strip_prefix("#define ")?.strip_prefix(name)?;
+            let value = rest.strip_prefix(' ')?;
+            Some(value.trim().to_owned())
+        })
+    }
+
+    /// 1.4 §shmem_info_get_version: the routine returns the version the
+    /// library conforms to, and it must equal `SHMEM_MAJOR_VERSION` /
+    /// `SHMEM_MINOR_VERSION` in `shmem.h` (#149, the 1.4 claim).
+    #[test]
+    fn info_get_version_is_1_4_and_matches_the_header() {
+        let (mut major, mut minor): (c_int, c_int) = (-1, -1);
+        // SAFETY: both pointers are valid for one int write.
+        unsafe { shmem_info_get_version(&mut major, &mut minor) };
+        assert_eq!((major, minor), (1, 4), "shmem_info_get_version");
+
+        let header = include_str!("../include/shmem.h");
+        assert_eq!(
+            header_define(header, "SHMEM_MAJOR_VERSION").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            header_define(header, "SHMEM_MINOR_VERSION").as_deref(),
+            Some("4")
+        );
+        // The deprecated spellings are aliases of the same macros.
+        assert_eq!(
+            header_define(header, "_SHMEM_MAJOR_VERSION").as_deref(),
+            Some("SHMEM_MAJOR_VERSION")
+        );
+        assert_eq!(
+            header_define(header, "_SHMEM_MINOR_VERSION").as_deref(),
+            Some("SHMEM_MINOR_VERSION")
+        );
+    }
+
+    /// NULL arguments are tolerated (nothing is written).
+    #[test]
+    fn info_get_version_tolerates_null() {
+        let mut minor: c_int = -1;
+        // SAFETY: NULL is allowed by the contract; `minor` is valid.
+        unsafe { shmem_info_get_version(std::ptr::null_mut(), &mut minor) };
+        assert_eq!(minor, SPEC_MINOR);
+    }
 }

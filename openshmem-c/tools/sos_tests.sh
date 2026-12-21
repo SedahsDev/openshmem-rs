@@ -20,8 +20,10 @@
 #                 tests and its shmemx team and wait/test tests, and v1.4.5
 #                 is the first release that ships it. Table
 #                 tools/sos_spec_example.tsv, list
-#                 spec/expected-fail-sos-spec-example.txt. (The 1.3
-#                 specification's own examples run in tools/spec_examples.sh.)
+#                 spec/expected-fail-sos-spec-example.txt. One program is
+#                 in scope (shmem_ctx_pipelined_reduce.c, FUNNELED; the 1.4
+#                 claim, #149). (The specification's own examples run in
+#                 tools/spec_examples.sh.)
 #   unit145       test/unit/ of that same v1.4.5 tarball (the pin in the
 #                 spec-example arm is the only copy; repeating it keeps the
 #                 set at one pair). The file list is spec/sos145-scope.txt,
@@ -71,7 +73,8 @@
 #
 # Per in-scope test (the suite's table gives its PE-count rule, timeout,
 # expected job status and failure pattern):
-#   1. compile with `oshcc -O2 -c` in the compiler's default C dialect (which
+#   1. compile with `oshcc -O2 -DSHMEM_NO_DEPRECATION_WARNINGS -c` (every
+#      suite: the opt-out of decision D3) in the compiler's default C dialect (which
 #      must be C11 or later, or the c11_test_* programs compile to no-ops and
 #      would pass vacuously: exit 2), no -Werror — the compile stage; then link
 #      with `oshcc -lm` (link stage; a routine libopenshmem does not export yet
@@ -487,20 +490,22 @@ for i in "${!names[@]}"; do
         continue
     fi
     clog=$out/log/$name.compile.log llog=$out/log/$name.link.log
-    # unit and spec-example stay `oshcc -O2 -c`. unit145 adds the D3 opt-out,
-    # and builds query_thread as SOS's query_thread_funneled target.
-    # multiple145 adds the opt-out, -pthread, SOS's test/include and, for a
+    # Every suite compiles with the D3 opt-out, -DSHMEM_NO_DEPRECATION_WARNINGS
+    # (the phase-7 ground rule: harnesses pass it; it only drops the
+    # deprecation attribute, so the unit and spec-example programs compile to
+    # the same code). unit145 also builds query_thread as SOS's
+    # query_thread_funneled target.
+    # multiple145 adds -pthread, SOS's test/include and, for a
     # source with an OpenMP pragma, -fopenmp; extra_src names the other
     # sources a program links (mt_lock_test: mt_lock.c).
-    cflags=(-O2)
+    cflags=(-O2 -DSHMEM_NO_DEPRECATION_WARNINGS)
     ldflags=(-lm)
     if [ "$suite" = unit145 ]; then
-        cflags+=(-DSHMEM_NO_DEPRECATION_WARNINGS)
         [ "$name" = query_thread ] && cflags+=(-DENABLE_THREADS)
     fi
     omp=0
     if [ "$suite" = multiple145 ]; then
-        cflags+=(-DSHMEM_NO_DEPRECATION_WARNINGS -pthread "${inc_flags[@]}")
+        cflags+=(-pthread "${inc_flags[@]}")
         ldflags+=(-pthread)
         if grep -q '^[[:space:]]*#[[:space:]]*pragma[[:space:]]\+omp' "$src"; then
             omp=1 cflags+=(-fopenmp) ldflags+=(-fopenmp)

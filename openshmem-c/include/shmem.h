@@ -57,7 +57,7 @@
 
 /* Library constants (library_constants.tex). */
 #define SHMEM_MAJOR_VERSION 1
-#define SHMEM_MINOR_VERSION 3
+#define SHMEM_MINOR_VERSION 4
 #define SHMEM_MAX_NAME_LEN 256
 #define SHMEM_VENDOR_STRING "openshmem-rs"
 #define SHMEM_SYNC_VALUE 0L
