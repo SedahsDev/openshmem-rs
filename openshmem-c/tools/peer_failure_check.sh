@@ -68,6 +68,9 @@
 # PEER_FAILURE_TRANSPORT=shm|tcp overrides the UCX_TLS detection;
 # DELAY_TOLERANCE_MS (default 50) and DELAY_SLACK_MS (default 750; keep it
 # below W, or a second window passes) bound the report delay.
+# NP4_KILL_REPEATS (default 20) is the #154 regression: the np=4 kill row
+# is launched that many times, each still bounded by the 120 s timeout.
+# Set it to 1 for a single pass. It does not apply to other np or to exit.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -292,8 +295,17 @@ chmod +x "$wrap"
 noise='endpoint close failed|Connection reset|exited improperly|exiting improperly|endpoint close drain timed out'
 
 fail=0
+np4_kill_repeats=${NP4_KILL_REPEATS:-20}
 for np in "${nps[@]}"; do
     for mode in "${modes[@]}"; do
+        repeats=1
+        # #154: the np4 kill row hung in the opening barrier when a
+        # signal was still queued at return. Repeat it so that race
+        # fails the gate. The 120 s timeout is unchanged.
+        if [ "$mode" = kill ] && [ "$np" = 4 ]; then
+            repeats=$np4_kill_repeats
+        fi
+        for ((rep = 1; rep <= repeats; rep++)); do
         dir="$out/$mode.np$np"
         rm -rf "$dir"
         mkdir -p "$dir"
@@ -334,8 +346,11 @@ for np in "${nps[@]}"; do
         fi
         v=PASS
         [ "$ok" -eq 1 ] || { v=FAIL; fail=1; }
-        printf '%-4s np%-2s %-4s launcher_rc=%-3s %6sms survived=%s %s  (%s)\n' \
-            "$v" "$np" "$mode" "$rc" "$ms" "$survived" "$detail" "$dir"
+        rep_tag=""
+        [ "$repeats" -gt 1 ] && rep_tag=" rep=$rep/$repeats"
+        printf '%-4s np%-2s %-4s launcher_rc=%-3s %6sms survived=%s %s%s  (%s)\n' \
+            "$v" "$np" "$mode" "$rc" "$ms" "$survived" "$detail" "$rep_tag" "$dir"
+        done
     done
 done
 exit "$fail"

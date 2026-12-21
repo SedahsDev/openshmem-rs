@@ -33,9 +33,13 @@
 //!    [`schedule`]). After the last round every member has heard,
 //!    transitively, from every other member *of this arrival*. On
 //!    [`barrier`] each of those members quieted before its first signal,
-//!    so everything every member issued before entering is complete. On
+//!    so everything every member issued before entering is complete.
+//!    [`barrier`] then quiets again, after the last round, so those
+//!    arrival signals themselves are remotely complete before it returns
+//!    (a posted AMO can still be queued; see [`barrier`]). On
 //!    [`sync`] they did not: the arrival orders previously issued memory
-//!    stores and does not complete remote updates.
+//!    stores and does not complete remote updates, and [`sync`] does not
+//!    take that second quiet.
 //!
 //! A signal is a 64-bit transport AMO add of 1 ([`AmoPostOp::Add`],
 //! never a CPU atomic on symmetric memory — locked decision #72) into
@@ -412,9 +416,22 @@ pub fn barrier(pe_start: usize, log_pe_stride: u32, pe_size: usize) -> Result<()
         let (set, index) = checked_arrival(hot, pe_start, log_pe_stride, pe_size)?;
         // Quiet BEFORE arriving: everything this PE issued completes
         // before any member can learn of its arrival. [`sync`] is this
-        // function without this call.
+        // function without these calls.
         crate::rma::quiet()?;
-        arrive(hot, &set, index)
+        arrive(hot, &set, index)?;
+        // Quiet AFTER arriving (#154). A signal is `ucp_atomic_post`:
+        // libucp can return `UCS_OK` while the AMO is still queued, and
+        // [`wait_for_signal`] does no progress round when the inbound
+        // count is already satisfied. A PE can therefore leave `arrive`
+        // with its outbound signal unsent. The default build has no
+        // progress thread, so a later sleep, return to user code, or
+        // SIGKILL drops that signal and a peer spins in this barrier
+        // forever — the np4 `peer_failure` kill hang, where the leaver
+        // had already returned and died while PE 0 and PE 2 were still
+        // in `arrive`. This flush makes the signals remotely visible
+        // before any member returns. It is not part of [`sync`]: sync
+        // must not complete user RMA, and a full quiet would.
+        crate::rma::quiet()
     })
 }
 
@@ -910,7 +927,9 @@ mod tests {
         crate::init::finalize().expect("PMIx finalize");
     }
 
-    /// `sync` / `sync_all` do not call `quiet`; `barrier_all` does, once.
+    /// `sync` / `sync_all` do not call `quiet`; `barrier_all` does, twice
+    /// (once before the signals, once after, so a queued signal cannot
+    /// be lost when the caller leaves the library — #154).
     ///
     /// The proof is [`crate::rma::quiet_calls`], not a value check. A put
     /// that becomes visible after `sync_all` does not mean quiet ran
@@ -971,8 +990,8 @@ mod tests {
         barrier_all().expect("barrier_all");
         assert_eq!(
             crate::rma::quiet_calls(),
-            before + 1,
-            "barrier_all must call quiet exactly once"
+            before + 2,
+            "barrier_all must quiet before the signals and again after them"
         );
 
         let (offset, local) = dvm_alloc_words(1);

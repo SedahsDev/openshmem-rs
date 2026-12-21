@@ -76,6 +76,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Barrier signals are flushed before return (#154).** `shmem_barrier`
+  quieted user RMA, posted its dissemination AMOs, and returned. On UCX
+  those AMOs are `ucp_atomic_post`, which can return while the operation
+  is still queued, and the wait does no further progress when the inbound
+  count is already satisfied. The default build has no progress thread, so
+  a PE that then left the library (the `peer_failure` leaver's 100 ms
+  sleep, then SIGKILL) dropped the signal. At np 4 under the default
+  transport that left PE 0 and PE 2 spinning in the opening barrier; PE 1
+  had reached the put loop and was aborted inside UCX (`cma_ep.c`
+  `process_vm_writev`, rc 134), which is a local fatal handler, not a PMIx
+  event, and the wait does not poll PMIx. `barrier` now quiets again after
+  the signals, so they are remotely visible before any member returns.
+  `sync` is unchanged (it must not complete user RMA).
+  `peer_failure_check.sh` repeats the np=4 kill row `NP4_KILL_REPEATS`
+  times (default 20), each still under the 120 s timeout.
+
 - **libfabric: contexts no longer stop at 48 per PE (#176).** Every
   counter the libfabric backend opens (the default endpoint's TX and RX
   counters, and each context's) is now `FI_WAIT_NONE`; CQs already were.
