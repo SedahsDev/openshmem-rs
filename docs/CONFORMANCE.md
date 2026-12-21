@@ -229,8 +229,9 @@ document. Each is specified in full in
 
   Otherwise (a non-MT UCX, any other libfabric grant) it gets the
   SERIALIZED-or-FUNNELED answer above. This is behaviour, not a claim:
-  this 1.3 claim's runs neither use nor measure MULTIPLE (the MULTIPLE
-  claim tests are slice 27). The opt-in progress thread is internal and
+  this 1.3 claim's runs neither use nor measure MULTIPLE. The MULTIPLE
+  tests are `conformance_run.sh`'s M1 and M3 rows (#152), recorded and not
+  gated until the 1.4 claim (slice 22). The opt-in progress thread is internal and
   does not raise the advertised level.
 - **Header contents.** `shmem.h` contains only names defined by the
   specification, apart from a reviewed set of implementation macros: its

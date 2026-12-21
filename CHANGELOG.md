@@ -8,6 +8,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **MULTIPLE claim rows M1 and M3 (#152, slice 27).**
+  `tools/conformance_run.sh` records two MULTIPLE configurations, not gated
+  until slice 22: M1 is the C2 library (`progress-thread`, `UCX_TLS=tcp,self`)
+  loading an `--enable-mt` libucp (`MT_UCX_PREFIX`, default
+  `~/.local/ucx-mt`; its version, `ENABLE_MT` and configure flags go into the
+  metadata), M3 is the C3 library (libfabric `progress-thread`,
+  `FI_PROVIDER='tcp;ofi_rxm'`). Each runs a `thread_level` suite
+  (`tests-c/query_thread.c`: `shmem_init` on that same library still provides
+  FUNNELED, `init_thread(MULTIPLE)` provides MULTIPLE, the progress thread is
+  started; a host that does not grant MULTIPLE records `NOTRUN` with the
+  provided level, never a pass, and skips the rest), the specification's
+  `shmem_ctx.c` (`SPEC_VERSION=1.4 THREAD_LEVEL=MULTIPLE ONLY=shmem_ctx
+  spec_examples.sh`, now built with `-fopenmp`, with an output checker), and
+  the new `SOS_SUITE=multiple145` of `sos_tests.sh`: SOS v1.4.5 `mt_a2a`,
+  `mt_contention`, `mt_lock_test` (+ `mt_lock.c`), `mt_membar`, `threading`,
+  `thread_wait`, `web` and `spec-example/shmem_ctx.c`, with its own list
+  `spec/expected-fail-sos-multiple145.txt` (empty: all eight pass at np 2 3 4
+  on M1 and M3). An OpenMP program must load libgomp and the compiler must
+  define `_OPENMP`, so it cannot pass single-threaded. C1 and C3 also record
+  a not-gated `serialized` suite (`init_thread(SERIALIZED)` + `query_thread`).
+  The FUNNELED runs are unchanged: `spec_examples.sh` still DEFERs
+  `shmem_ctx` below `THREAD_LEVEL=MULTIPLE`.
+
 - **MULTIPLE on both transports (merge of #150 and #151, slices 25 and
   26).** `init_thread(MULTIPLE)` provides MULTIPLE on UCX on a
   `ThreadMode::Multi` grant (`MultiWorker`) and on libfabric on an
