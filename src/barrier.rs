@@ -128,8 +128,8 @@
 //! backends (UCX: a thread progressing the worker; libfabric, since PR
 //! #119: a thread whose `fi_cntr_read` on the RX counter runs the
 //! provider's progress engine, see `crate::progress`), and on libfabric
-//! so does a verified `OPENSHMEM_RS_FI_PROGRESS=auto` grant
-//! (`docs/CONFORMANCE.md`, configurations C2-C4).
+//! so does a verified `OPENSHMEM_RS_FI_PROGRESS=auto` grant (`docs/CONFORMANCE.md`,
+//! configuration C4). C2-C4 are the configurations that close the gap.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

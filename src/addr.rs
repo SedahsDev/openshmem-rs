@@ -32,7 +32,11 @@
 //! - Stack and `malloc` memory, thread-local storage, and read-only data:
 //!   `const` objects live in `.rodata`, or in `.data.rel.ro` when they
 //!   need a load-time relocation (`int *const p = &x;`), and that section
-//!   lies in the `PT_GNU_RELRO` range [`crate::dataseg`] subtracts.
+//!   lies in the `PT_GNU_RELRO` range [`crate::dataseg`] subtracts — except
+//!   for the last partial page. `writable_data_range` rounds the RELRO end
+//!   down to a page boundary, so RELRO bytes on the page where the writable
+//!   data starts stay in the registered segment (see
+//!   `openshmem-c/README.md`, "const objects are not symmetric").
 //!
 //! [`resolve`] reports such an address as [`Error::Usage`].
 //!
