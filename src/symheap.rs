@@ -12,10 +12,9 @@
 //! 1.3 §shmem_malloc makes the caller responsible for issuing the
 //! allocation routines with identical arguments on every PE. Under that
 //! precondition the allocator below is a **deterministic function of the
-//! job-wide call sequence**: the offset each [`SymHeap::malloc`],
-//! [`SymHeap::align`] and [`SymHeap::realloc`] returns (relative to this
-//! PE's heap base), and whether it fails with [`Error::HeapExhausted`],
-//! depend only on
+//! job-wide call sequence**: the offset each `malloc`, `malloc_slice`,
+//! `align` and `realloc` returns (relative to this PE's heap base), and
+//! whether it fails with [`Error::HeapExhausted`], depend only on
 //!
 //! 1. the heap capacity — identical on every PE, published and checked by
 //!    [`crate::bootstrap::handshake`];
@@ -48,8 +47,11 @@
 //! treats them as fatal rather than returning a local-only NULL.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 
 use crate::{
+    addr::SymAddr,
     error::{Error, Result},
     transport::{Backend, HeapSegment, Transport},
 };
@@ -1082,6 +1084,172 @@ impl SymHeap {
     }
 }
 
+/// A typed view of a symmetric-heap allocation that owns it.
+///
+/// Allocate with the free [`malloc_slice`] (crate-internal
+/// `SymHeap::malloc_slice` serves a local heap); the memory is uninitialized
+/// when the slice is returned, so initialize every element before reading
+/// it (through `DerefMut`, or by [`crate::rma::put`]ting a local buffer
+/// into it). The slice keeps the allocation alive and returns it to the
+/// heap's free list when dropped, so the block is reusable; the heap
+/// segment itself stays registered for the process lifetime, one mapping
+/// like `shmem_malloc`/`shmem_free` (there is no per-allocation unmap).
+///
+/// Symmetric allocations have the same offset on every PE, so
+/// [`Self::sym_addr`] and [`Self::sym_addr_at`] name this PE's bytes and the
+/// peer's bytes at the same offset: [`crate::rma::put`]/[`crate::rma::get`]
+/// and the atomic families can target the slice, or one element of it,
+/// without the caller touching a transport.
+///
+/// The slice is not a `Vec` and does not run element destructors; `T` should
+/// be a plain data type (the `rma::Pod` scalars, arrays of them, and so on).
+pub struct SymSlice<T> {
+    /// Byte offset of the first element from the symmetric heap base.
+    offset: usize,
+    /// Number of elements (and the allocation length in elements).
+    len: usize,
+    /// The allocation itself; `Drop` returns it to the heap.
+    ptr: SymPtr,
+    /// Makes the slice invariant over `T`.
+    _element: PhantomData<T>,
+}
+
+impl<T> SymSlice<T> {
+    /// The byte offset of the first element from the symmetric heap base.
+    ///
+    /// Identical on every PE (symmetric allocation); pass it to
+    /// [`crate::addr::SymAddr::heap`] to build a symmetric address.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The symmetric address of the first element.
+    ///
+    /// The same address denotes the same offset on every PE, so it can be
+    /// passed directly to any `rma`/`lock` routine taking
+    /// `impl Into<SymAddr>`.
+    pub fn sym_addr(&self) -> SymAddr {
+        SymAddr::heap(self.offset)
+    }
+
+    /// The symmetric address of element `index`.
+    ///
+    /// Panics if `index >= self.len()`, like slice indexing.
+    pub fn sym_addr_at(&self, index: usize) -> SymAddr {
+        assert!(
+            index < self.len,
+            "symmetric slice index {index} out of range for len {}",
+            self.len
+        );
+        SymAddr::heap(self.offset + index * std::mem::size_of::<T>())
+    }
+
+    /// The process-local address of the first element.
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr.as_addr() as *const T
+    }
+
+    /// The process-local address of the first element for writes.
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr.as_addr() as *mut T
+    }
+
+    /// The allocation as bytes, for `rma::putmem`/`getmem_into`.
+    ///
+    /// The bytes are uninitialized until the caller initializes every
+    /// element; do not read them before writing.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: the allocation is `len * size_of::<T>()` bytes and is
+        // owned by this slice until drop; the caller must have initialized
+        // the elements before reading the bytes.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.ptr.as_addr() as *const u8,
+                self.len * std::mem::size_of::<T>(),
+            )
+        }
+    }
+
+    /// The allocation as mutable bytes, for `rma::getmem_into`.
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        // SAFETY: as in [`Self::as_bytes`], with a unique mutable borrow for
+        // the duration of the returned slice.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr.as_addr() as *mut u8,
+                self.len * std::mem::size_of::<T>(),
+            )
+        }
+    }
+}
+
+impl<T> Deref for SymSlice<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        // SAFETY: `self.ptr` is a live allocation of `self.len` elements,
+        // owned by this slice until drop; the caller must have initialized
+        // every element before reading it (`malloc_slice` returns
+        // uninitialized memory), and this borrow keeps the allocation alive.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_addr() as *const T, self.len) }
+    }
+}
+
+impl<T> DerefMut for SymSlice<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: as in [`Deref::deref`], with a unique mutable borrow for
+        // the duration of the returned slice.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_addr() as *mut T, self.len) }
+    }
+}
+
+impl<T> Drop for SymSlice<T> {
+    fn drop(&mut self) {
+        // Best-effort: after `finalize` the library state is gone and the
+        // heap segment is reclaimed by the OS; dropping must not panic.
+        let _ = free(self.ptr);
+    }
+}
+
+impl SymHeap {
+    /// Allocate `len` consecutive `T` values from this heap and return a
+    /// typed slice that owns them (see [`SymSlice`]).
+    ///
+    /// Crate-internal: the slice's `Drop` frees through the process-global
+    /// heap, so public callers use the free [`malloc_slice`], which is
+    /// backed by the global heap. A local [`SymHeap`] needs its blocks
+    /// freed through that heap explicitly.
+    ///
+    /// The allocation is `len * size_of::<T>()` bytes, aligned to
+    /// `align_of::<T>()` (raised to [`HEAP_ALIGNMENT`] when smaller). It
+    /// fails with [`Error::Usage`] for a zero length, a zero-sized element,
+    /// or a size that overflows `usize`, and with [`Error::HeapExhausted`]
+    /// when the heap cannot hold the bytes or the element alignment exceeds
+    /// the heap's base alignment.
+    pub(crate) fn malloc_slice<T>(&mut self, len: usize) -> Result<SymSlice<T>> {
+        if len == 0 {
+            return Err(Error::Usage("symmetric slice length must be nonzero"));
+        }
+        let element = std::mem::size_of::<T>();
+        if element == 0 {
+            return Err(Error::Usage(
+                "symmetric slice elements must have nonzero size",
+            ));
+        }
+        let bytes = len
+            .checked_mul(element)
+            .ok_or(Error::Usage("symmetric slice size overflows usize"))?;
+        let ptr = self.align(std::mem::align_of::<T>(), bytes)?;
+        let offset = ptr.offset_from(self.local_base())?;
+        Ok(SymSlice {
+            offset,
+            len,
+            ptr,
+            _element: PhantomData,
+        })
+    }
+}
+
 /// Round an allocation request up to the [`HEAP_ALIGNMENT`] stride. A size
 /// too large to round fits no heap, so it is exhaustion — deterministic on
 /// every PE — rather than a usage error.
@@ -1120,6 +1288,34 @@ where
 /// snapshot publishes (`heap_base`/`capacity` below).
 pub fn malloc(size: usize) -> Result<SymPtr> {
     crate::init::with_state_mut(|state| state.heap.malloc(size))
+}
+
+/// Allocate a typed symmetric slice: `len` consecutive `T` values owned by
+/// the returned [`SymSlice`], which frees them when dropped (see
+/// [`SymSlice`]).
+///
+/// Requires [`crate::init::init`] to have completed; returns
+/// [`Error::NotInitialized`] before it does. The allocation is
+/// `len * size_of::<T>()` bytes, aligned to `align_of::<T>()` (raised to
+/// [`HEAP_ALIGNMENT`] when smaller); it fails with [`Error::Usage`] for a
+/// zero length, a zero-sized element, or a size that overflows `usize`, and
+/// with [`Error::HeapExhausted`] when the heap cannot hold the bytes or the
+/// element alignment exceeds the heap's base alignment.
+///
+/// Applications normally allocate the table once, outside the timed loop,
+/// and address it with the slice's symmetric addresses:
+///
+/// ```no_run
+/// use openshmem::rma::atomic_xor;
+/// use openshmem::symheap::malloc_slice;
+///
+/// # openshmem::init::init().expect("init");
+/// let table = malloc_slice::<u64>(1024).expect("symmetric table");
+/// atomic_xor(1, table.sym_addr_at(0), 1).expect("remote atomic xor");
+/// # openshmem::init::finalize().expect("finalize");
+/// ```
+pub fn malloc_slice<T>(len: usize) -> Result<SymSlice<T>> {
+    crate::init::with_state_mut(|state| state.heap.malloc_slice::<T>(len))
 }
 
 /// Return this process's symmetric heap base address, mirroring the base of a
@@ -2105,6 +2301,100 @@ mod tests {
         );
         crate::init::barrier_all_oob().expect("barrier");
         crate::init::finalize().expect("finalize");
+    }
+
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn malloc_slice_roundtrips_and_free_returns_the_block() {
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        let mut heap = SymHeap::with_size(&transport, 64 * 1024).unwrap();
+        heap.agree_base_congruence([heap.local_base()]);
+
+        let mut slice = heap.malloc_slice::<u64>(16).expect("malloc_slice");
+        assert_eq!(slice.len(), 16);
+        assert!(!slice.is_empty());
+        assert_eq!(slice.offset(), 0, "the first slice starts at the heap base");
+        assert_eq!(slice.as_bytes().len(), 16 * std::mem::size_of::<u64>());
+        assert_eq!(slice.as_mut_bytes().len(), 16 * std::mem::size_of::<u64>());
+        for (index, slot) in slice.iter_mut().enumerate() {
+            *slot = index as u64 * 2;
+        }
+        assert_eq!(
+            (0..16).map(|index| slice[index]).collect::<Vec<_>>(),
+            (0..16).map(|index| index as u64 * 2).collect::<Vec<_>>()
+        );
+        let offset = slice.offset();
+        // `Drop` frees through the process-global heap, which this test-local
+        // `SymHeap` is not; free the block through the owning heap instead
+        // (the 2-PE integration test exercises the real `Drop`).
+        let ptr = SymPtr(slice.as_ptr() as usize);
+        std::mem::forget(slice);
+        heap.free(ptr).expect("free the slice");
+        assert_eq!(heap.free_ranges(), vec![(0, 64 * 1024)]);
+
+        // The block went back to the free list; the next same-size slice
+        // reuses it (first-fit ascending offset).
+        let reused = heap.malloc_slice::<u64>(16).expect("reallocate after free");
+        assert_eq!(reused.offset(), offset);
+        drop(reused);
+    }
+
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn malloc_slice_honors_element_alignment() {
+        #[repr(align(64))]
+        struct Aligned64 {
+            _value: u64,
+        }
+        #[repr(align(1048576))]
+        struct Aligned1MiB {
+            _value: u64,
+        }
+
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        let mut heap = SymHeap::with_size(&transport, 1 << 20).unwrap();
+        heap.agree_base_congruence([heap.local_base()]);
+        let _filler = heap.malloc(100).expect("filler");
+        let slice = heap.malloc_slice::<Aligned64>(8).expect("aligned slice");
+        assert!(
+            slice.offset() > 0,
+            "the filler pushed the slice off offset 0"
+        );
+        assert_eq!(slice.offset() % 64, 0);
+        assert_eq!(slice.as_ptr() as usize % 64, 0);
+        assert_eq!(slice.len(), 8);
+        drop(slice);
+
+        // An element alignment above the heap base alignment is exhaustion,
+        // not a silent misaligned allocation.
+        let mut tiny = SymHeap::with_size(&transport, 64 * 1024).unwrap();
+        tiny.agree_base_congruence([tiny.local_base()]);
+        assert!(matches!(
+            tiny.malloc_slice::<Aligned1MiB>(1),
+            Err(Error::HeapExhausted)
+        ));
+    }
+
+    #[cfg(feature = "ucx")]
+    #[test]
+    fn malloc_slice_rejects_zero_length_zero_sized_and_overflowing_sizes() {
+        let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
+        let mut heap = SymHeap::with_size(&transport, 4096).unwrap();
+        heap.agree_base_congruence([heap.local_base()]);
+
+        assert!(matches!(heap.malloc_slice::<u64>(0), Err(Error::Usage(_))));
+        assert!(matches!(heap.malloc_slice::<()>(4), Err(Error::Usage(_))));
+        // usize::MAX * size_of::<u64>() overflows usize before the heap is
+        // asked, so it is a usage error, not an allocator overflow.
+        assert!(matches!(
+            heap.malloc_slice::<u64>(usize::MAX),
+            Err(Error::Usage(_))
+        ));
+        // Large but representable: the heap refuses it with exhaustion.
+        assert!(matches!(
+            heap.malloc_slice::<u64>(1024),
+            Err(Error::HeapExhausted)
+        ));
     }
 }
 

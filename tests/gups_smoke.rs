@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use openshmem::init::{finalize, init, my_pe, n_pes};
 use openshmem::rma::{atomic_add, atomic_add_post, get, quiet};
-use openshmem::symheap::{SymPtr, heap_base, malloc, malloc_local_ptr};
+use openshmem::symheap::{SymPtr, heap_base, malloc, malloc_slice};
 
 /// A settle barrier over the public surface, in two phases. No PE
 /// proceeds to its assertions or to `finalize` while a peer still owes
@@ -93,16 +93,17 @@ fn dvm_gups_smoke() {
     let pe = my_pe().expect("rank") as usize;
     let n = n_pes().expect("size");
     // t16 table (2^16 u64 slots, 512 KiB) with 4x updates per PE — the
-    // gups shape scaled to a smoke-sized run.
+    // gups shape scaled to a smoke-sized run. The typed slice owns the
+    // block and frees it on drop; `sym_addr_at` is the symmetric address
+    // of each slot on every PE.
     const LOG_SLOTS: usize = 16;
     const SLOTS: usize = 1 << LOG_SLOTS;
     const UPDATES: usize = 4 * SLOTS;
 
-    let table = malloc(SLOTS * 8).expect("symmetric table");
-    let base = heap_base().expect("heap base");
-    let offset = SymPtr::offset_from(table, base).expect("table offset");
+    let table = malloc_slice::<u64>(SLOTS).expect("symmetric table");
     let counter = malloc(16).expect("settle counter (phase-1 counter + phase-2 marks)");
-    let counter_offset = SymPtr::offset_from(counter, base).expect("counter offset");
+    let counter_offset =
+        SymPtr::offset_from(counter, heap_base().expect("heap base")).expect("counter offset");
 
     // Timed region: the posted-AMO hot path only (no completion per op),
     // one quiet at the end — the batched gups kernel.
@@ -114,7 +115,7 @@ fn dvm_gups_smoke() {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let slot = ((state >> 33) as usize) % SLOTS;
-        atomic_add_post::<u64>(peer, offset + slot * 8, 1).expect("post update");
+        atomic_add_post::<u64>(peer, table.sym_addr_at(slot), 1).expect("post update");
     }
     let posted = started.elapsed();
     quiet().expect("quiet completes the batch");
@@ -132,10 +133,9 @@ fn dvm_gups_smoke() {
     // own table holds exactly UPDATES adds (the ring predecessor's whole
     // batch, quiet-complete before it settled).
     settle(counter_offset);
-    let local = malloc_local_ptr(table).expect("local table pointer") as *const u64;
-    let slots = unsafe { std::slice::from_raw_parts(local, SLOTS) };
-    let sum: u64 = slots.iter().sum();
+    let sum: u64 = table.iter().sum();
     assert_eq!(sum, UPDATES as u64, "every scattered posted add landed");
 
+    drop(table);
     finalize().expect("PMIx finalize (fence-ordered teardown, 0 ep-close errors)");
 }
