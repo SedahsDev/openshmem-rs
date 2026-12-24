@@ -19,7 +19,7 @@ The mapping mirrors how `osss-ucx/src/shmemc/ucx/*` wires the same three C libra
 |-----------|-------------------|------------|
 | `shmem_init` / `shmem_finalize` | `init::init()` / `init::finalize()` | `pmix::init` / finalize |
 | `shmem_my_pe` / `shmem_n_pes` | `init::my_pe()` / `init::n_pes()` | PMIx rank / universe size |
-| `shmem_malloc` / `shmem_free` | `symheap::malloc` / `symheap::free` | first-fit free list over the one registered heap (UCX `MemHandle::map` or a libfabric MR) |
+| `shmem_malloc` / `shmem_free` | `symheap::malloc` / `symheap::free`, or the typed `symheap::malloc_slice` / `SymSlice` | first-fit free list over the one registered heap (UCX `MemHandle::map` or a libfabric MR) |
 | `shmem_<t>_put` / `shmem_<t>_get` | `rma::put<T>` / `rma::get<T>` | UCX `rma_put` / `rma_get` |
 | `shmem_putmem` / `shmem_getmem` | `rma::putmem` / `rma::getmem` | UCX byte RMA |
 | `shmem_atomic_*` / fetch ops | `rma::atomic_*` | UCX `amo_*32` / `amo_*64` (32-bit since PR #88, issue #72; the `_post` forms for `atomic_*_post`) |
