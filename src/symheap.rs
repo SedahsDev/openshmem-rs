@@ -1084,6 +1084,40 @@ impl SymHeap {
     }
 }
 
+/// Opt-in bound for [`SymSlice`].
+///
+/// # Safety
+///
+/// Every bit pattern of `size_of::<T>()` bytes must be a valid `T`: `T`
+/// has no padding and no niche, so any byte string of that length can be
+/// viewed as `&T`/`&mut T` (and a slice of them as `&[T]`/`&mut [T]`).
+///
+/// `SymSlice` returns a block whose bytes are whatever it last held — zero
+/// on a fresh private page, stale after a `free`/reuse — and hands out
+/// `&[T]`/`&mut [T]` and the byte views over it, so safe code must not be
+/// able to create such a reference for a type with invalid bit patterns.
+/// Implement this only for types where the invariant holds: the ten
+/// `rma::Pod` scalars, and crate-internal types like over-aligned
+/// `repr(align)` structs that hold nothing but such scalars. Do not
+/// implement it for `bool`, `char`, `NonZero*`, references, or enums with
+/// niches: those have restricted bit patterns, so arbitrary bytes would
+/// not be valid `T`.
+///
+/// This is an `unsafe` trait so the opt-in is explicit: a downstream type
+/// implements it only after checking that its layout has no padding and no
+/// niche.
+pub unsafe trait UnsafeValidSliceElem: Sized {}
+
+macro_rules! impl_unsafe_valid_slice_elem {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            unsafe impl UnsafeValidSliceElem for $ty {}
+        )*
+    };
+}
+
+impl_unsafe_valid_slice_elem!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64,);
+
 /// A typed view of a symmetric-heap allocation that owns it.
 ///
 /// Allocate with the free [`malloc_slice`] (crate-internal
@@ -1092,8 +1126,15 @@ impl SymHeap {
 /// it (through `DerefMut`, or by [`crate::rma::put`]ting a local buffer
 /// into it). The slice keeps the allocation alive and returns it to the
 /// heap's free list when dropped, so the block is reusable; the heap
-/// segment itself stays registered for the process lifetime, one mapping
-/// like `shmem_malloc`/`shmem_free` (there is no per-allocation unmap).
+/// segment itself is registered until [`crate::init::finalize`] (there is no
+/// per-allocation unmap, and `finalize` reclaims the mapping).
+///
+/// `T` must implement [`UnsafeValidSliceElem`]: the block's bytes are
+/// whatever it last held — zero on a fresh private page, stale after a
+/// `free`/reuse — and a `&[T]`/`&mut [T]` over them is sound only when
+/// every bit pattern of `size_of::<T>()` bytes is a valid `T`. The bound is
+/// what makes the deref and byte constructors safe; it is not implied by
+/// `T: Copy` or by `T: 'static`.
 ///
 /// Symmetric allocations have the same offset on every PE, so
 /// [`Self::sym_addr`] and [`Self::sym_addr_at`] name this PE's bytes and the
@@ -1101,20 +1142,24 @@ impl SymHeap {
 /// and the atomic families can target the slice, or one element of it,
 /// without the caller touching a transport.
 ///
-/// The slice is not a `Vec` and does not run element destructors; `T` should
-/// be a plain data type (the `rma::Pod` scalars, arrays of them, and so on).
-pub struct SymSlice<T> {
+/// The slice is not a `Vec` and does not run element destructors; `T` is
+/// typically one of the `rma::Pod` scalars (or an over-aligned type you
+/// impl the trait for).
+pub struct SymSlice<T: UnsafeValidSliceElem> {
     /// Byte offset of the first element from the symmetric heap base.
     offset: usize,
     /// Number of elements (and the allocation length in elements).
     len: usize,
     /// The allocation itself; `Drop` returns it to the heap.
     ptr: SymPtr,
-    /// Makes the slice invariant over `T`.
+    /// Tracks `T` for drop check and variance. `PhantomData<T>` is
+    /// covariant, which is what an owned buffer wants (same as `Vec<T>`);
+    /// the slice is invariant only through the `T` in its API, not through
+    /// this field.
     _element: PhantomData<T>,
 }
 
-impl<T> SymSlice<T> {
+impl<T: UnsafeValidSliceElem> SymSlice<T> {
     /// The byte offset of the first element from the symmetric heap base.
     ///
     /// Identical on every PE (symmetric allocation); pass it to
@@ -1156,12 +1201,17 @@ impl<T> SymSlice<T> {
 
     /// The allocation as bytes, for `rma::putmem`/`getmem_into`.
     ///
-    /// The bytes are uninitialized until the caller initializes every
-    /// element; do not read them before writing.
+    /// The bytes are whatever the block last held — zero on a fresh private
+    /// page, stale after a `free`/reuse — so treat them as raw data, not as
+    /// initialized `T` values; the `T` view is sound only through the
+    /// [`UnsafeValidSliceElem`] bound.
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: the allocation is `len * size_of::<T>()` bytes and is
-        // owned by this slice until drop; the caller must have initialized
-        // the elements before reading the bytes.
+        // owned by this slice until drop; `u8` is valid for every bit
+        // pattern, so the byte slice is sound over whatever the block last
+        // held. The bound on `T` is what makes the same block viewable as
+        // `[T]` through `Deref`/`DerefMut`; this byte view alone does not
+        // require the elements to be initialized.
         unsafe {
             std::slice::from_raw_parts(
                 self.ptr.as_addr() as *const u8,
@@ -1171,6 +1221,9 @@ impl<T> SymSlice<T> {
     }
 
     /// The allocation as mutable bytes, for `rma::getmem_into`.
+    ///
+    /// Same byte semantics as [`Self::as_bytes`]; the mutable borrow keeps
+    /// the allocation exclusively owned for its duration.
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
         // SAFETY: as in [`Self::as_bytes`], with a unique mutable borrow for
         // the duration of the returned slice.
@@ -1183,19 +1236,21 @@ impl<T> SymSlice<T> {
     }
 }
 
-impl<T> Deref for SymSlice<T> {
+impl<T: UnsafeValidSliceElem> Deref for SymSlice<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
         // SAFETY: `self.ptr` is a live allocation of `self.len` elements,
-        // owned by this slice until drop; the caller must have initialized
-        // every element before reading it (`malloc_slice` returns
-        // uninitialized memory), and this borrow keeps the allocation alive.
+        // owned by this slice until drop. The bytes are whatever the block
+        // last held (zero on a fresh private page, stale after a `free`/
+        // reuse), but `UnsafeValidSliceElem for T` guarantees every bit
+        // pattern of `size_of::<T>()` bytes is a valid `T`, so the `&[T]`
+        // is sound. The borrow keeps the allocation alive.
         unsafe { std::slice::from_raw_parts(self.ptr.as_addr() as *const T, self.len) }
     }
 }
 
-impl<T> DerefMut for SymSlice<T> {
+impl<T: UnsafeValidSliceElem> DerefMut for SymSlice<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY: as in [`Deref::deref`], with a unique mutable borrow for
         // the duration of the returned slice.
@@ -1203,7 +1258,7 @@ impl<T> DerefMut for SymSlice<T> {
     }
 }
 
-impl<T> Drop for SymSlice<T> {
+impl<T: UnsafeValidSliceElem> Drop for SymSlice<T> {
     fn drop(&mut self) {
         // Best-effort: after `finalize` the library state is gone and the
         // heap segment is reclaimed by the OS; dropping must not panic.
@@ -1221,12 +1276,19 @@ impl SymHeap {
     /// freed through that heap explicitly.
     ///
     /// The allocation is `len * size_of::<T>()` bytes, aligned to
-    /// `align_of::<T>()` (raised to [`HEAP_ALIGNMENT`] when smaller). It
-    /// fails with [`Error::Usage`] for a zero length, a zero-sized element,
-    /// or a size that overflows `usize`, and with [`Error::HeapExhausted`]
-    /// when the heap cannot hold the bytes or the element alignment exceeds
-    /// the heap's base alignment.
-    pub(crate) fn malloc_slice<T>(&mut self, len: usize) -> Result<SymSlice<T>> {
+    /// `align_of::<T>()` (raised to [`HEAP_ALIGNMENT`] when smaller). `T`
+    /// must implement [`UnsafeValidSliceElem`]: the block's bytes are
+    /// whatever it last held (zero on a fresh private page, stale after a
+    /// `free`/reuse), and the slice derefs to `&[T]`/`&mut [T]` only when
+    /// every bit pattern of that many bytes is a valid `T`. It fails with
+    /// [`Error::Usage`] for a zero length, a zero-sized element, or a size
+    /// that overflows `usize`, and with [`Error::HeapExhausted`] when the
+    /// heap cannot hold the bytes or the element alignment exceeds the
+    /// heap's base alignment.
+    pub(crate) fn malloc_slice<T: UnsafeValidSliceElem>(
+        &mut self,
+        len: usize,
+    ) -> Result<SymSlice<T>> {
         if len == 0 {
             return Err(Error::Usage("symmetric slice length must be nonzero"));
         }
@@ -1302,6 +1364,11 @@ pub fn malloc(size: usize) -> Result<SymPtr> {
 /// with [`Error::HeapExhausted`] when the heap cannot hold the bytes or the
 /// element alignment exceeds the heap's base alignment.
 ///
+/// `T` must implement [`UnsafeValidSliceElem`]: the block's bytes are
+/// whatever it last held (zero on a fresh private page, stale after a
+/// `free`/reuse), and the returned slice derefs to `&[T]`/`&mut [T]` only
+/// when every bit pattern of that many bytes is a valid `T`.
+///
 /// Applications normally allocate the table once, outside the timed loop,
 /// and address it with the slice's symmetric addresses:
 ///
@@ -1311,10 +1378,19 @@ pub fn malloc(size: usize) -> Result<SymPtr> {
 ///
 /// # openshmem::init::init().expect("init");
 /// let table = malloc_slice::<u64>(1024).expect("symmetric table");
-/// atomic_xor(1, table.sym_addr_at(0), 1).expect("remote atomic xor");
+/// atomic_xor::<u64>(1, table.sym_addr_at(0), 1).expect("remote atomic xor");
 /// # openshmem::init::finalize().expect("finalize");
 /// ```
-pub fn malloc_slice<T>(len: usize) -> Result<SymSlice<T>> {
+///
+/// A type without the bound does not compile, so safe code cannot obtain a
+/// `&[bool]`/`&mut [bool]` over bytes holding a non-`bool` bit pattern:
+///
+/// ```compile_fail
+/// use openshmem::symheap::malloc_slice;
+///
+/// let _slice = malloc_slice::<bool>(1);
+/// ```
+pub fn malloc_slice<T: UnsafeValidSliceElem>(len: usize) -> Result<SymSlice<T>> {
     crate::init::with_state_mut(|state| state.heap.malloc_slice::<T>(len))
 }
 
@@ -2340,17 +2416,38 @@ mod tests {
     }
 
     #[cfg(feature = "ucx")]
+    #[repr(align(64))]
+    struct Aligned64 {
+        _value: u64,
+    }
+
+    #[cfg(feature = "ucx")]
+    #[repr(align(1048576))]
+    struct Aligned1MiB {
+        _value: u64,
+    }
+
+    // The over-aligned test types hold a single `u64` with no padding, so
+    // they satisfy `UnsafeValidSliceElem` (the opt-in for a type whose
+    // alignment exceeds the heap's base alignment).
+    #[cfg(feature = "ucx")]
+    unsafe impl UnsafeValidSliceElem for Aligned64 {}
+    #[cfg(feature = "ucx")]
+    unsafe impl UnsafeValidSliceElem for Aligned1MiB {}
+
+    /// Zero-sized type used to exercise the zero-sized-element rejection.
+    #[cfg(feature = "ucx")]
+    #[repr(transparent)]
+    struct Zst;
+
+    // A zero-sized type has no padding and no niche; `malloc_slice` rejects
+    // it on the zero-sized-element check before allocating anything.
+    #[cfg(feature = "ucx")]
+    unsafe impl UnsafeValidSliceElem for Zst {}
+
+    #[cfg(feature = "ucx")]
     #[test]
     fn malloc_slice_honors_element_alignment() {
-        #[repr(align(64))]
-        struct Aligned64 {
-            _value: u64,
-        }
-        #[repr(align(1048576))]
-        struct Aligned1MiB {
-            _value: u64,
-        }
-
         let transport = crate::transport::ucx::UcxTransport::new(1).unwrap();
         let mut heap = SymHeap::with_size(&transport, 1 << 20).unwrap();
         heap.agree_base_congruence([heap.local_base()]);
@@ -2383,7 +2480,7 @@ mod tests {
         heap.agree_base_congruence([heap.local_base()]);
 
         assert!(matches!(heap.malloc_slice::<u64>(0), Err(Error::Usage(_))));
-        assert!(matches!(heap.malloc_slice::<()>(4), Err(Error::Usage(_))));
+        assert!(matches!(heap.malloc_slice::<Zst>(4), Err(Error::Usage(_))));
         // usize::MAX * size_of::<u64>() overflows usize before the heap is
         // asked, so it is a usage error, not an allocator overflow.
         assert!(matches!(

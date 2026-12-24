@@ -67,6 +67,13 @@ fn sym_slice_put_get_and_remote_atomic() {
     put(peer, &table, scratch.sym_addr()).expect("put the table into the peer");
     quiet_pe(peer).expect("quiet the peer");
 
+    // `shmem_quiet` does not order the target PE's accesses (#31): this
+    // PE's quiet only completes its own put, so the peer may not have
+    // executed its put into our scratch yet. Both PEs reach this barrier
+    // after their own `quiet_pe`, which orders the peer's put before the
+    // read below.
+    barrier_all().expect("barrier after both quiet_pe calls");
+
     // The peer's put is visible in our own scratch (remote write).
     assert_eq!(
         scratch.to_vec(),

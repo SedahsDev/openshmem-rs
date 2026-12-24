@@ -16,8 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `rma::put`/`get`/atomics, so an application `Vec<u64>`-style table no
   longer needs `ucx-sys`, `malloc_local_ptr`, or a hand-computed offset.
   The memory is uninitialized on return (initialize before reading); the
-  heap segment stays registered for the process lifetime, as with
-  `shmem_malloc`/`shmem_free`.
+  heap segment is registered until `finalize`, after which the mapping is
+  reclaimed, as with `shmem_malloc`/`shmem_free` (there is no per-allocation
+  unmap). `T` must implement `symheap::UnsafeValidSliceElem` (the ten
+  `rma::Pod` scalars do).
 
 - **MULTIPLE claim rows M1 and M3 (#152, slice 27).**
   `tools/conformance_run.sh` records two MULTIPLE configurations, not gated
