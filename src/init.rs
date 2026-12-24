@@ -135,7 +135,6 @@ pub(crate) struct ShmemState {
     /// start of the committed teardown.
     #[cfg(feature = "progress-thread")]
     pub(crate) progress: Option<crate::progress::ProgressThread>,
-    #[allow(dead_code)]
     pub(crate) peers: BTreeMap<u32, Arc<PeerConnection<Backend>>>,
     pub(crate) heap: SymHeap,
     /// The executable's registered data segment (global and static
@@ -150,11 +149,6 @@ pub(crate) struct ShmemState {
     /// at init, see [`register_exit_event_handler`]); deregistered in
     /// [`finalize`]'s committed teardown before the client disconnects.
     exit_handler: Option<pmix::events::EventHandlerRef>,
-    /// The bootstrap's per-PE rkey exchange record; retained for the
-    /// lifecycle state's completeness (it is not on any hot path — the
-    /// resolved `PeerConnection` rkeys are what RMA uses).
-    #[allow(dead_code)]
-    peer_rkeys: crate::symheap::PeerRkeys,
     /// The non-default communication contexts' per-init record (the peer
     /// directory they connect from). The contexts themselves live in
     /// [`crate::ctx`]'s table; [`finalize`] destroys every one still
@@ -672,11 +666,7 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         }
     };
 
-    let crate::bootstrap::Bootstrap {
-        peer_rkeys,
-        peers,
-        directory,
-    } = bootstrap;
+    let crate::bootstrap::Bootstrap { peers, directory } = bootstrap;
     crate::env::debug(format_args!(
         "init: bootstrap complete, {} peer endpoints",
         peers.len()
@@ -745,7 +735,6 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
                 // With the explicit drops below, the implicit ones are
                 // no-ops.
                 drop(peers);
-                drop(peer_rkeys);
                 drop(heap);
                 drop(data);
                 drop(transport);
@@ -770,7 +759,6 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
         collectives: None,
         client,
         exit_handler,
-        peer_rkeys,
         user_contexts,
     });
     #[cfg(feature = "collectives")]
@@ -2066,14 +2054,12 @@ pub fn finalize() -> Result<()> {
         transport,
         client,
         exit_handler,
-        peer_rkeys,
         user_contexts,
         ..
     } = shmem_state;
     // Only the peer directory is left in it: every context was destroyed
     // at the start of the committed teardown.
     drop(user_contexts);
-    drop(peer_rkeys);
     drop(peers);
     drop(heap);
     drop(data);

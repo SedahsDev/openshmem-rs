@@ -10,9 +10,12 @@ use crate::{
     dataseg::DataSegment,
     error::{Error, Result},
     exeid::ExecutableId,
-    symheap::{PeerRkeys, SymHeap},
+    symheap::SymHeap,
     transport::{PeerSegment, Transport},
 };
+
+#[cfg(test)]
+use crate::symheap::PeerRkeys;
 
 pub static WORKER_ADDR_KEY: &CStr = c"shmem.worker.addr";
 pub static HEAP_RKEY_KEY: &CStr = c"shmem.heap.rkey";
@@ -95,7 +98,6 @@ unsafe impl<T: Transport> Send for PeerConnection<T> {}
 unsafe impl<T: Transport> Sync for PeerConnection<T> {}
 
 pub struct Bootstrap {
-    pub peer_rkeys: PeerRkeys,
     /// `Arc`-shared with the `HotContext` snapshot: the same live
     /// `PeerConnection` objects (backend endpoint/heap-addressing
     /// records cannot have a second owner), shared for lock-free
@@ -200,7 +202,6 @@ pub fn handshake(
         .map_err(Error::from)?;
     pmix::fence(&wildcard, None).map_err(pmix_error)?;
 
-    let mut peer_rkeys = PeerRkeys::default();
     let mut peers = BTreeMap::new();
     let mut directory = Vec::with_capacity(size);
     for pe in 0..size as u32 {
@@ -276,7 +277,6 @@ pub fn handshake(
             heap_base,
             data: peer_data,
         });
-        peer_rkeys.insert(pe, heap_base, rkey_bytes);
         peers.insert(
             pe,
             std::sync::Arc::new(PeerConnection {
@@ -286,11 +286,7 @@ pub fn handshake(
             }),
         );
     }
-    Ok(Bootstrap {
-        peer_rkeys,
-        peers,
-        directory,
-    })
+    Ok(Bootstrap { peers, directory })
 }
 
 #[cfg(test)]

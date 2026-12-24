@@ -1212,37 +1212,6 @@ pub fn malloc_local_ptr(ptr: SymPtr) -> Result<*mut u8> {
     })
 }
 
-/// Thin handle for allocations from a stored symmetric heap.
-pub struct SymAlloc(std::sync::Mutex<SymHeap>);
-
-impl SymAlloc {
-    // Sealed crate-internal bound on a `pub` constructor: see the matching
-    // note on `crate::bootstrap::handshake`. Reachability is unchanged.
-    #[allow(private_bounds)]
-    pub fn new(transport: &Backend) -> Result<Self> {
-        Ok(Self(std::sync::Mutex::new(SymHeap::new(transport)?)))
-    }
-    pub fn malloc(&self, size: usize) -> Result<SymPtr> {
-        self.0
-            .lock()
-            .map_err(|_| Error::Internal("symmetric heap lock poisoned"))?
-            .malloc(size)
-    }
-    pub fn free(&self, ptr: SymPtr) -> Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| Error::Internal("symmetric heap lock poisoned"))?
-            .free(ptr)
-    }
-    pub fn local_base(&self) -> Result<u64> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| Error::Internal("symmetric heap lock poisoned"))?
-            .local_base())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
