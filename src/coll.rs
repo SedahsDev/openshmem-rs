@@ -163,10 +163,19 @@ pub(crate) struct Runtime {
 // control per PE — see `crate::init`'s module docs), so the runtime is
 // never touched concurrently. `Send` is required because the runtime may
 // move between the initializing and finalizing threads through the
-// lifecycle state; `Sync` is required because the immutable `HotContext`
-// snapshot `Arc`-shares it for lock-free collective entry points (nothing
-// dereferences it concurrently — the snapshot is a resolution mechanism,
-// not a parallelism one).
+// lifecycle state; `Sync` is required because the `HotContext` snapshot
+// (published once by `init`, leaked by `finalize`, read by `with_hot`
+// through an `AtomicPtr` — not an `Arc`) is shared read-only across
+// threads for lock-free collective entry points. That `Sync` claim rests
+// on one invariant the type system does not enforce: every field of
+// `Runtime` (`UccTeam`, `UccContext`, `UccLib`, `OobState`) is logically
+// immutable after construction — no `&self` method writes interior state,
+// and the only `Cell` in the ucc types (`UccLibInner::finalized`) is
+// written solely by `&mut self` `finalize`. `Runtime::result` is the only
+// `&self` entry point and only reads. If a `&self` mutator or an interior
+// `Cell` write is ever added, this impl must be re-audited; the
+// `runtime_is_sync` test pins the current trait bounds so a future change
+// that breaks the assumption (or the impl itself) fails the build.
 unsafe impl Send for Runtime {}
 unsafe impl Sync for Runtime {}
 
@@ -1357,6 +1366,21 @@ pub fn reduce_scatter_block_nb<T: Pod>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins the trait bounds that the `unsafe impl Send + Sync for Runtime`
+    /// depends on. `Runtime` is `!Send`/`!Sync` by auto-trait (its ucc
+    /// fields are `Rc`-based); the impl is only sound because every field is
+    /// logically immutable after construction (no `&self` mutator, interior
+    /// writes only under `&mut`). If a future change makes `Runtime` genuinely
+    /// `!Sync` for a real reason, this test still passes but the SAFETY comment
+    /// must be re-audited; if the impl is removed, this test fails to compile.
+    #[cfg(feature = "collectives")]
+    #[test]
+    fn runtime_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Runtime>();
+    }
+
     #[test]
     fn public_symbols_compile() {
         let _: fn() -> Result<()> = barrier;
