@@ -10,7 +10,8 @@ spec/shmem14-api.json), not only what libopenshmem implements yet: the
 header is the specification surface, and tools/symbol_audit.py is what
 reports which declared routines the library actually exports. Calling a
 not-yet-implemented routine is a link error, never a silent stub. The
-version macros stay 1/3 until the 1.4 claim (#149, decision D6).
+version macros are 1/4 since the 1.4 claim (#149, decision D6), and
+lib.rs's shmem_info_get_version returns the same pair.
 
 Per the spec (Language Bindings and Conformance) shmem.h carries only the
 interfaces and constant names the specification defines; implementation
@@ -76,7 +77,7 @@ OUT = os.path.join(ROOT, "include", "shmem.h")
 # "usable with any collective", so it is the same 16.
 LIBRARY_CONSTANTS = [
     ("SHMEM_MAJOR_VERSION", "1"),
-    ("SHMEM_MINOR_VERSION", "3"),
+    ("SHMEM_MINOR_VERSION", "4"),
     ("SHMEM_MAX_NAME_LEN", "256"),
     ("SHMEM_VENDOR_STRING", '"openshmem-rs"'),
     ("SHMEM_SYNC_VALUE", "0L"),

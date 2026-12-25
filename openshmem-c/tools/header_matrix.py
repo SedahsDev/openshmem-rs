@@ -291,8 +291,11 @@ CONSTANTS_14_TU = """#include <shmem.h>
     || SHMEM_SYNC_SIZE < SHMEM_ALLTOALL_SYNC_SIZE || SHMEM_SYNC_SIZE < SHMEM_ALLTOALLS_SYNC_SIZE
 #error "SHMEM_SYNC_SIZE is smaller than a collective's pSync size"
 #endif
-#if SHMEM_MAJOR_VERSION != 1 || SHMEM_MINOR_VERSION != 3
-#error "SHMEM_MAJOR_VERSION / SHMEM_MINOR_VERSION moved before the 1.4 claim"
+#if SHMEM_MAJOR_VERSION != 1 || SHMEM_MINOR_VERSION != 4
+#error "SHMEM_MAJOR_VERSION / SHMEM_MINOR_VERSION are not the 1.4 claim's 1/4"
+#endif
+#if _SHMEM_MAJOR_VERSION != SHMEM_MAJOR_VERSION || _SHMEM_MINOR_VERSION != SHMEM_MINOR_VERSION
+#error "_SHMEM_MAJOR_VERSION / _SHMEM_MINOR_VERSION differ from the 1.4 names"
 #endif
 long oshrs_psync[SHMEM_SYNC_SIZE];
 static shmem_ctx_t oshrs_static_ctx = SHMEM_CTX_DEFAULT;
@@ -508,8 +511,10 @@ MUTATIONS = [
      "#define _SHMEM_VENDOR_STRING \"openshmem-rx\"\n", CXX, "_SHMEM_VENDOR_STRING differs"),
     ("thread level value", "shmem.h", "#define SHMEM_THREAD_MULTIPLE 3\n", "#define SHMEM_THREAD_MULTIPLE 4\n",
      ALL, "thread levels are not 0, 1, 2, 3"),
-    ("version bumped early", "shmem.h", "#define SHMEM_MINOR_VERSION 3\n", "#define SHMEM_MINOR_VERSION 4\n",
-     ALL, "SHMEM_MINOR_VERSION moved"),
+    ("version not 1.4", "shmem.h", "#define SHMEM_MINOR_VERSION 4\n", "#define SHMEM_MINOR_VERSION 3\n",
+     ALL, "are not the 1.4 claim's 1/4"),
+    ("_SHMEM_ version alias stale", "shmem.h", "#define _SHMEM_MINOR_VERSION SHMEM_MINOR_VERSION\n",
+     "#define _SHMEM_MINOR_VERSION 3\n", ALL, "_SHMEM_MINOR_VERSION"),
     ("GNU deprecation attribute empty", "shmem.h", GNU_ATTR, "#    define SHMEM_DEPRECATED\n",
      ALL - {"c++14"}, "deprecated"),
     ("C++14 deprecation attribute empty", "shmem.h", CXX14_ATTR, CXX14_ATTR.replace(" [[deprecated]]", ""),

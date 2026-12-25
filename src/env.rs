@@ -134,7 +134,7 @@ pub const ALL: [SpecVar; 4] = [VERSION, INFO, SYMMETRIC_SIZE, DEBUG];
 /// The version line [`VERSION`] prints.
 pub fn version_line() -> String {
     format!(
-        "openshmem-rs {} (OpenSHMEM 1.3, {} transport)",
+        "openshmem-rs {} (OpenSHMEM 1.4, {} transport)",
         env!("CARGO_PKG_VERSION"),
         TRANSPORT
     )
@@ -274,7 +274,9 @@ mod tests {
         let line = version_line();
         assert!(line.starts_with("openshmem-rs "), "{line}");
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
-        assert!(line.contains("OpenSHMEM 1.3"), "{line}");
+        // The version libopenshmem's shmem.h and shmem_info_get_version name
+        // (the 1.4 claim, #149).
+        assert!(line.contains("OpenSHMEM 1.4,"), "{line}");
         assert!(line.contains(TRANSPORT), "{line}");
         assert!(!line.contains('\n'));
     }

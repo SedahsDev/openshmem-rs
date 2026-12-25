@@ -8,6 +8,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **The OpenSHMEM 1.4 conformance claim (#149, slice 22).**
+  `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION` are now 1 / 4 (the
+  `_SHMEM_*` aliases follow), `shmem_info_get_version` returns 1, 4 (a
+  unit test checks it against the header), and the `SHMEM_VERSION` /
+  `SMA_VERSION` line names OpenSHMEM 1.4. `tools/conformance_run.sh` is the
+  1.4 evidence matrix: every matrix configuration (C1-C4, N1, N2) also runs
+  the 1.4 specification examples (`SPEC_VERSION=1.4`, suite
+  `spec_examples14`) and SOS v1.4.5 `test/unit` (`SOS_SUITE=unit145`, suite
+  `sos_unit145`), so the separate recorded `SOS145` configuration is gone
+  (`CONFIGS=SOS145` is now refused). M1 and M3 are gated: a MULTIPLE row
+  that is NOTRUN, BUILDFAIL or FAIL fails the run. N1 and N2 and the C1/C3
+  `serialized` suite stay recorded, not gated. A run on a narrower
+  `CONFIGS` or `NPS` says so in its last line, and the metadata records the
+  configuration list. SOS v1.4.5 `spec-example/shmem_ctx_pipelined_reduce.c`
+  is in scope in `tools/sos_spec_example.tsv` (FUNNELED, as
+  `spec/sos145-scope.txt` already classed it). `tools/sos_tests.sh` now
+  compiles every suite with `-DSHMEM_NO_DEPRECATION_WARNINGS` (the phase's
+  "harnesses pass the opt-out" rule; before, only `unit145` and
+  `multiple145` did). The report lists the 1.4
+  example run's `shmem_ctx` as `deferred` (it runs in M1/M3's `spec_ctx`).
+  The `ctx_rma` scope row clears `OPENSHMEM_RS_FI_PROGRESS` so C4's exported
+  `=auto` does not make that row refuse to pass. The run of record is
+  `docs/conformance/7c807172790133f9a3afc58792f2dfd554b65e64.md`.
+
 - **Typed symmetric slices (#31).** `symheap::malloc_slice::<T>(n)` (and
   `SymHeap::malloc_slice`) returns a `SymSlice<T>` owning `n` elements from
   the symmetric heap: it derefs to `&[T]`/`&mut [T]`, is aligned to

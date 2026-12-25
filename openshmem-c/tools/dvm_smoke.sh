@@ -504,7 +504,10 @@ OUT="$out/ctx_usage" "$here/tools/ctx_usage_check.sh" "${nps[@]}" || fail=1
 # runs with UCX_TLS=tcp,self inline (ignored by a libfabric build, whose
 # caller exports FI_PROVIDER='tcp;ofi_rxm') and
 # OPENSHMEM_RS_PROGRESS_THREAD=0 (ignored without the progress-thread
-# feature); on shared memory the put lands in-call and the row refuses to
+# feature) and without OPENSHMEM_RS_FI_PROGRESS (manual progress even under
+# conformance_run.sh's C4, which exports =auto: provider progress lands the
+# put without the target, and the row then refuses to pass, #149); on shared
+# memory the put lands in-call and the row refuses to
 # pass. Then the handle and stride fatals: a destroyed or invalid handle must
 # be refused with shmem_ctx_quiet's text, zero counts included.
 if ! "$here/bin/oshcc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/ctx_rma" \
@@ -518,7 +521,7 @@ for np in "${nps[@]}"; do
         if [ "$mode" = scope ]; then
             name="ctx_rma/scope-tcp"
             want="ctx_rma scope: PE [0-9]+ ok"
-            UCX_TLS=tcp,self OPENSHMEM_RS_PROGRESS_THREAD=0 timeout 180 \
+            env -u OPENSHMEM_RS_FI_PROGRESS UCX_TLS=tcp,self OPENSHMEM_RS_PROGRESS_THREAD=0 timeout 180 \
                 "$here/bin/oshrun" -np "$np" "$out/ctx_rma" scope > "$log" 2>&1 < /dev/null
         else
             name="ctx_rma/ok"
