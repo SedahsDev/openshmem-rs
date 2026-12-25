@@ -112,6 +112,11 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "OutstandingRequests nb-request teardown ledger (process-private AtomicUsize)",
     ),
     (
+        "src/coll.rs",
+        "self.0.swap(",
+        "process-private collective entry gate (#189)",
+    ),
+    (
         "src/init.rs",
         "HOT.swap(",
         "finalize takes the hot-snapshot pointer out of its process-private static",

@@ -769,6 +769,9 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
             .client
             .clone();
         let runtime = match crate::coll::Runtime::new(client, rank, size) {
+            // `Arc` for co-ownership by `STATE` and `HOT`, not for concurrent
+            // use: `coll::COLLECTIVES` guards the handles (#189).
+            #[allow(clippy::arc_with_non_send_sync)]
             Ok(runtime) => Arc::new(runtime),
             Err(error) => {
                 if let Some(failed_state) = state.take() {
