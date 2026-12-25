@@ -32,7 +32,18 @@
 //! - Stack and `malloc` memory, thread-local storage, and read-only data:
 //!   `const` objects live in `.rodata`, or in `.data.rel.ro` when they
 //!   need a load-time relocation (`int *const p = &x;`), and that section
-//!   lies in the `PT_GNU_RELRO` range [`crate::dataseg`] subtracts.
+//!   lies in the `PT_GNU_RELRO` range [`crate::dataseg`] drops. That range
+//!   is removed from the writable `PT_LOAD` and its start is rounded down
+//!   to a page boundary, so whether any RELRO byte is registered depends on
+//!   the layout: when RELRO is a prefix of that `PT_LOAD` and its end is not
+//!   page-aligned, the round-down can include trailing RELRO bytes; when
+//!   RELRO ends page-aligned (gcc 14 `-fPIE -pie -z relro` does this) no
+//!   RELRO byte is registered; and when RELRO is its own writable `PT_LOAD`
+//!   it is skipped whole and the round-down applies to the next segment's
+//!   start, so the extra bytes are a gap that is not RELRO (see
+//!   `src/dataseg.rs` tests `gnu_ld_layout_drops_the_leading_relro_part`
+//!   and `lld_layout_skips_the_relro_segment`; `openshmem-c/README.md`
+//!   "const objects are not symmetric" has the same text).
 //!
 //! [`resolve`] reports such an address as [`Error::Usage`].
 //!

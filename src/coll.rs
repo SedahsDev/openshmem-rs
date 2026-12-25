@@ -158,15 +158,32 @@ pub(crate) struct Runtime {
     _lib: UccLib,
     _oob: Box<OobState>,
 }
-// SAFETY: UCC team/context operations are issued from the crate's
-// externally-serialized call surface (SHMEM's model: one logical thread of
-// control per PE — see `crate::init`'s module docs), so the runtime is
-// never touched concurrently. `Send` is required because the runtime may
-// move between the initializing and finalizing threads through the
-// lifecycle state; `Sync` is required because the immutable `HotContext`
-// snapshot `Arc`-shares it for lock-free collective entry points (nothing
-// dereferences it concurrently — the snapshot is a resolution mechanism,
-// not a parallelism one).
+// SAFETY: `Runtime` holds ucc-rs handles that are `Rc`-based and therefore
+// `!Send + !Sync` by auto-trait (see ucc-rs `UccTeam`/`UccContext`/
+// `UccLib`), so these impls are the only ones and are load-bearing.
+//
+// `Send`: the runtime moves between the initializing and finalizing threads
+// through the lifecycle state, which is exclusive access, so moving it is
+// sound.
+//
+// `Sync`: this is the one that needs a real argument, and the honest
+// statement is that it is only sound if collective calls are externally
+// serialized. The hot path does take `&Runtime` and then (a) clones the
+// team's `Rc` in `CollectiveBuilder::init` (ucc-rs collective.rs:509) and
+// (b) calls `ucc_context_progress` from `runtime.context` (coll.rs:334),
+// neither of which is a synchronized operation on an `Rc` or a C handle.
+// That is fine only if no two threads enter these through `&Runtime` at
+// once. The crate elsewhere claims SHMEM_THREAD_MULTIPLE permits concurrent
+// calls (see `src/init.rs` and content/threads_intro.tex), and there is no
+// crate lock around collective posting, so this `Sync` impl currently
+// rests on an external-serialization contract the code does not enforce.
+// It is therefore NOT asserted here as proven sound: either add a lock
+// around collective posting (or otherwise serialize `barrier`/collectives)
+// and keep `Sync`, or drop this impl and let `HotContext`/the snapshot
+// not be shared across threads. Until that is decided, treat concurrent
+// collective calls from multiple threads as unsupported. The
+// `runtime_is_send_sync` test pins the current bounds only; it does not
+// establish soundness.
 unsafe impl Send for Runtime {}
 unsafe impl Sync for Runtime {}
 
@@ -1357,6 +1374,20 @@ pub fn reduce_scatter_block_nb<T: Pod>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins the trait bounds that the `unsafe impl Send + Sync for Runtime`
+    /// depends on: `Runtime` is `!Send`/`!Sync` by auto-trait (its ucc fields
+    /// are `Rc`-based), so the manual impl is what makes these bounds hold.
+    /// This test does NOT establish that the `Sync` impl is sound — it only
+    /// fails if the impl or the bounds disappear. See the SAFETY block for
+    /// the open external-serialization question.
+    #[cfg(feature = "collectives")]
+    #[test]
+    fn runtime_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Runtime>();
+    }
+
     #[test]
     fn public_symbols_compile() {
         let _: fn() -> Result<()> = barrier;

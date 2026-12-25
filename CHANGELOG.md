@@ -32,6 +32,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `=auto` does not make that row refuse to pass. The run of record is
   `docs/conformance/7c807172790133f9a3afc58792f2dfd554b65e64.md`.
 
+- **Typed symmetric slices (#31).** `symheap::malloc_slice::<T>(n)` (and
+  `SymHeap::malloc_slice`) returns a `SymSlice<T>` owning `n` elements from
+  the symmetric heap: it derefs to `&[T]`/`&mut [T]`, is aligned to
+  `align_of::<T>`, and frees the block to the heap's free list on drop.
+  `SymSlice::sym_addr`/`sym_addr_at` hand the symmetric address(es) to
+  `rma::put`/`get`/atomics, so an application `Vec<u64>`-style table no
+  longer needs `ucx-sys`, `malloc_local_ptr`, or a hand-computed offset.
+  The memory is uninitialized on return (initialize before reading); the
+  heap segment is registered until `finalize`, after which the mapping is
+  reclaimed, as with `shmem_malloc`/`shmem_free` (there is no per-allocation
+  unmap). `T` must implement `symheap::UnsafeValidSliceElem` (the ten
+  `rma::Pod` scalars do).
+
 - **MULTIPLE claim rows M1 and M3 (#152, slice 27).**
   `tools/conformance_run.sh` records two MULTIPLE configurations, not gated
   until slice 22: M1 is the C2 library (`progress-thread`, `UCX_TLS=tcp,self`)
@@ -99,6 +112,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per PE in C).
 
 ### Fixed
+
+- **Barrier signals are flushed before return (#154).** `shmem_barrier`
+  quieted user RMA, posted its dissemination AMOs, and returned. On UCX
+  those AMOs are `ucp_atomic_post`, which can return while the operation
+  is still queued, and the wait does no further progress when the inbound
+  count is already satisfied. The default build has no progress thread, so
+  a PE that then left the library (the `peer_failure` leaver's 100 ms
+  sleep, then SIGKILL) dropped the signal. At np 4 under the default
+  transport that left PE 0 and PE 2 spinning in the opening barrier; PE 1
+  had reached the put loop and was aborted inside UCX (`cma_ep.c`
+  `process_vm_writev`, rc 134), which is a local fatal handler, not a PMIx
+  event, and the wait does not poll PMIx. `barrier` now quiets again after
+  the signals, so they are remotely visible before any member returns.
+  `sync` is unchanged (it must not complete user RMA).
+  `peer_failure_check.sh` repeats the np=4 kill row `NP4_KILL_REPEATS`
+  times (default 20), each still under the 120 s timeout.
 
 - **libfabric: contexts no longer stop at 48 per PE (#176).** Every
   counter the libfabric backend opens (the default endpoint's TX and RX

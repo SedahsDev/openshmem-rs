@@ -351,10 +351,18 @@ on any of these:
     `int *const p = &x;` or a `const char *const names[]` table, go to
     `.data.rel.ro` in a PIE: inside the `PT_GNU_RELRO` range, which the
     dynamic linker makes read-only after relocation and which the
-    registered segment excludes (it is the writable `PT_LOAD` minus that
-    range, widened down to a page boundary; only RELRO bytes on the page
-    the writable data starts on, which stays writable, are covered). A
-    writable pointer such as `int *p = &x;` stays in `.data` and is
+    registered segment drops. `writable_data_range` removes the leading
+    RELRO part of the writable `PT_LOAD` and rounds the remaining start
+    down to a page boundary, so whether any RELRO byte is registered
+    depends on the layout: when RELRO is a prefix of that `PT_LOAD` and
+    its end is not page-aligned, the round-down can pull in trailing RELRO
+    bytes; when RELRO ends on a page boundary (gcc 14 `-fPIE -pie -z relro`
+    does this) no RELRO byte is registered; and when RELRO is its own
+    writable `PT_LOAD` it is skipped whole and the round-down applies to
+    the next segment's start, leaving a gap that is not RELRO. See
+    `src/dataseg.rs` tests `gnu_ld_layout_drops_the_leading_relro_part`
+    and `lld_layout_skips_the_relro_segment`. A writable pointer such as
+    `int *p = &x;` stays in `.data` and is
     symmetric. (Section placement checked with gcc 14, `-fPIE -pie
     -z relro`.)
   - The segment is registered in place, never UCX-allocated. Under
