@@ -375,7 +375,7 @@ fn reduce_counts(count: usize) -> (u64, u64) {
 /// lifecycle mutex exists anywhere on the collective path, so the #43
 /// self-deadlock class (a wait loop re-entering the lifecycle state) cannot
 /// occur by construction.
-fn wait<T: Transport>(transport: &T, context: &UccContext, mut op: UccCollective) -> Result<()> {
+fn wait<T: Transport>(transport: &T, context: &UccContext, op: UccCollective) -> Result<()> {
     loop {
         match op.test().map_err(map_ucc)? {
             true => return op.finalize().map_err(map_ucc),
@@ -503,7 +503,7 @@ impl<'a> CollectiveRequest<'a> {
             });
             return Ok(false);
         }
-        let mut op = self.op.take().expect("checked above");
+        let op = self.op.take().expect("checked above");
         op.finalize().map_err(map_ucc)?;
         if let Some((destination, count, decode)) = self.destination {
             decode(
