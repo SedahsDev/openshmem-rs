@@ -85,3 +85,4 @@ device = []
 progress-thread = []
 
 [dev-dependencies]
+static_assertions = "1"

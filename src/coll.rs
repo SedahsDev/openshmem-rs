@@ -8,6 +8,11 @@
 //! or drive progress until completion with [`CollectiveRequest::wait`]. The
 //! non-blocking UCC path is feature-gated; UCX tag-matching fallback collectives
 //! remain future work.
+//!
+//! The program must order collective calls across threads (OpenSHMEM
+//! `threads_intro.tex` item 5). A call that overlaps another thread's returns
+//! [`Error::Usage`] without touching UCC. Polling and waiting on a request
+//! count as calls.
 #![cfg(feature = "collectives")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -17,7 +22,11 @@ use crate::{
     transport::{Transport, WorkerProgress},
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
-use std::{ffi::c_void, ptr};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use ucc::{
     UccError, UccStatus,
     collective::{CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
@@ -158,34 +167,58 @@ pub(crate) struct Runtime {
     _lib: UccLib,
     _oob: Box<OobState>,
 }
-// SAFETY: `Runtime` holds ucc-rs handles that are `Rc`-based and therefore
-// `!Send + !Sync` by auto-trait (see ucc-rs `UccTeam`/`UccContext`/
-// `UccLib`), so these impls are the only ones and are load-bearing.
-//
-// `Send`: the runtime moves between the initializing and finalizing threads
-// through the lifecycle state, which is exclusive access, so moving it is
-// sound.
-//
-// `Sync`: this is the one that needs a real argument, and the honest
-// statement is that it is only sound if collective calls are externally
-// serialized. The hot path does take `&Runtime` and then (a) clones the
-// team's `Rc` in `CollectiveBuilder::init` (ucc-rs collective.rs:509) and
-// (b) calls `ucc_context_progress` from `runtime.context` (coll.rs:334),
-// neither of which is a synchronized operation on an `Rc` or a C handle.
-// That is fine only if no two threads enter these through `&Runtime` at
-// once. The crate elsewhere claims SHMEM_THREAD_MULTIPLE permits concurrent
-// calls (see `src/init.rs` and content/threads_intro.tex), and there is no
-// crate lock around collective posting, so this `Sync` impl currently
-// rests on an external-serialization contract the code does not enforce.
-// It is therefore NOT asserted here as proven sound: either add a lock
-// around collective posting (or otherwise serialize `barrier`/collectives)
-// and keep `Sync`, or drop this impl and let `HotContext`/the snapshot
-// not be shared across threads. Until that is decided, treat concurrent
-// collective calls from multiple threads as unsupported. The
-// `runtime_is_send_sync` test pins the current bounds only; it does not
-// establish soundness.
-unsafe impl Send for Runtime {}
-unsafe impl Sync for Runtime {}
+// No manual `Send`/`Sync`: the single-mode ucc-rs handles are neither, so
+// `Runtime` is neither (#189). That alone does not keep it on one thread:
+// `init::HOT` is a `static AtomicPtr`, which is `Sync` for any pointee, so
+// `with_hot` hands `&Runtime` to every caller. What prevents a data race is
+// `COLLECTIVES`, which every path to these handles must enter.
+
+/// Admits one thread at a time to the UCC handles.
+///
+/// OpenSHMEM makes the program order its collective calls at SERIALIZED and
+/// MULTIPLE (`threads_intro.tex` item 5), so an overlap is a program error.
+/// It is reported instead of waited out: a lock would hide the missing order,
+/// and PEs could then post their collectives in different orders and hang.
+///
+/// This rules out concurrent use only. UCC documents `UCC_THREAD_SINGLE`, the
+/// mode used here, for programs with one thread; ordered calls from several
+/// threads are outside that text and need the multi-mode handles.
+struct EntryGate(AtomicBool);
+
+static COLLECTIVES: EntryGate = EntryGate(AtomicBool::new(false));
+
+impl EntryGate {
+    fn enter(&self) -> Result<Entered<'_>> {
+        if self.0.swap(true, Ordering::Acquire) {
+            return Err(Error::Usage(
+                "collective call overlaps another thread's; order collective calls across threads",
+            ));
+        }
+        Ok(Entered(self))
+    }
+}
+
+/// Holds an [`EntryGate`] until dropped.
+struct Entered<'a>(&'a EntryGate);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
+    }
+}
+
+/// The [`Runtime`], usable only while [`COLLECTIVES`] is held.
+struct EnteredRuntime<'a> {
+    runtime: &'a Runtime,
+    _entered: Entered<'static>,
+}
+
+impl std::ops::Deref for EnteredRuntime<'_> {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        self.runtime
+    }
+}
 
 impl Runtime {
     pub(crate) fn new(client: pmix::PmixClient, rank: u32, size: usize) -> Result<Self> {
@@ -229,12 +262,20 @@ fn map_ucc(status: ucc::UccStatus) -> Error {
     Error::Ucc(status)
 }
 
-/// The UCC runtime from the immutable hot snapshot (see
+/// Enter the UCC runtime from the immutable hot snapshot (see
 /// [`crate::init::with_hot`]); created at init, never mutated afterwards.
-fn runtime(hot: &crate::init::HotContext) -> Result<&Runtime> {
-    hot.collectives
+///
+/// This is the only reader of `HotContext::collectives`, so no collective can
+/// reach the handles without the gate.
+fn runtime(hot: &crate::init::HotContext) -> Result<EnteredRuntime<'_>> {
+    let runtime = hot
+        .collectives
         .as_deref()
-        .ok_or(Error::Internal("collectives are not initialized"))
+        .ok_or(Error::Internal("collectives are not initialized"))?;
+    Ok(EnteredRuntime {
+        runtime,
+        _entered: COLLECTIVES.enter()?,
+    })
 }
 
 /// Team size as `usize` for count arithmetic.
@@ -361,14 +402,10 @@ type Destination = (*mut u8, usize, CopyBack);
 /// completion and may be polled with [`Self::test`] or completed with [`Self::wait`].
 ///
 /// `op` is the posted operation with its buffer borrow erased by [`detach_op`];
-/// the buffers it points into are the ones held in `buffers`. Field order
-/// (`op` first, `buffers` after) only gives the required sequencing for a
-/// TERMINAL request: ucc-rs's `UccCollective::drop` finalizes a terminal
-/// request, and only then do the buffers drop. For a request dropped while
-/// still in flight, ucc-rs leaks the raw UCC request — which keeps pointing
-/// into `buffers` — so the buffers must be leaked too instead of freed;
-/// [`Drop for CollectiveRequest`] does exactly that. Field order alone does
-/// NOT preserve the invariant in that case.
+/// the buffers it points into are the ones held in `buffers`. A TERMINAL
+/// request is finalized before the buffers drop. A request dropped while still
+/// in flight leaks the raw UCC request, which keeps pointing into `buffers`,
+/// so the buffers are leaked too. [`Drop for CollectiveRequest`] does both.
 pub struct CollectiveRequest<'a> {
     op: Option<UccCollective<'static>>,
     context: UccContext,
@@ -389,8 +426,8 @@ pub struct CollectiveRequest<'a> {
 /// `UccCollective<'a>` borrows its operation buffers only in the type system
 /// (`PhantomData`); the raw UCC request holds plain pointers into them, and
 /// UCC requires the buffers to stay live until the request is finalized.
-/// `CollectiveRequest` stores those same buffers in `buffers` — declared after
-/// `op` so they outlive it — and keeps them until completion (or, if the
+/// `CollectiveRequest` stores those same buffers in `buffers` and keeps them
+/// until completion (or, if the
 /// request is dropped in flight, deliberately leaks them; see
 /// [`Drop for CollectiveRequest`]). The invariant the lifetime encodes is
 /// therefore preserved structurally for terminal requests and by the drop
@@ -436,9 +473,18 @@ impl<'a> CollectiveRequest<'a> {
 
     /// Poll without blocking. Returns false while UCC still needs progress.
     ///
-    /// Non-blocking requests are currently intended for single-threaded use:
-    /// this method drives progress outside the lifecycle mutex.
+    /// Returns [`Error::Usage`] if another thread is inside a collective call.
+    /// The request is unchanged and can be polled again.
     pub fn test(&mut self) -> Result<bool> {
+        if self.op.is_none() {
+            return Ok(true);
+        }
+        let entered = COLLECTIVES.enter()?;
+        self.poll(&entered)
+    }
+
+    /// [`Self::test`] for a caller that has entered [`COLLECTIVES`].
+    fn poll(&mut self, _entered: &Entered<'_>) -> Result<bool> {
         let Some(op) = self.op.as_ref() else {
             return Ok(true);
         };
@@ -472,8 +518,16 @@ impl<'a> CollectiveRequest<'a> {
     }
 
     /// Drive UCC progress until completion.
+    ///
+    /// Counts as one collective call for its whole duration: collective calls
+    /// from other threads fail until it returns. Fails like [`Self::test`] if
+    /// another thread is already inside one.
     pub fn wait(&mut self) -> Result<()> {
-        while !self.test()? {}
+        if self.op.is_none() {
+            return Ok(());
+        }
+        let entered = COLLECTIVES.enter()?;
+        while !self.poll(&entered)? {}
         Ok(())
     }
 
@@ -521,22 +575,28 @@ impl Drop for CollectiveRequest<'_> {
     /// pointer in `destination` (the request is being abandoned, and the
     /// write may never happen) and freeing the buffers (the hazard above).
     ///
-    /// Terminal requests keep the ordinary field drop order: `op` drops
-    /// first and ucc-rs finalizes a terminal request there (`completed` or
-    /// a non-INPROGRESS raw status), before `buffers` drops.
+    /// Terminal requests are finalized by ucc-rs when `op` drops, before
+    /// `buffers` drops. That call needs the gate, so `op` is dropped here and
+    /// not as a field. If another thread is inside a collective call, `op` can
+    /// be neither tested nor finalized, and waiting could deadlock with that
+    /// thread; the request is then abandoned like an in-flight one.
     fn drop(&mut self) {
-        let in_flight = match self.op.as_ref() {
-            // Ok(false) = UCC_INPROGRESS / UCC_OPERATION_INITIALIZED: still
-            // running, so ucc-rs will leak the request when `op` drops below.
-            // Ok(true) or Err(..) = terminal; ucc-rs finalizes it on drop and
-            // the ordinary field order below is sound.
-            Some(op) => matches!(op.test(), Ok(false)),
-            None => false,
+        let Some(op) = self.op.take() else {
+            return;
         };
-        if in_flight {
+        let entered = COLLECTIVES.enter();
+        // Ok(false) = UCC_INPROGRESS / UCC_OPERATION_INITIALIZED: still
+        // running, so ucc-rs leaks the request when `op` drops. Ok(true) or
+        // Err(..) = terminal; ucc-rs finalizes it.
+        let abandoned = entered.is_err() || matches!(op.test(), Ok(false));
+        if abandoned {
             // Leak the buffers (the Vec allocation included) so the leaked
             // UCC request cannot point at freed memory.
             std::mem::forget(std::mem::take(&mut self.buffers));
+        }
+        match entered {
+            Ok(_entered) => drop(op),
+            Err(_) => std::mem::forget(op),
         }
     }
 }
@@ -579,10 +639,7 @@ fn decode<T: Pod>(bytes: &[u8], values: &mut [T]) -> Result<()> {
 /// Synchronize all PEs in the process-global UCC team.
 pub fn barrier() -> Result<()> {
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         let mut stub = [0u8];
         let op = CollectiveBuilder::new(UccCollectiveType::Barrier)
             .with_inplace(&mut stub)
@@ -600,10 +657,7 @@ pub fn broadcast<T: Pod>(root: usize, values: &mut [T]) -> Result<()> {
     }
     let mut bytes = encode(values)?;
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         if root >= runtime.team.size().map_err(map_ucc)? as usize {
             return Err(Error::Usage("broadcast root is outside the UCC team"));
         }
@@ -625,10 +679,7 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
         return Err(Error::Usage("collective contribution must be non-empty"));
     }
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         let send = encode(values)?;
         let ranks = runtime.team.size().map_err(map_ucc)? as usize;
         let mut recv = vec![
@@ -674,10 +725,7 @@ pub fn reduce<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<()> {
     }
     let mut bytes = encode(values)?;
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         let operation = CollectiveBuilder::new(UccCollectiveType::Allreduce)
             .with_inplace(&mut bytes)
             .with_count(values.len() as u64)
@@ -706,7 +754,7 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
     let send = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if root >= ranks {
             return Err(Error::Usage("gather root is outside the UCC team"));
         }
@@ -773,7 +821,7 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
     }
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
@@ -839,7 +887,7 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
     let bytes = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if root >= ranks {
             return Err(Error::Usage("reduce root is outside the UCC team"));
         }
@@ -879,7 +927,7 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
     let send = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
                 "alltoall length must divide evenly by the team size",
@@ -927,7 +975,7 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
     let send = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
                 "reduce-scatter length must divide evenly by the team size",
@@ -965,10 +1013,7 @@ pub fn reduce_scatter_block<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<
 /// Post a barrier without waiting for completion.
 pub fn barrier_nb() -> Result<CollectiveRequest<'static>> {
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         let mut stub = vec![0u8];
         let op = CollectiveBuilder::new(UccCollectiveType::Barrier)
             .with_inplace(&mut stub)
@@ -998,10 +1043,7 @@ pub fn broadcast_nb<T: Pod>(root: usize, values: &mut [T]) -> Result<CollectiveR
         decode_to::<T> as fn(&[u8], *mut u8, usize) -> Result<()>,
     );
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         if root >= runtime.team.size().map_err(map_ucc)? as usize {
             return Err(Error::Usage("broadcast root is outside the UCC team"));
         }
@@ -1030,10 +1072,7 @@ pub fn collect_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
         return Err(Error::Usage("collective contribution must be non-empty"));
     }
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         let send = encode(values)?;
         let ranks = runtime.team.size().map_err(map_ucc)? as usize;
         let recv_len = send
@@ -1081,10 +1120,7 @@ pub fn reduce_nb<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<Collect
         decode_to::<T> as fn(&[u8], *mut u8, usize) -> Result<()>,
     );
     crate::init::with_hot(|hot| {
-        let runtime = hot
-            .collectives
-            .as_ref()
-            .ok_or(Error::Internal("collectives are not initialized"))?;
+        let runtime = runtime(hot)?;
         let operation = CollectiveBuilder::new(UccCollectiveType::Allreduce)
             .with_inplace(&mut bytes)
             .with_count(values.len() as u64)
@@ -1114,7 +1150,7 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
     let send = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if root >= ranks {
             return Err(Error::Usage("gather root is outside the UCC team"));
         }
@@ -1168,7 +1204,7 @@ pub fn scatter_nb<T: Pod>(
     }
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if root >= ranks {
             return Err(Error::Usage("scatter root is outside the UCC team"));
         }
@@ -1238,7 +1274,7 @@ pub fn reduce_rooted_nb<T: Pod>(
     let bytes = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if root >= ranks {
             return Err(Error::Usage("reduce root is outside the UCC team"));
         }
@@ -1284,7 +1320,7 @@ pub fn alltoall_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
     let send = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
                 "alltoall length must divide evenly by the team size",
@@ -1330,7 +1366,7 @@ pub fn reduce_scatter_nb<T: Pod>(
     let send = encode(values)?;
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let ranks = team_size(runtime)?;
+        let ranks = team_size(&runtime)?;
         if values.len() % ranks != 0 {
             return Err(Error::Usage(
                 "reduce-scatter length must divide evenly by the team size",
@@ -1375,17 +1411,55 @@ pub fn reduce_scatter_block_nb<T: Pod>(
 mod tests {
     use super::*;
 
-    /// Pins the trait bounds that the `unsafe impl Send + Sync for Runtime`
-    /// depends on: `Runtime` is `!Send`/`!Sync` by auto-trait (its ucc fields
-    /// are `Rc`-based), so the manual impl is what makes these bounds hold.
-    /// This test does NOT establish that the `Sync` impl is sound — it only
-    /// fails if the impl or the bounds disappear. See the SAFETY block for
-    /// the open external-serialization question.
-    #[cfg(feature = "collectives")]
+    /// Pins the auto-trait bounds only. `HOT` still shares `Runtime` across
+    /// threads; the gate tests below cover the actual exclusion.
     #[test]
-    fn runtime_is_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Runtime>();
+    fn ucc_holders_are_not_send_or_sync() {
+        static_assertions::assert_not_impl_any!(Runtime: Send, Sync);
+        static_assertions::assert_not_impl_any!(CollectiveRequest<'static>: Send, Sync);
+    }
+
+    #[test]
+    fn entry_gate_refuses_an_overlapping_thread_and_reopens() {
+        let gate = EntryGate(AtomicBool::new(false));
+        let refused = |gate: &EntryGate| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| matches!(gate.enter(), Err(Error::Usage(_))))
+                    .join()
+                    .unwrap()
+            })
+        };
+        let entered = gate.enter().unwrap();
+        assert!(refused(&gate));
+        // A refused entry must not release the holder's.
+        assert!(refused(&gate));
+        drop(entered);
+        assert!(!refused(&gate));
+        drop(gate.enter().unwrap());
+    }
+
+    #[test]
+    fn entry_gate_excludes_under_contention() {
+        let gate = EntryGate(AtomicBool::new(false));
+        let inside = AtomicBool::new(false);
+        let entries = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        if let Ok(_entered) = gate.enter() {
+                            assert!(!inside.load(Ordering::Relaxed));
+                            inside.store(true, Ordering::Relaxed);
+                            std::hint::spin_loop();
+                            inside.store(false, Ordering::Relaxed);
+                            entries.store(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(entries.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1657,6 +1731,75 @@ mod tests {
         // finalize() requires every nb request to be dropped first (see
         // `finalize`'s documentation).
         drop(follow_up);
+        crate::init::finalize().unwrap();
+    }
+
+    /// #189: PE 0 overlaps its own collectives from two threads. One thread
+    /// sits in `barrier` while the main thread tries a barrier, polls a pending
+    /// request and drops another; each must be refused without touching UCC.
+    /// The other PEs stay out of the barrier until PE 0 writes a marker file,
+    /// so the overlap does not depend on timing.
+    #[test]
+    #[ignore = "requires DVM + UCC, at least 2 PEs"]
+    fn dvm_overlapping_collectives_are_refused() {
+        use crate::thread::ThreadLevel;
+        let provided = crate::init::init_thread(ThreadLevel::Serialized).unwrap();
+        assert!(provided >= ThreadLevel::Serialized);
+        let rank = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap() as usize;
+        assert!(n >= 2, "a lone PE cannot be held inside a barrier");
+        let job = std::env::var("PMIX_NAMESPACE").unwrap();
+        let marker = std::env::temp_dir().join(format!("osh-189-{}", job.replace('/', "_")));
+        let expected: Vec<u8> = (0..n).map(|pe| pe as u8 + 1).collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let overlaps =
+            |result: Result<()>| matches!(result, Err(Error::Usage(m)) if m.contains("overlaps"));
+
+        let mut kept = collect_nb(&[rank as u8 + 1]).unwrap();
+        let dropped = collect_nb(&[rank as u8 + 1]).unwrap();
+        if rank == 0 {
+            std::thread::scope(|scope| {
+                let blocked = scope.spawn(barrier);
+                while !COLLECTIVES.0.load(Ordering::Relaxed) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "barrier never entered"
+                    );
+                    std::thread::yield_now();
+                }
+                let refused = [
+                    overlaps(barrier()),
+                    overlaps(barrier_nb().map(drop)),
+                    overlaps(kept.test().map(drop)),
+                    overlaps(kept.wait()),
+                ];
+                drop(dropped);
+                let still_blocked = !blocked.is_finished();
+                std::fs::write(&marker, b"").unwrap();
+                blocked.join().unwrap().unwrap();
+                assert_eq!(refused, [true; 4]);
+                assert!(
+                    still_blocked,
+                    "the barrier ended before the overlap was tried"
+                );
+            });
+        } else {
+            while !marker.exists() {
+                assert!(std::time::Instant::now() < deadline, "PE 0 never signalled");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            barrier().unwrap();
+            drop(dropped);
+        }
+        // The refusals left both the team and the kept request usable.
+        kept.wait().unwrap();
+        assert_eq!(kept.result::<u8>().unwrap(), expected);
+        assert_eq!(collect(&[rank as u8 + 1]).unwrap(), expected);
+        drop(kept);
+        barrier().unwrap();
+        if rank == 0 {
+            std::fs::remove_file(&marker).unwrap();
+        }
         crate::init::finalize().unwrap();
     }
 
