@@ -768,7 +768,7 @@ fn init_with_level(level: crate::thread::ThreadLevel) -> Result<()> {
             .expect("state was just installed")
             .client
             .clone();
-        let runtime = match crate::coll::Runtime::new(client, rank, size) {
+        let runtime = match crate::coll::Runtime::new(client, rank, size, level) {
             // `Arc` for co-ownership by `STATE` and `HOT`, not for concurrent
             // use: `coll::COLLECTIVES` guards the handles (#189).
             #[allow(clippy::arc_with_non_send_sync)]

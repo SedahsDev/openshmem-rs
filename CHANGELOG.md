@@ -113,14 +113,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **UCC runs in multi-threaded mode at SERIALIZED and MULTIPLE.** The
+  `collectives` feature always asked UCC for single-threaded mode, which UCC
+  documents only for programs with one thread. UCC needs a UCX built with
+  `--enable-mt` for the multi-threaded mode. At SERIALIZED on any other UCX,
+  collectives work as before, in single-threaded mode.
 - **Overlapping UCC collective calls are refused (#189).** With the
   `collectives` feature, two threads could enter the same UCC handles through
   `&Runtime` from safe code. `coll::*` calls, and `test`/`wait` on a
   `CollectiveRequest`, now return `Error::Usage` when another thread is inside
   one. The program must order them, as OpenSHMEM requires at SERIALIZED and
   MULTIPLE. The manual `unsafe impl Send + Sync for Runtime` is removed.
-  Ordered calls from several threads work as before, but UCC is still
-  initialized in `UCC_THREAD_SINGLE`.
+  Ordered calls from several threads work as before.
 - **Barrier signals are flushed before return (#154).** `shmem_barrier`
   quieted user RMA, posted its dissemination AMOs, and returned. On UCX
   those AMOs are `ucp_atomic_post`, which can return while the operation
