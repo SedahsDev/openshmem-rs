@@ -29,7 +29,7 @@ use std::{
 };
 use ucc::{
     UccError, UccStatus,
-    collective::{CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
+    collective::{Buffers, CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
     context::UccContext,
     lib_init::UccLib,
     team::{UccOobColl, UccTeam, UccTeamParams},
@@ -361,7 +361,7 @@ fn reduce_counts(count: usize) -> (u64, u64) {
     (count as u64, count as u64)
 }
 
-/// Wait for a posted UCC collective to complete.
+/// Wait for a posted UCC collective to complete, and take back its buffers.
 ///
 /// Delegates the status policy to ucc-rs's `UccCollective::test()` (ucc-rs#17):
 /// `UCC_OK` means complete, `UCC_INPROGRESS`/`UCC_OPERATION_INITIALIZED` mean
@@ -375,7 +375,7 @@ fn reduce_counts(count: usize) -> (u64, u64) {
 /// lifecycle mutex exists anywhere on the collective path, so the #43
 /// self-deadlock class (a wait loop re-entering the lifecycle state) cannot
 /// occur by construction.
-fn wait<T: Transport>(transport: &T, context: &UccContext, op: UccCollective) -> Result<()> {
+fn wait<T: Transport>(transport: &T, context: &UccContext, op: UccCollective) -> Result<Buffers> {
     loop {
         match op.test().map_err(map_ucc)? {
             true => return op.finalize().map_err(map_ucc),
@@ -398,75 +398,42 @@ fn wait<T: Transport>(transport: &T, context: &UccContext, op: UccCollective) ->
 type CopyBack = fn(&[u8], *mut u8, usize) -> Result<()>;
 type Destination = (*mut u8, usize, CopyBack);
 
-/// A posted collective request. The request keeps operation buffers alive until
-/// completion and may be polled with [`Self::test`] or completed with [`Self::wait`].
+/// A posted collective request, which may be polled with [`Self::test`] or
+/// completed with [`Self::wait`].
 ///
-/// `op` is the posted operation with its buffer borrow erased by [`detach_op`];
-/// the buffers it points into are the ones held in `buffers`. A TERMINAL
-/// request is finalized before the buffers drop. A request dropped while still
-/// in flight leaks the raw UCC request, which keeps pointing into `buffers`,
-/// so the buffers are leaked too. [`Drop for CollectiveRequest`] does both.
+/// `op` owns the operation buffers until it completes. A request dropped while
+/// still in flight leaks them; see [`Drop for CollectiveRequest`].
 pub struct CollectiveRequest<'a> {
-    op: Option<UccCollective<'static>>,
+    op: Option<UccCollective>,
     context: UccContext,
-    buffers: Vec<Vec<u8>>,
+    /// Where to copy the UCC-level result once the operation completes.
     destination: Option<Destination>,
-    result_index: Option<usize>,
-    /// Byte range within `buffers[result_index]` that [`Self::result`]
-    /// decodes — `None` decodes the whole buffer. Used by rooted ops whose
-    /// UCC-level result is larger than this PE's share of it (scatter's
-    /// broadcast carries every PE's block; only this PE's own uniform block
-    /// is the result).
+    /// Whether [`Self::result`] returns the UCC-level result.
+    has_result: bool,
+    /// The UCC-level result, once the operation completed.
+    result: Vec<u8>,
+    /// Byte range within `result` that [`Self::result`] decodes — `None`
+    /// decodes the whole buffer. Used by rooted ops whose UCC-level result is
+    /// larger than this PE's share of it (scatter's broadcast carries every
+    /// PE's block; only this PE's own uniform block is the result).
     result_range: Option<std::ops::Range<usize>>,
     _borrow: std::marker::PhantomData<&'a mut [u8]>,
-}
-
-/// Erase the buffer borrow of a posted collective.
-///
-/// `UccCollective<'a>` borrows its operation buffers only in the type system
-/// (`PhantomData`); the raw UCC request holds plain pointers into them, and
-/// UCC requires the buffers to stay live until the request is finalized.
-/// `CollectiveRequest` stores those same buffers in `buffers` and keeps them
-/// until completion (or, if the
-/// request is dropped in flight, deliberately leaks them; see
-/// [`Drop for CollectiveRequest`]). The invariant the lifetime encodes is
-/// therefore preserved structurally for terminal requests and by the drop
-/// policy for in-flight ones; a self-referential struct simply cannot express
-/// it as a lifetime.
-fn detach_op(op: UccCollective<'_>) -> UccCollective<'static> {
-    // SAFETY: `UccCollective`'s lifetime parameter is `PhantomData` over the
-    // buffer borrow; the stored handle is a raw UCC request. See the method
-    // documentation for the ownership invariant that replaces the lifetime.
-    unsafe { std::mem::transmute::<UccCollective<'_>, UccCollective<'static>>(op) }
 }
 
 impl<'a> CollectiveRequest<'a> {
     fn new(
         context: UccContext,
-        op: UccCollective<'static>,
-        buffers: Vec<Vec<u8>>,
+        op: UccCollective,
         destination: Option<Destination>,
-        result_index: Option<usize>,
-    ) -> Self {
-        Self::ranged(context, op, buffers, destination, result_index, None)
-    }
-
-    /// [`Self::new`] with an explicit [`Self::result`] byte range.
-    fn ranged(
-        context: UccContext,
-        op: UccCollective<'static>,
-        buffers: Vec<Vec<u8>>,
-        destination: Option<Destination>,
-        result_index: Option<usize>,
-        result_range: Option<std::ops::Range<usize>>,
+        has_result: bool,
     ) -> Self {
         Self {
             op: Some(op),
             context,
-            buffers,
             destination,
-            result_index,
-            result_range,
+            has_result,
+            result: Vec::new(),
+            result_range: None,
             _borrow: std::marker::PhantomData,
         }
     }
@@ -504,15 +471,9 @@ impl<'a> CollectiveRequest<'a> {
             return Ok(false);
         }
         let op = self.op.take().expect("checked above");
-        op.finalize().map_err(map_ucc)?;
+        self.result = op.finalize().map_err(map_ucc)?.dst;
         if let Some((destination, count, decode)) = self.destination {
-            decode(
-                self.buffers
-                    .last()
-                    .ok_or(Error::Internal("missing collective buffer"))?,
-                destination,
-                count,
-            )?;
+            decode(&self.result, destination, count)?;
         }
         Ok(true)
     }
@@ -536,20 +497,16 @@ impl<'a> CollectiveRequest<'a> {
         if self.op.is_some() {
             return Err(Error::Usage("collective request is not complete"));
         }
-        let index = self
-            .result_index
-            .ok_or(Error::Usage("request has no collected result"))?;
-        let buffer = self
-            .buffers
-            .get(index)
-            .ok_or(Error::Internal("collected result buffer is missing"))?;
+        if !self.has_result {
+            return Err(Error::Usage("request has no collected result"));
+        }
         let bytes = match &self.result_range {
             // Ops whose result is this PE's share of a larger UCC-level
             // buffer (scatter) decode only their own uniform block.
-            Some(range) => buffer.get(range.clone()).ok_or(Error::Internal(
+            Some(range) => self.result.get(range.clone()).ok_or(Error::Internal(
                 "collective result range is outside its buffer",
             ))?,
-            None => buffer.as_slice(),
+            None => self.result.as_slice(),
         };
         bytes.chunks_exact(T::SIZE).map(T::decode).collect()
     }
@@ -559,42 +516,25 @@ impl Drop for CollectiveRequest<'_> {
     /// A request dropped while its collective is still in flight must not
     /// leave a dangling UCC request behind.
     ///
-    /// Dropping `op` while the operation is still running leaks the raw UCC
-    /// request — ucc-rs's `UccCollective::drop` refuses to finalize a running
-    /// request because that would free state the TL transports still use.
-    /// The leaked request keeps plain pointers into `buffers`, and the UCC
-    /// context it was posted on outlives this request (it is cloned into
-    /// `context` here and also owned by the process-global `Runtime`), so a
-    /// later `progress()` can still complete the leaked request — writing
-    /// into whatever `buffers` points at. Freeing the buffers on this path
-    /// would hand UCC freed memory; leaking them keeps the leaked request
-    /// sound. This leaks memory by design and is the documented cost of
-    /// abandoning an in-flight collective.
+    /// A later `progress()` can still complete such a request and write into
+    /// its buffers. ucc-rs therefore leaks the UCC request, its buffers and a
+    /// clone of the team when `op` drops while running. This leaks memory by
+    /// design and is the documented cost of abandoning an in-flight collective.
     ///
     /// Deliberately NOT done here: copying the result back to the user
     /// pointer in `destination` (the request is being abandoned, and the
-    /// write may never happen) and freeing the buffers (the hazard above).
+    /// write may never happen).
     ///
-    /// Terminal requests are finalized by ucc-rs when `op` drops, before
-    /// `buffers` drops. That call needs the gate, so `op` is dropped here and
-    /// not as a field. If another thread is inside a collective call, `op` can
-    /// be neither tested nor finalized, and waiting could deadlock with that
-    /// thread; the request is then abandoned like an in-flight one.
+    /// Terminal requests are finalized by ucc-rs when `op` drops. That call
+    /// needs the gate, so `op` is dropped here and not as a field. If another
+    /// thread is inside a collective call, `op` can be neither tested nor
+    /// finalized, and waiting could deadlock with that thread; the request is
+    /// then forgotten, which leaks it like an in-flight one.
     fn drop(&mut self) {
         let Some(op) = self.op.take() else {
             return;
         };
-        let entered = COLLECTIVES.enter();
-        // Ok(false) = UCC_INPROGRESS / UCC_OPERATION_INITIALIZED: still
-        // running, so ucc-rs leaks the request when `op` drops. Ok(true) or
-        // Err(..) = terminal; ucc-rs finalizes it.
-        let abandoned = entered.is_err() || matches!(op.test(), Ok(false));
-        if abandoned {
-            // Leak the buffers (the Vec allocation included) so the leaked
-            // UCC request cannot point at freed memory.
-            std::mem::forget(std::mem::take(&mut self.buffers));
-        }
-        match entered {
+        match COLLECTIVES.enter() {
             Ok(_entered) => drop(op),
             Err(_) => std::mem::forget(op),
         }
@@ -640,14 +580,11 @@ fn decode<T: Pod>(bytes: &[u8], values: &mut [T]) -> Result<()> {
 pub fn barrier() -> Result<()> {
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let mut stub = [0u8];
         let op = CollectiveBuilder::new(UccCollectiveType::Barrier)
-            .with_inplace(&mut stub)
-            .with_count(1)
-            .init(&runtime.team)
+            .with_count(0)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)
+        wait(hot.transport.as_ref(), &runtime.context, op).map(drop)
     })
 }
 /// Broadcast a typed buffer from `root`.
@@ -655,23 +592,22 @@ pub fn broadcast<T: Pod>(root: usize, values: &mut [T]) -> Result<()> {
     if values.is_empty() {
         return Err(Error::Usage("collective buffer must be non-empty"));
     }
-    let mut bytes = encode(values)?;
-    crate::init::with_hot(|hot| {
+    let bytes = encode(values)?;
+    let buffers = crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
         if root >= runtime.team.size().map_err(map_ucc)? as usize {
             return Err(Error::Usage("broadcast root is outside the UCC team"));
         }
         let op = CollectiveBuilder::new(UccCollectiveType::Broadcast)
-            .with_inplace(&mut bytes)
+            .with_inplace(bytes)
             .with_count(values.len() as u64)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         wait(hot.transport.as_ref(), &runtime.context, op)
     })?;
-    decode(&bytes, values)
+    decode(&buffers.dst, values)
 }
 /// Gather equal-sized typed contributions in rank order.
 pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
@@ -682,7 +618,7 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
         let runtime = runtime(hot)?;
         let send = encode(values)?;
         let ranks = runtime.team.size().map_err(map_ucc)? as usize;
-        let mut recv = vec![
+        let recv = vec![
             0u8;
             send.len()
                 .checked_mul(ranks)
@@ -697,19 +633,15 @@ pub fn collect<T: Pod>(values: &[T]) -> Result<Vec<T>> {
             .checked_mul(ranks as u64)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
         let op = CollectiveBuilder::new(UccCollectiveType::Allgather)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(values.len() as u64)
             .with_dst_count(total)
             .with_dtype(dtype::<T>())
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)?;
-        recv.chunks_exact(send.len())
-            .map(|chunk| chunk.chunks_exact(T::SIZE).map(T::decode).collect())
-            .collect::<Result<Vec<Vec<T>>>>()
-            .map(|parts| parts.into_iter().flatten().collect())
+        let recv = wait(hot.transport.as_ref(), &runtime.context, op)?.dst;
+        recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
 /// Allreduce in place using the supported subset of OpenSHMEM reductions.
@@ -723,20 +655,19 @@ pub fn reduce<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<()> {
             "reduction operation is not supported for this POD type",
         ));
     }
-    let mut bytes = encode(values)?;
-    crate::init::with_hot(|hot| {
+    let bytes = encode(values)?;
+    let buffers = crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
         let operation = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_inplace(&mut bytes)
+            .with_inplace(bytes)
             .with_count(values.len() as u64)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        operation.post().map_err(map_ucc)?;
         wait(hot.transport.as_ref(), &runtime.context, operation)
     })?;
-    decode(&bytes, values)
+    decode(&buffers.dst, values)
 }
 
 /// Gather equal-sized typed contributions at `root`, in rank order.
@@ -763,7 +694,7 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
         // Non-roots never receive: UCC gather writes `dst` only on the root,
         // so a non-root passes an empty (dangling, aligned) destination and
         // decodes an empty result.
-        let mut recv = if is_root {
+        let recv = if is_root {
             vec![
                 0u8;
                 send.len()
@@ -774,16 +705,15 @@ pub fn gather<T: Pod>(root: usize, values: &[T]) -> Result<Vec<T>> {
             Vec::new()
         };
         let op = CollectiveBuilder::new(UccCollectiveType::Gather)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)?;
+        let recv = wait(hot.transport.as_ref(), &runtime.context, op)?.dst;
         if is_root {
             recv.chunks_exact(T::SIZE).map(T::decode).collect()
         } else {
@@ -840,20 +770,19 @@ pub fn scatter<T: Pod>(root: usize, count: usize, values: &[T]) -> Result<Vec<T>
         // Root posts its whole buffer as the broadcast source; every other
         // PE posts equal scratch the broadcast fills. IN_PLACE makes src and
         // dst the same buffer on every rank, exactly like `broadcast`.
-        let mut buffer = if is_root {
+        let buffer = if is_root {
             encode(values)?
         } else {
             vec![0u8; total_bytes]
         };
         let op = CollectiveBuilder::new(UccCollectiveType::Broadcast)
-            .with_inplace(&mut buffer)
+            .with_inplace(buffer)
             .with_count(total)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)?;
+        let buffer = wait(hot.transport.as_ref(), &runtime.context, op)?.dst;
         // This PE's uniform block, sliced per the ScatterV displacements.
         let start = usize::try_from(displacements[hot.rank as usize])
             .map_err(|_| Error::Usage("scatter buffer overflow"))?
@@ -892,20 +821,19 @@ pub fn reduce_rooted<T: Pod>(op: UccReductionOp, root: usize, values: &mut [T]) 
             return Err(Error::Usage("reduce root is outside the UCC team"));
         }
         let is_root = hot.rank as usize == root;
-        let mut recv = vec![0u8; bytes.len()];
+        let recv = vec![0u8; bytes.len()];
         let (src_count, dst_count) = reduce_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Reduce)
-            .with_src(&bytes)
-            .with_dst(&mut recv)
+            .with_src(bytes)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)?;
+        let recv = wait(hot.transport.as_ref(), &runtime.context, op)?.dst;
         if is_root {
             decode(&recv, values)?;
         }
@@ -933,18 +861,17 @@ pub fn alltoall<T: Pod>(values: &[T]) -> Result<Vec<T>> {
                 "alltoall length must divide evenly by the team size",
             ));
         }
-        let mut recv = vec![0u8; send.len()];
+        let recv = vec![0u8; send.len()];
         let (src_count, dst_count) = alltoall_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Alltoall)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)?;
+        let recv = wait(hot.transport.as_ref(), &runtime.context, op)?.dst;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -985,19 +912,18 @@ pub fn reduce_scatter<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<Vec<T>
         let block_bytes = block
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
-        let mut recv = vec![0u8; block_bytes];
+        let recv = vec![0u8; block_bytes];
         let (src_count, dst_count) = reduce_scatter_counts(values.len(), block);
         let op = CollectiveBuilder::new(UccCollectiveType::ReduceScatter)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
-        wait(hot.transport.as_ref(), &runtime.context, op)?;
+        let recv = wait(hot.transport.as_ref(), &runtime.context, op)?.dst;
         recv.chunks_exact(T::SIZE).map(T::decode).collect()
     })
 }
@@ -1014,19 +940,15 @@ pub fn reduce_scatter_block<T: Pod>(op: UccReductionOp, values: &[T]) -> Result<
 pub fn barrier_nb() -> Result<CollectiveRequest<'static>> {
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let mut stub = vec![0u8];
         let op = CollectiveBuilder::new(UccCollectiveType::Barrier)
-            .with_inplace(&mut stub)
-            .with_count(1)
-            .init(&runtime.team)
+            .with_count(0)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![stub],
+            op,
             None,
-            None,
+            false,
         ))
     })
 }
@@ -1047,21 +969,18 @@ pub fn broadcast_nb<T: Pod>(root: usize, values: &mut [T]) -> Result<CollectiveR
         if root >= runtime.team.size().map_err(map_ucc)? as usize {
             return Err(Error::Usage("broadcast root is outside the UCC team"));
         }
-        let mut buffer = bytes;
         let op = CollectiveBuilder::new(UccCollectiveType::Broadcast)
-            .with_inplace(&mut buffer)
+            .with_inplace(bytes)
             .with_count(values.len() as u64)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![buffer],
+            op,
             Some(destination),
-            None,
+            false,
         ))
     })
 }
@@ -1079,26 +998,24 @@ pub fn collect_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
             .len()
             .checked_mul(ranks)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
-        let mut recv = vec![0u8; recv_len];
+        let recv = vec![0u8; recv_len];
         // As `collect`: dst count is TOTAL elements across the team (#27).
         let total = (values.len() as u64)
             .checked_mul(ranks as u64)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
         let op = CollectiveBuilder::new(UccCollectiveType::Allgather)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(values.len() as u64)
             .with_dst_count(total)
             .with_dtype(dtype::<T>())
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![send, recv],
+            op,
             None,
-            Some(1),
+            true,
         ))
     })
 }
@@ -1113,7 +1030,7 @@ pub fn reduce_nb<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<Collect
             "reduction operation is not supported for this POD type",
         ));
     }
-    let mut bytes = encode(values)?;
+    let bytes = encode(values)?;
     let destination = (
         values.as_mut_ptr().cast::<u8>(),
         values.len(),
@@ -1122,19 +1039,17 @@ pub fn reduce_nb<T: Pod>(op: UccReductionOp, values: &mut [T]) -> Result<Collect
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
         let operation = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_inplace(&mut bytes)
+            .with_inplace(bytes)
             .with_count(values.len() as u64)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        operation.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(operation),
-            vec![bytes],
+            operation,
             Some(destination),
-            None,
+            false,
         ))
     })
 }
@@ -1156,7 +1071,7 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
         }
         let (src_count, dst_count) = gather_counts(values.len(), ranks)?;
         let is_root = hot.rank as usize == root;
-        let mut recv = if is_root {
+        let recv = if is_root {
             vec![
                 0u8;
                 send.len()
@@ -1167,21 +1082,19 @@ pub fn gather_nb<T: Pod>(root: usize, values: &[T]) -> Result<CollectiveRequest<
             Vec::new()
         };
         let op = CollectiveBuilder::new(UccCollectiveType::Gather)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![send, recv],
+            op,
             None,
-            Some(1),
+            true,
         ))
     })
 }
@@ -1220,19 +1133,18 @@ pub fn scatter_nb<T: Pod>(
             .checked_mul(ranks)
             .and_then(|total| total.checked_mul(T::SIZE))
             .ok_or(Error::Usage("scatter buffer overflow"))?;
-        let mut buffer = if is_root {
+        let buffer = if is_root {
             encode(values)?
         } else {
             vec![0u8; total_bytes]
         };
         let op = CollectiveBuilder::new(UccCollectiveType::Broadcast)
-            .with_inplace(&mut buffer)
+            .with_inplace(buffer)
             .with_count(total)
             .with_dtype(dtype::<T>())
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         // The broadcast buffer holds every PE's block; this PE's result is
         // its own uniform block per the ScatterV displacements.
         let start = usize::try_from(displacements[hot.rank as usize])
@@ -1242,14 +1154,9 @@ pub fn scatter_nb<T: Pod>(
         let block_bytes = count
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("scatter buffer overflow"))?;
-        Ok(CollectiveRequest::ranged(
-            runtime.context.clone(),
-            detach_op(op),
-            vec![buffer],
-            None,
-            Some(0),
-            Some(start..start + block_bytes),
-        ))
+        let mut request = CollectiveRequest::new(runtime.context.clone(), op, None, true);
+        request.result_range = Some(start..start + block_bytes);
+        Ok(request)
     })
 }
 
@@ -1279,7 +1186,7 @@ pub fn reduce_rooted_nb<T: Pod>(
             return Err(Error::Usage("reduce root is outside the UCC team"));
         }
         let is_root = hot.rank as usize == root;
-        let mut recv = vec![0u8; bytes.len()];
+        let recv = vec![0u8; bytes.len()];
         let destination = is_root.then(|| {
             (
                 values.as_mut_ptr().cast::<u8>(),
@@ -1289,22 +1196,20 @@ pub fn reduce_rooted_nb<T: Pod>(
         });
         let (src_count, dst_count) = reduce_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Reduce)
-            .with_src(&bytes)
-            .with_dst(&mut recv)
+            .with_src(bytes)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
             .with_root(root as u64)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![bytes, recv],
+            op,
             destination,
-            None,
+            false,
         ))
     })
 }
@@ -1326,23 +1231,21 @@ pub fn alltoall_nb<T: Pod>(values: &[T]) -> Result<CollectiveRequest<'static>> {
                 "alltoall length must divide evenly by the team size",
             ));
         }
-        let mut recv = vec![0u8; send.len()];
+        let recv = vec![0u8; send.len()];
         let (src_count, dst_count) = alltoall_counts(values.len());
         let op = CollectiveBuilder::new(UccCollectiveType::Alltoall)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![send, recv],
+            op,
             None,
-            Some(1),
+            true,
         ))
     })
 }
@@ -1376,24 +1279,22 @@ pub fn reduce_scatter_nb<T: Pod>(
         let block_bytes = block
             .checked_mul(T::SIZE)
             .ok_or(Error::Usage("collective receive buffer overflow"))?;
-        let mut recv = vec![0u8; block_bytes];
+        let recv = vec![0u8; block_bytes];
         let (src_count, dst_count) = reduce_scatter_counts(values.len(), block);
         let op = CollectiveBuilder::new(UccCollectiveType::ReduceScatter)
-            .with_src(&send)
-            .with_dst(&mut recv)
+            .with_src(send)
+            .with_dst(recv)
             .with_count(src_count)
             .with_dst_count(dst_count)
             .with_dtype(dtype::<T>())
             .with_reduction_op(op)
-            .init(&runtime.team)
+            .init_and_post(&runtime.team)
             .map_err(map_ucc)?;
-        op.post().map_err(map_ucc)?;
         Ok(CollectiveRequest::new(
             runtime.context.clone(),
-            detach_op(op),
-            vec![send, recv],
+            op,
             None,
-            Some(1),
+            true,
         ))
     })
 }
@@ -1707,9 +1608,8 @@ mod tests {
     }
 
     /// #41: dropping a `collect_nb` request without waiting abandons the
-    /// collective — ucc-rs leaks the still-running UCC request, so
-    /// `CollectiveRequest::drop` must leak the request's buffers instead of
-    /// freeing them. A subsequent collective drives `progress()` on the same
+    /// collective — ucc-rs leaks the still-running UCC request and its
+    /// buffers instead of freeing them. A subsequent collective drives `progress()` on the same
     /// UCC context, which may complete the abandoned request into those
     /// buffers; if they had been freed this writes into freed memory. The
     /// second collective completing without memory corruption (crash under
