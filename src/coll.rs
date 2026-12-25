@@ -13,12 +13,19 @@
 //! `threads_intro.tex` item 5). A call that overlaps another thread's returns
 //! [`Error::Usage`] without touching UCC. Polling and waiting on a request
 //! count as calls.
+//!
+//! UCC runs in multi-threaded mode when the provided thread level is
+//! SERIALIZED or MULTIPLE. UCC supports that mode only on a UCX built with
+//! `--enable-mt`. MULTIPLE is provided only on such a UCX. At SERIALIZED on any
+//! other UCX, collectives still work, but UCC stays in single-threaded mode,
+//! which it documents only for programs with one thread.
 #![cfg(feature = "collectives")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
     error::{Error, Result},
     rma::Pod,
+    thread::ThreadLevel,
     transport::{Transport, WorkerProgress},
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
@@ -30,8 +37,8 @@ use std::{
 use ucc::{
     UccError, UccStatus,
     collective::{Buffers, CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
-    context::UccContext,
-    lib_init::UccLib,
+    context::{UccContext, UccContextParams, UccContextType},
+    lib_init::{UccLib, UccLibParams, UccThreadMode},
     team::{UccOobColl, UccTeam, UccTeamParams},
 };
 
@@ -167,7 +174,7 @@ pub(crate) struct Runtime {
     _lib: UccLib,
     _oob: Box<OobState>,
 }
-// No manual `Send`/`Sync`: the single-mode ucc-rs handles are neither, so
+// No manual `Send`/`Sync`: these ucc-rs handles are neither, so
 // `Runtime` is neither (#189). That alone does not keep it on one thread:
 // `init::HOT` is a `static AtomicPtr`, which is `Sync` for any pointee, so
 // `with_hot` hands `&Runtime` to every caller. What prevents a data race is
@@ -180,9 +187,8 @@ pub(crate) struct Runtime {
 /// It is reported instead of waited out: a lock would hide the missing order,
 /// and PEs could then post their collectives in different orders and hang.
 ///
-/// This rules out concurrent use only. UCC documents `UCC_THREAD_SINGLE`, the
-/// mode used here, for programs with one thread; ordered calls from several
-/// threads are outside that text and need the multi-mode handles.
+/// This rules out concurrent use only. Ordered calls from several threads also
+/// need UCC's multi-threaded mode, which [`Runtime::new`] asks for.
 struct EntryGate(AtomicBool);
 
 static COLLECTIVES: EntryGate = EntryGate(AtomicBool::new(false));
@@ -221,7 +227,12 @@ impl std::ops::Deref for EnteredRuntime<'_> {
 }
 
 impl Runtime {
-    pub(crate) fn new(client: pmix::PmixClient, rank: u32, size: usize) -> Result<Self> {
+    pub(crate) fn new(
+        client: pmix::PmixClient,
+        rank: u32,
+        size: usize,
+        level: ThreadLevel,
+    ) -> Result<Self> {
         let size = u32::try_from(size).map_err(|_| Error::Usage("job size exceeds UCC limits"))?;
         let oob = Box::new(OobState {
             client,
@@ -229,8 +240,17 @@ impl Runtime {
             size,
             seq: std::sync::atomic::AtomicU64::new(0),
         });
-        let lib = UccLib::init().map_err(map_ucc)?;
-        let context = UccContext::new(lib.clone()).map_err(map_ucc)?;
+        let mut lib_params = UccLibParams::default();
+        let mut context_params = UccContextParams::default();
+        if level >= ThreadLevel::Serialized {
+            // UCC reports success even if it grants only single-threaded mode;
+            // the module documentation covers that case.
+            lib_params.with_thread_mode(UccThreadMode::Multi);
+            // An exclusive context, the default, is always single-threaded.
+            context_params.with_type(UccContextType::Shared);
+        }
+        let lib = UccLib::with_params(lib_params).map_err(map_ucc)?;
+        let context = UccContext::with_params(lib.clone(), context_params).map_err(map_ucc)?;
         let mut params = UccTeamParams::default();
         params
             .with_team_size(size as u64)
@@ -1642,7 +1662,6 @@ mod tests {
     #[test]
     #[ignore = "requires DVM + UCC, at least 2 PEs"]
     fn dvm_overlapping_collectives_are_refused() {
-        use crate::thread::ThreadLevel;
         let provided = crate::init::init_thread(ThreadLevel::Serialized).unwrap();
         assert!(provided >= ThreadLevel::Serialized);
         let rank = crate::init::my_pe().unwrap() as usize;
@@ -1700,6 +1719,50 @@ mod tests {
         if rank == 0 {
             std::fs::remove_file(&marker).unwrap();
         }
+        crate::init::finalize().unwrap();
+    }
+
+    /// Threads take turns in collectives. UCC must run in multi-threaded mode
+    /// exactly when UCX supports it, which a MULTIPLE grant shows.
+    #[test]
+    #[ignore = "requires DVM + UCC"]
+    fn dvm_threads_take_turns_in_collectives() {
+        use ucc::lib_init::UccLibAttrField;
+        const ROUNDS: usize = 300;
+        let provided = crate::init::init_thread(ThreadLevel::Multiple).unwrap();
+        assert!(provided >= ThreadLevel::Serialized);
+        let granted = crate::init::with_hot(|hot| {
+            let fields = UccLibAttrField::THREAD_MODE | UccLibAttrField::COLL_TYPES;
+            runtime(hot)?._lib.get_attr(fields).map_err(map_ucc)
+        });
+        let multi = granted.unwrap().thread_mode() == UccThreadMode::Multi;
+        assert_eq!(multi, provided == ThreadLevel::Multiple);
+
+        let rank = crate::init::my_pe().unwrap() as usize;
+        let n = crate::init::n_pes().unwrap() as usize;
+        let next = std::sync::Mutex::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..3 {
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let mut round = next.lock().unwrap();
+                        if *round >= ROUNDS {
+                            break;
+                        }
+                        if *round % 3 == thread {
+                            let expected: Vec<u64> =
+                                (0..n).map(|pe| (pe + *round) as u64).collect();
+                            assert_eq!(collect(&[(rank + *round) as u64]).unwrap(), expected);
+                            *round += 1;
+                        }
+                        drop(round);
+                        std::thread::yield_now();
+                    }
+                });
+            }
+        });
+        barrier().unwrap();
         crate::init::finalize().unwrap();
     }
 

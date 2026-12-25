@@ -104,7 +104,9 @@ entry.
 Blocking collectives wait before returning. The feature-gated `coll::*_nb`
 variants return a `CollectiveRequest`; call `test()` to poll or `wait()` to
 drive UCC progress to completion. Collective calls must be ordered across
-threads: one that overlaps another thread's returns `Error::Usage`. UCX
+threads: one that overlaps another thread's returns `Error::Usage`. A program
+that calls them from several threads should use a UCX built with `--enable-mt`,
+because UCC supports only single-threaded programs on any other UCX. UCX
 tag-matching fallback collectives are not included yet and remain future work.
 
 The CI checks compile and test the library without requiring a PMIx DVM or
