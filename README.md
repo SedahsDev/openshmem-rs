@@ -21,6 +21,10 @@ to the C library, and it is for OpenSHMEM **1.4**. Teams and the other 1.5+
 features are not provided (see
 [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md#not-part-of-the-14-claim)).
 
+The multi-repo layout, default branches, CI-pinned native versions, feature
+flags, licenses, and the lifecycle-ownership rule are in
+[`docs/STACK.md`](docs/STACK.md).
+
 ## The compile-time transport option: UCX or libfabric
 
 The transport backend is a **compile-time option**: the default `ucx` feature
