@@ -106,6 +106,11 @@ extern "C" fn finalize_at_exit() {
     {
         return;
     }
+    // #125: mark that the atexit handler is on the stack before any path
+    // that can terminate, so a concurrent PMIx exit-event terminate (or a
+    // re-entrant wait_for_exit_event) takes the `_exit` bypass instead of
+    // re-entering `exit`/atexit.
+    shmem::init::atexit_begin();
     if let Err(error) = shmem::init::finalize() {
         shmem::init::defer_to_global_exit(&error);
         report(&format!(
@@ -131,6 +136,9 @@ fn report(line: &str) {
 /// see `shmem::init::defer_to_global_exit`.
 #[cold]
 fn fatal(routine: &str, error: Error) -> ! {
+    // NOT atexit_begin(): this is the ordinary C error path, which must
+    // keep normal exit() semantics (flush I/O, run atexit). Only
+    // finalize_at_exit arms the bypass (#125).
     shmem::init::defer_to_global_exit(&error);
     report(&format!("openshmem: {routine}: {error}\n"));
     EXITING.store(true, Ordering::Release);

@@ -1051,6 +1051,31 @@ static EXIT_EVENT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// The exit-once latch of [`terminate`].
 static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by [`atexit_begin`] from the C library's implicit-finalize
+/// `atexit` handler (`openshmem-c`'s `finalize_at_exit`) before it defers
+/// to a peer exit or terminates. While set, [`terminate`] bypasses
+/// `std::process::exit` and `_exit`s after a best-effort flush (#125):
+/// a second thread (the PMIx exit-event handler, or this same atexit
+/// thread re-entering through `wait_for_exit_event`) calling `terminate`
+/// would otherwise re-enter `exit`/atexit, which is UB.
+static ATEXIT_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Mark that the C library's implicit-finalize atexit handler is running,
+/// so a concurrent [`terminate`] takes the `_exit` path instead of
+/// re-entering `exit`/atexit (#125). Called by `openshmem-c`'s
+/// `finalize_at_exit` before it defers/terminates. Idempotent; the flag
+/// is never cleared because the process is tearing down.
+pub fn atexit_begin() {
+    ATEXIT_IN_PROGRESS.store(true, Ordering::Release);
+}
+
+/// Whether [`terminate`] must bypass `std::process::exit` (an atexit
+/// handler is on the stack, so `exit` would re-enter atexit, UB).
+fn terminate_needs_bypass() -> bool {
+    ATEXIT_IN_PROGRESS.load(Ordering::Acquire)
+}
+
 /// Set by [`note_sigterm`]: the runtime is tearing the job down.
 static SIGTERM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1093,6 +1118,22 @@ fn terminate(status: i32) -> ! {
         loop {
             std::thread::park();
         }
+    }
+    if terminate_needs_bypass() {
+        // #125: an atexit handler is on the stack (or another thread is
+        // terminating while one runs), so `exit` would re-enter atexit -
+        // UB. `_exit` cannot run the remaining atexit handlers; that is
+        // the point of the bypass. The one thing v1.4 still requires here
+        // is flushing standard I/O (content/shmem_global_exit.tex:30-31,
+        // :53-54), so fflush(NULL) first. No RMA quiet: the exit-event
+        // handler runs on PMIx's thread, and a quiet there is a FUNNELED
+        // break on the Single-worker (D1) path and can wedge on a peer
+        // that has already left (flush_endpoint_with/wait_posted have no
+        // deadline); endpoint close inside finalize is already the quiet.
+        // SAFETY: `_exit` terminates the process immediately; it cannot
+        // return, and the stdio flush above is done and best-effort first.
+        let _ = unsafe { libc::fflush(std::ptr::null_mut()) };
+        unsafe { libc::_exit(status) }
     }
     std::process::exit(status)
 }
@@ -1552,13 +1593,17 @@ mod exit_event_tests {
 /// notifier's `PMIx_Abort` would never run).
 ///
 /// - A **peer** receiving the notification then terminates with the
-///   aborting PE's status: `exit(3)` flushes the C runtime's stdio
-///   buffers and runs `atexit` handlers (the C API's implicit-finalize
-///   handler observes [`is_exiting`] and skips the collective
-///   finalize). That is the 1.3 `shmem_global_exit` contract ("normal
-///   termination of all PEs with flushing of standard I/O") — the
-///   runtime's abort path (SIGKILL) cannot provide it. The exit goes
-///   through the exit-once latch ([`terminate`], #114).
+///   aborting PE's status: normally `exit(3)` flushes the C runtime's stdio
+///   buffers and runs `atexit` handlers — the implicit-finalize handler
+///   observes `is_exiting` and skips the collective finalize. That is the
+///   1.3 `shmem_global_exit` contract ("normal termination of all PEs with
+///   flushing of standard I/O"); the runtime's abort path (SIGKILL) cannot
+///   provide it. But if this PE is itself inside that atexit finalize when
+///   the peer's exit event arrives, [`terminate`] takes the #125 bypass:
+///   `fflush(NULL)` then `_exit`, so it cannot re-enter atexit (the
+///   remaining atexit handlers are not run; that is the point of the
+///   bypass). The exit goes through the exit-once latch
+///   ([`terminate`], #114).
 /// - The **originator** (self-delivery while [`NOTIFYING`] is set, or
 ///   any delivery once [`ORIGINATOR`] is) returns instead: the
 ///   application thread is inside or past `notify_event` and continues
@@ -1980,8 +2025,10 @@ pub fn finalize() -> Result<()> {
     // arrives, its handler exits the process and the C API's
     // `finalize_at_exit` returns early on `is_exiting`, never taking the
     // lock. (When this `finalize` is itself the implicit one, inside
-    // `exit`'s atexit handler, the handler's `exit` nests inside that
-    // one: the pre-existing #114 race tracked in #125.)
+    // `exit`'s atexit handler, a peer exit event arriving during the
+    // deferral makes the handler's `terminate` take the #125 bypass
+    // (fflush + `_exit`) instead of nesting a second `exit` — the #114
+    // race fixed in #125.)
     report_teardown_failures(&failures, global_exit_window(), &mut write_stderr_line);
     crate::env::debug(format_args!("finalize: peer endpoints closed"));
 
@@ -2359,5 +2406,30 @@ mod tests {
         crate::barrier::barrier_all().expect("barrier after free");
         assert!(lifecycle_checks() >= checks + 2);
         finalize().expect("finalize");
+    }
+}
+
+#[cfg(test)]
+mod exit_atexit_tests {
+    use super::*;
+
+    /// #125: `atexit_begin` arms the bypass and `terminate_needs_bypass`
+    /// reports it, so a concurrent `terminate` takes the `_exit` path
+    /// instead of re-entering `exit`/atexit. The exit itself is not
+    /// exercised (it would kill the test runner); the decision is.
+    #[test]
+    fn atexit_begin_arms_terminate_bypass() {
+        assert!(
+            !terminate_needs_bypass(),
+            "bypass should start disarmed in a fresh test process"
+        );
+        atexit_begin();
+        assert!(
+            terminate_needs_bypass(),
+            "after atexit_begin the bypass must be armed"
+        );
+        // Idempotent.
+        atexit_begin();
+        assert!(terminate_needs_bypass());
     }
 }
