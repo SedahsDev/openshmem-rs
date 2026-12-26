@@ -39,9 +39,8 @@ use ucc::{
 
 /// Prefix for the per-round PMIx keys the OOB allgather publishes under.
 ///
-/// UCC exchanges data at least three times per team create
-/// (`ucc_core_addr_exchange`: addr lengths, then packed addresses;
-/// `ucc_team_exchange`: ctx ranks — UCC 1.9.0), so every round appends a
+/// UCC exchanges data twice per team create (`ucc_core_addr_exchange`: addr
+/// lengths, then packed addresses — UCC 1.9.0), so every round appends a
 /// fresh sequence number (see [`OobState::seq`]) instead of reusing one
 /// static key: OpenPMIx serves repeated `PMIx_Get`s of the same key from a
 /// client-side cache, which made every round after the first read round-one
