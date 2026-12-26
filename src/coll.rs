@@ -38,11 +38,14 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use ucc::{
     UccError, UccStatus,
-    collective::{CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
+    collective::{CollectiveBuilder, UccCollective, UccCollectiveType},
     context::{UccContext, UccContextParams, UccContextType},
     lib_init::{UccLib, UccLibParams, UccThreadMode},
     team::{UccTeam, UccTeamParams},
 };
+
+/// The operator of [`reduce`], [`reduce_rooted`] and [`reduce_scatter`].
+pub use ucc::collective::UccReductionOp;
 
 /// Prefix for the per-round PMIx keys the OOB allgather publishes under.
 ///
