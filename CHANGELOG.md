@@ -36,6 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `coll::UccReductionOp`, so that a crate can call the `coll` reductions without
+  depending on ucc-rs.
 - `symheap::SymSlice::sym` and `sym_mut` borrow a part of a symmetric
   allocation.
 - **The OpenSHMEM 1.4 conformance claim (#149, slice 22).**
