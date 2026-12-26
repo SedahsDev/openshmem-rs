@@ -1868,9 +1868,9 @@ pub fn global_exit(status: i32) -> ! {
 /// anything, and can be retried once the requests are dropped. Only at a
 /// zero count does teardown proceed.
 ///
-/// Collective requests are counted too. One that was dropped before it
-/// completed may still write to the symmetric heap, so in that case the heap
-/// stays mapped until the process exits.
+/// Collective requests are counted too. If one was dropped before it completed,
+/// UCC may still write to the symmetric heap, so the heap then stays mapped until
+/// the process exits.
 pub fn finalize() -> Result<()> {
     // 1.3 `shmem_finalize` must complete pending communication. Run the
     // progress-aware barrier FIRST, while every PE's worker is still

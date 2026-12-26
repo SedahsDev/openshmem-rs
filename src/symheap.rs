@@ -1275,9 +1275,10 @@ impl<T: UnsafeValidSliceElem> SymSlice<T> {
 
 /// A borrowed part of a [`SymSlice`].
 ///
-/// Operations that may outlive a call take this instead of `&[T]`. The
-/// symmetric heap stays mapped while an operation can still use it, even if the
-/// request is leaked, so the transport can work on this memory without a copy.
+/// Operations that may outlive a call take this instead of `&[T]`. While an
+/// operation can still use symmetric memory, that memory stays mapped and is not
+/// allocated again, even if the request is leaked. So the transport can work on
+/// it without a copy.
 /// Get one with [`SymSlice::sym`], or pass `&SymSlice` for all of it.
 #[derive(Debug)]
 pub struct SymRef<'a, T>(pub(crate) &'a [T]);
@@ -1341,6 +1342,16 @@ impl<'a, T: UnsafeValidSliceElem> From<&'a mut SymSlice<T>> for SymMut<'a, T> {
 
 impl<T: UnsafeValidSliceElem> Drop for SymSlice<T> {
     fn drop(&mut self) {
+        // A leaked request may still use this memory: its borrow has ended, or
+        // this could not run. Complete a leaked put or get first. A collective
+        // cannot be completed here, so its memory is never reused.
+        if crate::rma::complete_leaked().is_err() {
+            return;
+        }
+        #[cfg(feature = "collectives")]
+        if crate::coll::may_use(&self.as_ptr_range()) {
+            return;
+        }
         // Best-effort: after `finalize` the library state is gone and the
         // heap segment is reclaimed by the OS; dropping must not panic.
         let _ = free(self.ptr);

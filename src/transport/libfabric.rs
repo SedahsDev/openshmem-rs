@@ -301,8 +301,9 @@ use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
 use crate::transport::state::{Book, Counter, OnceSlot, OneThread, Shareable, StateModel};
 use crate::transport::{
-    AmoOp, AmoPostOp, AmoWidth, CtxThreading, FetchAmoOp, HeapSegment, OutstandingRequests,
-    PeerRecord, PeerSegment, RmaOpHandle, Transport, TransportCapabilities, WorkerProgress,
+    AbortOnDrop, AmoOp, AmoPostOp, AmoWidth, CtxThreading, FetchAmoOp, HeapSegment,
+    OutstandingRequests, PeerRecord, PeerSegment, RmaOpHandle, Transport, TransportCapabilities,
+    WorkerProgress,
 };
 
 // The `FI_*` capability bits this backend hints `fi_getinfo` with,
@@ -2920,17 +2921,23 @@ impl<M: FiModel, F: Flavor> Lane<M, F> {
 
     /// Wait for the op behind `ctx` to complete, claiming its inbox
     /// entry. Returns the claimed error, if the op completed in error.
+    ///
+    /// The op uses memory that is borrowed only until this returns, so it
+    /// returns only once the op has completed ([`progress_in_flight`]).
     #[inline]
     fn wait_ctx(&self, rounds: &impl Rounds, ctx: *mut c_void) -> Result<()> {
         crate::transport::state::assert_no_book_held("libfabric wait_ctx");
-        loop {
-            rounds.round(&self.shared)?;
+        let in_flight = AbortOnDrop;
+        let outcome = loop {
+            progress_in_flight(rounds.round(&self.shared));
             match self.shared.claim(ctx) {
-                Some(None) => return Ok(()),
-                Some(Some(error)) => return Err(error.into()),
+                Some(None) => break Ok(()),
+                Some(Some(error)) => break Err(error.into()),
                 None => std::thread::yield_now(),
             }
-        }
+        };
+        std::mem::forget(in_flight);
+        outcome
     }
 
     /// Wait for the CQ drain count to cover every op posted so far
@@ -3301,17 +3308,19 @@ impl<M: FiModel, F: Flavor> Lane<M, F> {
         // addresses). The callers bound the range: the public RMA path by
         // the user region (`rma::hot_peer_and_target`), the library's own
         // engines (barrier, collectives) by their internal block.
-        unsafe {
+        let posted = unsafe {
             self.post_counted(
                 rounds,
                 |ctx| self.ep.write(data, peer.fi_addr, remote, key, ctx),
                 ctx,
-            )?
+            )
         };
-        self.mark_dirty(peer, DIRTY_RMA);
-        let outcome = self.wait_ctx(rounds, ctx);
-        // SAFETY: `ctx` was created by `new_ctx` above and is claimed
-        // (or failed) — exactly one reclaim.
+        let outcome = posted.and_then(|()| {
+            self.mark_dirty(peer, DIRTY_RMA);
+            self.wait_ctx(rounds, ctx)
+        });
+        // SAFETY: `ctx` was created above, and its operation was refused or its
+        // completion claimed. This is its only reclaim.
         unsafe { FiInner::<M, F::Cq>::release(ctx) };
         outcome
     }
@@ -3334,14 +3343,14 @@ impl<M: FiModel, F: Flavor> Lane<M, F> {
         // SAFETY: as `put_blocking`, with `buf` the live writable
         // borrow the provider fills lazily until the claimed
         // completion.
-        unsafe {
+        let posted = unsafe {
             self.post_counted(
                 rounds,
                 |ctx| self.ep.read(buf, peer.fi_addr, remote, key, ctx),
                 ctx,
-            )?
+            )
         };
-        let outcome = self.wait_ctx(rounds, ctx);
+        let outcome = posted.and_then(|()| self.wait_ctx(rounds, ctx));
         // SAFETY: one reclaim, as above.
         unsafe { FiInner::<M, F::Cq>::release(ctx) };
         outcome
@@ -4613,12 +4622,25 @@ impl<M: FiModel, F: Flavor> CtxCore<M, F> {
     }
 }
 
+/// The outcome of a progress round while a transfer is in flight. If the
+/// completion queue itself fails, the transfer's completion can never be read,
+/// and nothing can cancel it. Its memory would stay in use for good, so this
+/// aborts the process.
+#[inline]
+fn progress_in_flight(round: Result<()>) {
+    if let Err(error) = round {
+        eprintln!("openshmem: the libfabric completion queue failed during a transfer: {error}");
+        std::process::abort();
+    }
+}
+
 /// A posted non-blocking put or get handle.
 pub struct FiRmaOp {
     /// The default lane's progress state (either stack).
     shared: DefaultInner,
     /// The operation's correlation identity. Null once complete, or if nothing
-    /// was posted. Leaked, never reclaimed, if abandoned in flight.
+    /// was posted. Leaked if the handle is dropped in flight, so that it cannot
+    /// alias a later operation.
     ctx: *mut c_void,
 }
 
@@ -4627,7 +4649,7 @@ impl RmaOpHandle for FiRmaOp {
         if self.ctx.is_null() {
             return Ok(true);
         }
-        self.shared.drive_progress()?;
+        progress_in_flight(self.shared.drive_progress());
         let Some(outcome) = self.shared.claim(self.ctx) else {
             return Ok(false);
         };
@@ -4636,12 +4658,6 @@ impl RmaOpHandle for FiRmaOp {
         unsafe { self.shared.release(self.ctx) };
         self.ctx = std::ptr::null_mut();
         outcome.map_or(Ok(true), |error| Err(error.into()))
-    }
-
-    /// libfabric cannot cancel a queued transfer. The context is leaked: if it
-    /// were reclaimed, it could alias a later operation.
-    fn abandon(&mut self) {
-        self.ctx = std::ptr::null_mut();
     }
 }
 

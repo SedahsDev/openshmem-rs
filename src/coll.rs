@@ -35,7 +35,9 @@ use crate::{
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use ucc::{
     UccError, UccStatus,
     collective::{CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
@@ -224,20 +226,58 @@ fn runtime(hot: &crate::init::HotContext) -> Result<EnteredRuntime<'_>> {
     })
 }
 
-/// Set when a posted collective is given up before it completed. UCC may then
-/// still use the symmetric heap.
-static ABANDONED: AtomicBool = AtomicBool::new(false);
+/// The memory of every collective that UCC may still use. An entry goes when its
+/// collective completes, so it stays for good if the request is leaked or
+/// dropped before that.
+static IN_USE: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
 
-/// Whether an abandoned collective may still use the symmetric heap, so that
-/// [`crate::init::finalize`] must leave it mapped.
-pub(crate) fn abandoned() -> bool {
-    ABANDONED.load(Ordering::Acquire)
+fn in_use() -> MutexGuard<'static, Vec<Range<usize>>> {
+    IN_USE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A posted collective. `None` once it has completed.
-struct Posted(Option<UccCollective>);
+/// Whether UCC may still use part of `memory`, which must then not be reused.
+pub(crate) fn may_use<T>(memory: &Range<*const T>) -> bool {
+    in_use()
+        .iter()
+        .any(|used| used.start < memory.end.addr() && memory.start.addr() < used.end)
+}
+
+/// Whether UCC may still use any symmetric memory, so that
+/// [`crate::init::finalize`] must leave the heap mapped. Finalize runs only when
+/// no request is held, so this finds the collectives that were given up.
+pub(crate) fn abandoned() -> bool {
+    !in_use().is_empty()
+}
+
+/// A posted collective.
+struct Posted {
+    /// `None` once it has completed or was given up.
+    op: Option<UccCollective>,
+    /// Its entries in [`IN_USE`].
+    memory: [Range<usize>; 2],
+}
 
 impl Posted {
+    /// Track a collective that was just posted on `memory`.
+    fn new(op: UccCollective, memory: [Range<usize>; 2]) -> Self {
+        in_use().extend(memory.iter().filter(|range| !range.is_empty()).cloned());
+        Self {
+            op: Some(op),
+            memory,
+        }
+    }
+
+    /// UCC is done with the memory.
+    fn release_memory(&self) {
+        let mut in_use = in_use();
+        for range in &self.memory {
+            // Equal entries are interchangeable. An empty range has none.
+            if let Some(at) = in_use.iter().position(|used| used == range) {
+                in_use.swap_remove(at);
+            }
+        }
+    }
+
     /// Poll once, and drive progress if the collective is still running.
     ///
     /// The status policy is ucc-rs's: only `UCC_OK` means complete, and every
@@ -248,7 +288,7 @@ impl Posted {
         context: &UccContext,
         transport: &T,
     ) -> Result<bool> {
-        let Some(op) = self.0.as_ref() else {
+        let Some(op) = self.op.as_ref() else {
             return Ok(true);
         };
         if !op.test().map_err(map_ucc)? {
@@ -260,7 +300,8 @@ impl Posted {
             transport.with_worker(|worker| worker.progress());
             return Ok(false);
         }
-        let op = self.0.take().expect("checked above");
+        self.release_memory();
+        let op = self.op.take().expect("checked above");
         op.finalize().map_err(map_ucc)?;
         Ok(true)
     }
@@ -268,9 +309,9 @@ impl Posted {
     /// Release a collective that may not have completed. ucc-rs leaks a
     /// running one, because UCC cannot cancel it.
     fn give_up(&mut self, _entered: &Entered<'_>) {
-        if let Some(op) = self.0.take() {
-            if op.test() != Ok(true) {
-                ABANDONED.store(true, Ordering::Release);
+        if let Some(op) = self.op.take() {
+            if op.test() == Ok(true) {
+                self.release_memory();
             }
             drop(op);
         }
@@ -282,25 +323,22 @@ impl Drop for Posted {
     /// neither tested nor finalized, and waiting could deadlock with that
     /// thread. It is then leaked like a running one.
     fn drop(&mut self) {
-        if self.0.is_none() {
+        if self.op.is_none() {
             return;
         }
         match COLLECTIVES.enter() {
             Ok(entered) => self.give_up(&entered),
-            Err(_) => {
-                ABANDONED.store(true, Ordering::Release);
-                std::mem::forget(self.0.take());
-            }
+            Err(_) => std::mem::forget(self.op.take()),
         }
     }
 }
 
 /// Post a collective and wait for it.
-fn blocking(post: impl FnOnce(&Runtime) -> Result<UccCollective>) -> Result<()> {
+fn blocking(post: impl FnOnce(&Runtime) -> Result<Posted>) -> Result<()> {
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
         let entered = &runtime._entered;
-        let mut posted = Posted(Some(post(&runtime)?));
+        let mut posted = post(&runtime)?;
         let outcome = loop {
             match posted.poll(entered, &runtime.context, hot.transport.as_ref()) {
                 Ok(false) => {}
@@ -316,11 +354,11 @@ fn blocking(post: impl FnOnce(&Runtime) -> Result<UccCollective>) -> Result<()> 
 /// Post a collective and return its request. The caller picks `'a` so that it
 /// covers every buffer `post` uses.
 fn nonblocking<'a>(
-    post: impl FnOnce(&Runtime) -> Result<UccCollective> + 'a,
+    post: impl FnOnce(&Runtime) -> Result<Posted> + 'a,
 ) -> Result<CollectiveRequest<'a>> {
     crate::init::with_hot(|hot| {
         let runtime = runtime(hot)?;
-        let posted = Posted(Some(post(&runtime)?));
+        let posted = post(&runtime)?;
         Ok(CollectiveRequest {
             posted,
             context: runtime.context.clone(),
@@ -337,9 +375,12 @@ fn nonblocking<'a>(
 /// borrowed. The result is in the destination once [`Self::test`] returns
 /// `true` or [`Self::wait`] returns.
 ///
-/// Complete every request. Dropping one in flight, or leaking it with
-/// `mem::forget`, ends the borrow while UCC may still use the memory. It stays
-/// mapped, but UCC can still write a result to it. A held or leaked request
+/// Complete every request. UCC cannot cancel a collective, and waiting for it in
+/// `drop` could deadlock. So dropping a request in flight, or leaking it with
+/// `mem::forget`, ends the borrow while UCC may still use the memory. That is the
+/// same as a remote PE accessing this memory without synchronization. The memory
+/// is never used for another allocation, not even after it is freed, so later
+/// symmetric allocations can then differ between PEs. A held or leaked request
 /// makes [`crate::init::finalize`] fail.
 #[must_use = "complete the request with `wait`"]
 pub struct CollectiveRequest<'a> {
@@ -355,7 +396,7 @@ impl CollectiveRequest<'_> {
     /// Returns [`Error::Usage`] if another thread is inside a collective call.
     /// The request is unchanged and can be polled again.
     pub fn test(&mut self) -> Result<bool> {
-        if self.posted.0.is_none() {
+        if self.posted.op.is_none() {
             return Ok(true);
         }
         let entered = COLLECTIVES.enter()?;
@@ -376,7 +417,7 @@ impl CollectiveRequest<'_> {
     /// from other threads fail until it returns. Fails like [`Self::test`] if
     /// another thread is already inside one.
     pub fn wait(&mut self) -> Result<()> {
-        if self.posted.0.is_none() {
+        if self.posted.op.is_none() {
             return Ok(());
         }
         let entered = COLLECTIVES.enter()?;
@@ -430,15 +471,26 @@ impl Runtime {
     }
 
     /// Post `builder` on `data`. The lengths of the buffers are the counts.
-    fn post<T: Pod>(&self, builder: CollectiveBuilder, data: Data<'_, T>) -> Result<UccCollective> {
+    fn post<T: Pod>(&self, builder: CollectiveBuilder, data: Data<'_, T>) -> Result<Posted> {
         let mut builder = builder.with_dtype(T::ucc_datatype());
+        let range = |memory: &[T]| {
+            let ends = memory.as_ptr_range();
+            ends.start.addr()..ends.end.addr()
+        };
+        let memory = match &data {
+            Data::Separate(source, dest) => [
+                source.as_ref().map_or(0..0, |source| range(source)),
+                dest.as_ref().map_or(0..0, |dest| range(dest)),
+            ],
+            Data::InPlace(values) => [range(values), 0..0],
+        };
         // SAFETY: `SymRef` and `SymMut` point to the symmetric heap, which is
-        // host memory. `finalize` unmaps it only if every collective has
-        // completed. The lengths are the counts, and ucc-rs checks that the
+        // host memory. The lengths are the counts, and ucc-rs checks that the
         // counts agree. The caller waits for the collective or keeps the
-        // buffers borrowed; what happens if the request is given up in flight
-        // is documented on `CollectiveRequest`. UCC writes to a source only in
-        // a broadcast, which `broadcast_op` passes as the destination.
+        // buffers borrowed. If the request is dropped or leaked before that,
+        // `IN_USE` keeps the memory mapped and out of new allocations. UCC
+        // writes to a source only in a broadcast, which `broadcast_op` passes
+        // as the destination.
         unsafe {
             match data {
                 Data::Separate(source, dest) => {
@@ -461,23 +513,25 @@ impl Runtime {
                 }
             }
         }
-        builder.init_and_post(&self.team).map_err(map_ucc)
+        let op = builder.init_and_post(&self.team).map_err(map_ucc)?;
+        Ok(Posted::new(op, memory))
     }
 }
 
 // One function per collective checks its arguments and returns the function
 // that posts it, for `blocking` or `nonblocking`.
 
-fn barrier_op(runtime: &Runtime) -> Result<UccCollective> {
-    CollectiveBuilder::new(UccCollectiveType::Barrier)
+fn barrier_op(runtime: &Runtime) -> Result<Posted> {
+    let op = CollectiveBuilder::new(UccCollectiveType::Barrier)
         .init_and_post(&runtime.team)
-        .map_err(map_ucc)
+        .map_err(map_ucc)?;
+    Ok(Posted::new(op, [0..0, 0..0]))
 }
 
 fn broadcast_op<'a, T: Pod>(
     root: usize,
     values: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(values.len())?;
     Ok(move |runtime: &Runtime| {
         runtime.is_root(root)?;
@@ -489,7 +543,7 @@ fn broadcast_op<'a, T: Pod>(
 fn collect_op<'a, T: Pod>(
     source: SymRef<'a, T>,
     dest: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(source.len())?;
     Ok(move |runtime: &Runtime| {
         check(
@@ -504,7 +558,7 @@ fn collect_op<'a, T: Pod>(
 fn reduce_op<'a, T: Pod>(
     op: UccReductionOp,
     values: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(values.len())?;
     check_reduction::<T>(op)?;
     Ok(move |runtime: &Runtime| {
@@ -517,7 +571,7 @@ fn gather_op<'a, T: Pod>(
     root: usize,
     source: SymRef<'a, T>,
     dest: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(source.len())?;
     Ok(move |runtime: &Runtime| {
         let is_root = runtime.is_root(root)?;
@@ -537,7 +591,7 @@ fn scatter_op<'a, T: Pod>(
     root: usize,
     source: SymRef<'a, T>,
     dest: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(dest.len())?;
     Ok(move |runtime: &Runtime| {
         let is_root = runtime.is_root(root)?;
@@ -567,7 +621,7 @@ fn reduce_rooted_op<'a, T: Pod>(
     op: UccReductionOp,
     root: usize,
     values: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(values.len())?;
     check_reduction::<T>(op)?;
     Ok(move |runtime: &Runtime| {
@@ -586,7 +640,7 @@ fn reduce_rooted_op<'a, T: Pod>(
 fn alltoall_op<'a, T: Pod>(
     source: SymRef<'a, T>,
     dest: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(source.len())?;
     check(
         source.len() == dest.len(),
@@ -606,7 +660,7 @@ fn reduce_scatter_op<'a, T: Pod>(
     op: UccReductionOp,
     source: SymRef<'a, T>,
     dest: SymMut<'a, T>,
-) -> Result<impl FnOnce(&Runtime) -> Result<UccCollective> + use<'a, T>> {
+) -> Result<impl FnOnce(&Runtime) -> Result<Posted> + use<'a, T>> {
     check_not_empty(source.len())?;
     check_reduction::<T>(op)?;
     Ok(move |runtime: &Runtime| {
@@ -939,6 +993,11 @@ mod tests {
             drop(request);
             assert!(abandoned());
         }
+        // The block UCC may still write to is not allocated again.
+        drop(values);
+        let again = malloc_slice::<u64>(4).unwrap();
+        assert_eq!(again.as_ptr() == address, rank == 0);
+        drop(again);
         crate::init::finalize().unwrap();
         if rank != 0 {
             // SAFETY: the heap is still mapped, which this checks.
@@ -1255,6 +1314,7 @@ mod tests {
             refused(alltoall(source.sym(..n + 1), dest.sym_mut(..n + 1)));
         }
         barrier().unwrap();
+        assert!(!abandoned(), "a completed collective still holds memory");
         crate::init::finalize().unwrap();
     }
 }

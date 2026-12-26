@@ -15,7 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `ctx_getmem`.
   - `rma::putmem_nb` and `getmem_nb` are replaced by the typed `put_nb` and
     `get_nb`, which take symmetric memory (`symheap::SymRef`, `SymMut`) and
-    return one request type, `RmaRequest`.
+    return one request type, `RmaRequest`. Dropping a request waits for its
+    transfer.
   - The `coll` routines take a symmetric source and destination.
     `CollectiveRequest::result` is gone, because the result is in the
     destination. `scatter` no longer sends the whole source to every PE. The
@@ -27,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - On UCX, blocking put and get, and with them the C put and get routines and the
   native collectives, used to copy through a heap buffer. On libfabric, a
   blocking get used to rewrite every byte of the destination after the transfer.
+- On libfabric, the process aborts if the completion queue fails while a call
+  waits for a transfer. Before, the call returned an error with the transfer
+  still using the caller's buffer.
 - `alltoalls` with a strided source and a contiguous destination sends one put
   per element instead of packing the block first.
 
@@ -34,9 +38,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `symheap::SymSlice::sym` and `sym_mut` borrow a part of a symmetric
   allocation.
-
-### Added
-
 - **The OpenSHMEM 1.4 conformance claim (#149, slice 22).**
   `SHMEM_MAJOR_VERSION` / `SHMEM_MINOR_VERSION` are now 1 / 4 (the
   `_SHMEM_*` aliases follow), `shmem_info_get_version` returns 1, 4 (a

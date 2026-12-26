@@ -36,8 +36,8 @@ use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
 use crate::transport::state::{Counter, OnceSlot, OneThread, Shareable, StateModel};
 use crate::transport::{
-    AmoOp, AmoPostOp, AmoWidth, FetchAmoOp, HeapSegment, OutstandingRequests, PeerRecord,
-    PeerSegment, RmaOpHandle, Transport, TransportCapabilities, WorkerProgress,
+    AbortOnDrop, AmoOp, AmoPostOp, AmoWidth, FetchAmoOp, HeapSegment, OutstandingRequests,
+    PeerRecord, PeerSegment, RmaOpHandle, Transport, TransportCapabilities, WorkerProgress,
 };
 
 /// `UCP_MEM_MAP_ALLOCATE` (`ucp_mem_map` flag; value 2, UCP 1.x ABI): UCX
@@ -724,15 +724,6 @@ fn post_nbi_counted<C: Counter>(
     Ok(())
 }
 
-/// Aborts the process if dropped by a panic.
-struct AbortOnUnwind;
-
-impl Drop for AbortOnUnwind {
-    fn drop(&mut self) {
-        std::process::abort();
-    }
-}
-
 /// Post a put or get on `handle` and drive it to completion with `rounds`
 /// (the default worker's or a context's). At least one round runs, also when
 /// UCX completes the operation inline (#102). The loop is unbounded: RMA
@@ -750,7 +741,7 @@ fn drive_raw_on<R: Rounds>(
     crate::transport::state::assert_no_book_held("ucx drive_raw_on");
     handle.with(|worker| {
         let mut pending = post()?;
-        let in_flight = AbortOnUnwind;
+        let in_flight = AbortOnDrop;
         let outcome = loop {
             rounds.round(worker);
             let Some(request) = pending else {
@@ -2747,25 +2738,6 @@ impl RmaOpHandle for UcxRmaOp {
         self.request = still;
         outcome
     }
-
-    /// Runs ucx-rs's `OwningRequest::drop` (cancel, bounded progress, leak on
-    /// timeout) inside `WorkerHandle::with`.
-    fn abandon(&mut self) {
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        self.worker.with(|worker| {
-            let handle = request.as_ptr();
-            // Leaves the `OwningRequest` below as the handle's only owner.
-            std::mem::forget(request);
-            debug_assert!(!handle.is_null(), "in-flight request handle is live");
-            // SAFETY: `handle` came from the `ucp_put_nbx` or `ucp_get_nbx`
-            // that posted this operation on this worker, and was never freed.
-            // The buffer is not owned here; whoever posted keeps it mapped
-            // (`Transport::put_nb`).
-            let _ = unsafe { ucx_sys::completion::status_ptr_with_data(handle, (), worker) };
-        });
-    }
 }
 
 /// Flush every endpoint of `worker` to remote completion: the nbi bound
@@ -3558,65 +3530,6 @@ mod tests {
         unsafe { std::slice::from_raw_parts((word as *const u32).cast::<u8>(), 4) }
     }
 
-    /// Dropping an in-flight put request must run the cancel +
-    /// bounded-progress fail-safe entirely on the owning thread and still
-    /// free the request (not leak it) when the operation completes. This is
-    /// the path a panic during a `wait` unwinds into.
-    ///
-    /// `put_nb` posts with default parameters, which let UCX complete a
-    /// small loopback put inline — so the in-flight state is forced the same
-    /// way the deferred-completion test above forces it: a raw
-    /// `NO_IMM_CMPL` post with the contiguous-bytes datatype workaround
-    /// ucx-rs's owned API derives for `NO_IMM_CMPL` posts.
-    #[test]
-    fn dropping_an_in_flight_nb_put_runs_the_thread_local_fail_safe() {
-        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
-        let target_addr = lb.target.as_ptr() as u64;
-        let source: Vec<u8> = (0..64u8).collect();
-        let params = RequestParamBuilder::new()
-            .no_imm_cmpl()
-            .datatype(ucx_sys::dt::dt_make_contig(1))
-            .build();
-
-        // Post on the owning thread through the same raw entry point
-        // `put_nb` uses, with the forced-deferred parameters, and wrap the
-        // handle in the same op type `put_nb` returns.
-        let request = lb
-            .transport
-            .with_worker(|_worker| {
-                // SAFETY: this runs on the owning thread (single-thread
-                // contract), `source` outlives the
-                // request, and the endpoint/rkey belong to this worker.
-                unsafe {
-                    post_raw_put(
-                        &lb.peer.endpoint,
-                        &source,
-                        target_addr,
-                        &lb.peer.rkey,
-                        &params,
-                    )
-                }
-            })
-            .expect("post deferred nb put");
-        assert!(request.is_some(), "NO_IMM_CMPL put must still be in flight");
-        let mut put = UcxRmaOp {
-            request,
-            worker: lb.transport.worker.clone(),
-        };
-
-        // Drop in flight: the fail-safe cancels and drives the worker until
-        // the request completes (RMA requests ignore cancel and complete
-        // normally), then frees the request.
-        put.abandon();
-
-        // The request was really freed (not leaked): the endpoint still
-        // flushes cleanly and the dropped put's bytes are visible locally.
-        lb.transport
-            .with_worker(|worker| flush_endpoint(&lb.peer.endpoint, worker))
-            .expect("endpoint flush after in-flight drop");
-        assert_eq!(&lb.target[..source.len()], &source[..]);
-    }
-
     /// Pins the backend's own 64-bit AMO surface (strict swap/add/xor/
     /// and/or/cswap, then the fetch family, each value checked) over a
     /// locally registered target through the loopback (self) endpoint —
@@ -3959,78 +3872,6 @@ mod tests {
                 Err(error) => panic!("A -> B endpoint close: {:?}", error.status),
             },
         );
-    }
-
-    /// The get-side twin of the in-flight drop test: abandoning an
-    /// in-flight get must run the fail-safe on the owning thread and leave
-    /// the worker usable afterwards.
-    #[test]
-    fn dropping_an_in_flight_nb_get_runs_the_thread_local_fail_safe() {
-        let lb = loopback(UcxTransport::new(1).expect("UCX RMA context and worker"));
-        let target_addr = lb.target.as_ptr() as u64;
-        // Seed the target so the in-flight get has real data to read.
-        let seed: Vec<u8> = (0..64u8).collect();
-        let put_params = RequestParamBuilder::new().build();
-        lb.transport
-            .with_worker(|worker| {
-                let completion = lb.peer.endpoint.rma_put(
-                    worker,
-                    seed.clone(),
-                    target_addr,
-                    &lb.peer.rkey,
-                    &put_params,
-                );
-                complete_owned(worker, completion).map(|_| ())
-            })
-            .expect("seed put");
-        let params = RequestParamBuilder::new()
-            .no_imm_cmpl()
-            .datatype(ucx_sys::dt::dt_make_contig(1))
-            .build();
-
-        let mut buffer = vec![0_u8; seed.len()];
-        let request = lb
-            .transport
-            .with_worker(|_worker| {
-                // SAFETY: this runs on the owning thread (single-thread
-                // contract), `buffer` outlives the
-                // request, and the endpoint/rkey belong to this worker.
-                unsafe {
-                    post_raw_get(
-                        &lb.peer.endpoint,
-                        &mut buffer,
-                        target_addr,
-                        &lb.peer.rkey,
-                        &params,
-                    )
-                }
-            })
-            .expect("post deferred nb get");
-        assert!(request.is_some(), "NO_IMM_CMPL get must still be in flight");
-        let mut get = UcxRmaOp {
-            request,
-            worker: lb.transport.worker.clone(),
-        };
-
-        get.abandon();
-
-        // The fail-safe completed and freed the request; the worker and
-        // endpoint are still usable for new operations.
-        lb.transport
-            .with_worker(|worker| flush_endpoint(&lb.peer.endpoint, worker))
-            .expect("endpoint flush after in-flight drop");
-        let mut observed = vec![0_u8; seed.len()];
-        // SAFETY: `observed` outlives the completing poll and is not read
-        // before it.
-        let mut fresh = unsafe {
-            lb.transport
-                .get_nb(&lb.peer, &mut observed, SymAddr::heap(0))
-        }
-        .expect("fresh nb get after drop");
-        while !fresh.poll().expect("nb get poll") {
-            std::thread::yield_now();
-        }
-        assert_eq!(observed, seed);
     }
 
     /// The bootstrap record a context connects from, for the loopback

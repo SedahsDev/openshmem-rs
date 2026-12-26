@@ -309,7 +309,8 @@ pub(crate) enum CtxThreading {
 /// [`crate::rma::RmaRequest`]).
 ///
 /// The handle does not own the buffer: [`Transport::put_nb`] and
-/// [`Transport::get_nb`] state how long it must stay valid.
+/// [`Transport::get_nb`] state how long it must stay valid. Dropping a handle
+/// neither cancels nor completes the operation.
 pub(crate) trait RmaOpHandle {
     /// Poll once, driving one round of backend progress first while the
     /// operation is in flight (the crate's progress guarantee: a poll loop
@@ -325,11 +326,17 @@ pub(crate) trait RmaOpHandle {
     /// worker mutex; on libfabric SERIALIZED the program's
     /// non-concurrent calls serialize it (`FI_THREAD_DOMAIN`/`SAFE`).
     fn poll(&mut self) -> Result<bool>;
-    /// Give up a possibly in-flight operation. It may still access its buffer
-    /// afterwards: UCX cancels the request and progresses a bounded number of
-    /// rounds, then leaks it; libfabric cannot cancel and leaks the operation's
-    /// context. A completed handle is a no-op.
-    fn abandon(&mut self);
+}
+
+/// Aborts the process if dropped. Held while a transfer uses memory that is only
+/// borrowed until the call returns, so that a panic cannot end the borrow with
+/// the transfer still running. `mem::forget` it when the transfer is complete.
+pub(crate) struct AbortOnDrop;
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        std::process::abort();
+    }
 }
 
 /// The transport surface required by the crate's bootstrap, lifecycle, RMA,
@@ -485,7 +492,7 @@ pub(crate) trait Transport: private::Sealed {
     /// # Safety
     ///
     /// The memory behind `data` must stay mapped until the operation completes,
-    /// also if the handle is abandoned or leaked, and must not be modified until
+    /// also if the handle is dropped or leaked, and must not be modified until
     /// then.
     unsafe fn put_nb(&self, ep: &Self::Ep, data: &[u8], target: SymAddr) -> Result<Self::RmaOp>;
 
@@ -494,7 +501,7 @@ pub(crate) trait Transport: private::Sealed {
     /// # Safety
     ///
     /// The memory behind `buf` must stay mapped until the operation completes,
-    /// also if the handle is abandoned or leaked, and must not be accessed until
+    /// also if the handle is dropped or leaked, and must not be accessed until
     /// then.
     unsafe fn get_nb(&self, ep: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<Self::RmaOp>;
 

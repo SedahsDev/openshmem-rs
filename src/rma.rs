@@ -161,7 +161,7 @@ mod tests {
         let mut near = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
         let far = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
         let ctx = crate::ctx::ctx_create(0).unwrap();
-        for way in 0..3_u8 {
+        for way in 0..4_u8 {
             let value = |k: usize| (k % 251) as u8 ^ way ^ me as u8;
             for (k, byte) in near.iter_mut().enumerate() {
                 *byte = value(k);
@@ -170,7 +170,8 @@ mod tests {
             match way {
                 0 => put(peer, &near, far.sym_addr()).unwrap(),
                 1 => ctx_putmem(ctx, peer, &near, far.sym_addr()).unwrap(),
-                _ => put_nb(peer, &near, far.sym_addr()).unwrap().wait().unwrap(),
+                2 => put_nb(peer, &near, far.sym_addr()).unwrap().wait().unwrap(),
+                _ => drop(put_nb(peer, &near, far.sym_addr()).unwrap()),
             }
             near.fill(0xFF);
             ctx_quiet(ctx).unwrap();
@@ -178,10 +179,11 @@ mod tests {
             match way {
                 0 => get(peer, far.sym_addr(), &mut near).unwrap(),
                 1 => ctx_getmem(ctx, peer, far.sym_addr(), &mut near).unwrap(),
-                _ => get_nb(peer, far.sym_addr(), &mut near)
+                2 => get_nb(peer, far.sym_addr(), &mut near)
                     .unwrap()
                     .wait()
                     .unwrap(),
+                _ => drop(get_nb(peer, far.sym_addr(), &mut near).unwrap()),
             }
             // From the end, which arrives last.
             let wrong = (0..LEN).rev().find(|&k| near[k] != value(k));
@@ -190,6 +192,40 @@ mod tests {
         crate::barrier::barrier_all().unwrap();
         crate::ctx::ctx_destroy(ctx).unwrap();
         drop((near, far));
+        crate::init::finalize().unwrap();
+    }
+
+    /// Memory freed while a leaked request still transfers into it is not given
+    /// to another allocation before the transfer is done. Needs a network
+    /// transport to be a real test, like
+    /// `dvm_large_transfers_are_complete_on_return`.
+    #[test]
+    #[ignore = "requires a running PMIx DVM, at least 2 PEs"]
+    fn dvm_freed_memory_is_not_reused_under_a_leaked_request() {
+        const LEN: usize = 4 << 20;
+        crate::init::init().unwrap();
+        let me = crate::init::my_pe().unwrap() as usize;
+        let peer = (me + 1) % crate::init::n_pes().unwrap() as usize;
+        let mut far = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        far.fill(1);
+        let mut near = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        crate::barrier::barrier_all().unwrap();
+
+        let address = near.as_ptr();
+        let request = get_nb(peer, far.sym_addr(), &mut near).unwrap();
+        // Leaked, but kept reachable so that `finalize` can succeed below.
+        let leaked = Box::into_raw(Box::new(request)).cast::<RmaRequest<'static>>();
+        drop(near);
+        let mut reused = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        assert_eq!(reused.as_ptr(), address, "the test needs the same block");
+        reused.fill(2);
+        quiet().unwrap();
+        assert!(reused.iter().all(|&byte| byte == 2), "a leaked get wrote");
+
+        assert!(matches!(crate::init::finalize(), Err(Error::Usage(_))));
+        // SAFETY: `leaked` came from `Box::into_raw`, and is used once.
+        drop(unsafe { Box::from_raw(leaked) });
+        drop((far, reused));
         crate::init::finalize().unwrap();
     }
 
@@ -1193,16 +1229,10 @@ pub fn getmem(src_pe: usize, src: impl Into<SymAddr>, dst: &mut [u8]) -> Result<
 
 /// A teardown-ledger slot released by its own `Drop`.
 ///
-/// Stored as the **last** field of a non-blocking request (declared after
-/// `worker`), so the drop order is: the in-flight fail-safe (in
-/// `Drop::drop`, while the worker is alive), then the request's `StWorker`
-/// clone is destroyed, and only then does the slot release. A zero ledger
-/// count therefore guarantees that no request worker clone can outlive the
-/// UCX context — the invariant `crate::init::finalize`'s drain relies on.
-/// (Releasing inside `Drop::drop` instead would publish count == 0 while
-/// the clone is still in the field: a finalize on the owning thread would
-/// tear the context down and the field drop would then run
-/// `ucp_worker_destroy` on freed memory.)
+/// Stored **after** the backend handle in a non-blocking request, so the handle,
+/// with its clone of the UCX worker or UCC context, is destroyed before the slot
+/// releases. A zero ledger count therefore guarantees that no request can
+/// outlive the transport, which `crate::init::finalize`'s drain relies on.
 #[derive(Debug)]
 pub(crate) struct LedgerSlot(Arc<OutstandingRequests>);
 
@@ -1217,6 +1247,18 @@ impl LedgerSlot {
 impl Drop for LedgerSlot {
     fn drop(&mut self) {
         self.0.release();
+    }
+}
+
+/// Complete every transfer whose request was leaked, before symmetric memory is
+/// freed. Does nothing if no request exists. Requests that are merely held look
+/// the same, and their transfers are completed too.
+pub(crate) fn complete_leaked() -> Result<()> {
+    let any = crate::init::with_hot(|hot| Ok(hot.transport.outstanding_requests().count() != 0));
+    match any {
+        Ok(true) => quiet(),
+        // Without library state there is no transfer.
+        Ok(false) | Err(_) => Ok(()),
     }
 }
 
@@ -1239,14 +1281,16 @@ impl Drop for LedgerSlot {
 /// request that is in flight, so a `while !request.test()? {}` loop can never
 /// starve the transport.
 ///
-/// ## Dropping or leaking in flight
+/// ## Dropping and leaking
 ///
-/// Complete requests with [`Self::wait`]. Dropping one in flight, or leaking it
-/// with `mem::forget`, ends the borrow while the transfer may still run. That
-/// is the same as a remote PE accessing this memory without synchronization: the
-/// memory stays mapped, but a get can still change it and a put can still send
-/// what is written to it. [`quiet`] completes such a transfer. A leaked request
-/// makes [`crate::init::finalize`] fail.
+/// Dropping a request waits for its transfer, and discards an error. So a
+/// request can only end its borrow early if it is leaked, for example with
+/// `mem::forget`. That is the same as a remote PE accessing this memory without
+/// synchronization: until [`quiet`], a get can still change it, and a put can
+/// still send what is written to it. The memory is not given to another
+/// allocation before that, because freeing a
+/// [`SymSlice`](crate::symheap::SymSlice) completes leaked transfers first. A
+/// leaked request makes [`crate::init::finalize`] fail.
 #[must_use = "complete the request with `wait`"]
 pub struct RmaRequest<'a> {
     op: <Backend as Transport>::RmaOp,
@@ -1281,8 +1325,9 @@ impl RmaRequest<'_> {
 
 impl Drop for RmaRequest<'_> {
     fn drop(&mut self) {
-        // The ledger slot is released by its own field drop, after `op`.
-        self.op.abandon();
+        // An error also completes the transfer. The ledger slot is released by
+        // its own field drop, after `op`.
+        while let Ok(false) = self.op.poll() {}
     }
 }
 
@@ -1321,10 +1366,10 @@ pub fn put_nb<'a, T: Pod>(
     let bytes = pod_as_bytes(source.into().0);
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
-        // SAFETY: `bytes` is symmetric memory. `finalize` unmaps it only after
-        // it has completed all transfers, and refuses to while a request
-        // exists. The request keeps it borrowed; what happens if the request is
-        // given up in flight is documented on `RmaRequest`.
+        // SAFETY: `bytes` is symmetric memory, and the request keeps it
+        // borrowed until the put has completed. If the request is leaked,
+        // `finalize` refuses to unmap the memory, and `SymSlice::drop` completes
+        // the put before the memory can be allocated again.
         let op = unsafe { hot.transport.put_nb(&peer.ep, bytes, target) }?;
         Ok(RmaRequest::new(op, hot.transport.outstanding_requests()))
     })
