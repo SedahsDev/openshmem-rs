@@ -20,7 +20,6 @@
 //! other UCX, collectives still work, but UCC stays in single-threaded mode,
 //! which it documents only for programs with one thread.
 #![cfg(feature = "collectives")]
-#![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
     error::{Error, Result},
@@ -29,22 +28,18 @@ use crate::{
     transport::{Transport, WorkerProgress},
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
-use std::{
-    ffi::c_void,
-    ptr,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use ucc::{
     UccError, UccStatus,
     collective::{Buffers, CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
     context::{UccContext, UccContextParams, UccContextType},
     lib_init::{UccLib, UccLibParams, UccThreadMode},
-    team::{UccOobColl, UccTeam, UccTeamParams},
+    team::{UccTeam, UccTeamParams},
 };
 
 /// Prefix for the per-round PMIx keys the OOB allgather publishes under.
 ///
-/// UCC drives this callback at least three times per team create
+/// UCC exchanges data at least three times per team create
 /// (`ucc_core_addr_exchange`: addr lengths, then packed addresses;
 /// `ucc_team_exchange`: ctx ranks — UCC 1.9.0), so every round appends a
 /// fresh sequence number (see [`OobState::seq`]) instead of reusing one
@@ -55,8 +50,6 @@ const OOB_KEY_PREFIX: &str = "openshmem.ucc.oob";
 
 struct OobState {
     client: pmix::PmixClient,
-    #[allow(dead_code)]
-    rank: u32,
     size: u32,
     /// Per-round key sequence. UCC's bootstrap calls the OOB allgather in a
     /// fixed order on every rank, so each rank derives the same key for a
@@ -70,47 +63,11 @@ fn oob_key(seq: u64) -> std::ffi::CString {
     std::ffi::CString::new(format!("{OOB_KEY_PREFIX}.{seq}")).expect("key format is nul-free")
 }
 
-/// A raw UCC status code (`ucc_status_t`), as stored by the OOB callbacks.
-fn ucc_raw(status: UccStatus) -> i32 {
-    status.to_raw()
-}
-
-struct OobRequest {
-    status: i32,
-}
-
-/// UCC out-of-band allgather backed by PMIx KVS.
-///
-/// This callback is intentionally **synchronous**: the round completes
-/// before it returns and the boxed request already holds a terminal status,
-/// so [`req_test`] only ever reports that stored status. Do not turn this
-/// into an async/polling shape without reworking [`req_test`] — it cannot
-/// drive progress.
-///
-/// Once past argument validation this callback ALWAYS publishes a request
-/// and returns `UCC_OK`, even when the PMIx round failed: UCC only calls
-/// `req_test`/`req_free` when the allgather callback returns `UCC_OK`
-/// (`ucc_core_addr_exchange` in ucc_context.c and the ctx-rank exchange in
-/// ucc_team.c both bail out before `req_free` on a non-OK start status), so
-/// returning an error with a published request would leak the box. The
-/// terminal status — success or failure — is stored in the request; UCC
-/// polls it via `req_test`, and both call sites DO follow a negative
-/// `req_test` status with `req_free`, so the box is always reclaimed.
-unsafe extern "C" fn allgather(
-    src: *mut c_void,
-    dst: *mut c_void,
-    len: usize,
-    info: *mut c_void,
-    request: *mut *mut c_void,
-) -> i32 {
-    if src.is_null() || dst.is_null() || info.is_null() || request.is_null() || len == 0 {
-        // No request is published on this path, so there is nothing to leak.
-        return ucc_raw(UccStatus::Known(UccError::ErrInvalidParam));
-    }
-    let state = &*(info as *const OobState);
-    let bytes = std::slice::from_raw_parts(src.cast::<u8>(), len);
-    let result = (|| -> Option<i32> {
-        let seq = state.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+impl OobState {
+    /// Blocking allgather over the PMIx KVS: the bytes of every PE, in rank
+    /// order. `None` if PMIx fails or a PE sent another number of bytes.
+    fn allgather(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let key = oob_key(seq);
         let mut value = pmix::PmixValueBuilder::new()
             .byte_object(bytes)
@@ -119,10 +76,11 @@ unsafe extern "C" fn allgather(
             .ok()?;
         put_value(PmixScope::Global.to_raw(), key.as_c_str(), &mut value).ok()?;
         pmix::commit().ok()?;
-        let wildcard = state.client.proc_with_nspace(pmix::RANK_WILDCARD).ok()?;
+        let wildcard = self.client.proc_with_nspace(pmix::RANK_WILDCARD).ok()?;
         pmix::fence(&wildcard, None).ok()?;
-        for peer in 0..state.size {
-            let proc = state.client.proc_with_nspace(peer).ok()?;
+        let mut all = Vec::with_capacity(bytes.len() * self.size as usize);
+        for peer in 0..self.size {
+            let proc = self.client.proc_with_nspace(peer).ok()?;
             // Unique per-round keys already keep a stale cached value from
             // being read; the refresh-cache option additionally forces PMIx
             // to consult the server rather than any client-side cache.
@@ -132,39 +90,12 @@ unsafe extern "C" fn allgather(
             // before `PMIx_Get` is ever reached.
             let value = get_value_refresh_cache(&proc, key.as_bytes_with_nul()).ok()?;
             let peer_bytes = value.bytes_copy();
-            if peer_bytes.len() != len {
+            if peer_bytes.len() != bytes.len() {
                 return None;
             }
-            ptr::copy_nonoverlapping(
-                peer_bytes.as_ptr(),
-                (dst.cast::<u8>()).add(peer as usize * len),
-                len,
-            );
+            all.extend(peer_bytes);
         }
-        Some(ucc_raw(UccStatus::Known(UccError::Ok)))
-    })()
-    .unwrap_or(ucc_raw(UccStatus::Known(UccError::ErrInvalidParam)));
-    // Leak policy (#41): publish the request unconditionally and report
-    // `UCC_OK` as the start status; the terminal `result` rides in the
-    // request and is reported by `req_test`, which UCC always follows with
-    // `req_free` (see the callback-level doc above). Never return an error
-    // with a published request — UCC would skip `req_free` and leak the box.
-    *request = Box::into_raw(Box::new(OobRequest { status: result })).cast();
-    ucc_raw(UccStatus::Known(UccError::Ok))
-}
-unsafe extern "C" fn req_test(request: *mut c_void) -> i32 {
-    if request.is_null() {
-        ucc_raw(UccStatus::Known(UccError::ErrInvalidParam))
-    } else {
-        (*(request as *const OobRequest)).status
-    }
-}
-unsafe extern "C" fn req_free(request: *mut c_void) -> i32 {
-    if request.is_null() {
-        ucc_raw(UccStatus::Known(UccError::ErrInvalidParam))
-    } else {
-        drop(Box::from_raw(request as *mut OobRequest));
-        ucc_raw(UccStatus::Known(UccError::Ok))
+        Some(all)
     }
 }
 
@@ -172,7 +103,6 @@ pub(crate) struct Runtime {
     pub(crate) team: UccTeam,
     pub(crate) context: UccContext,
     _lib: UccLib,
-    _oob: Box<OobState>,
 }
 // No manual `Send`/`Sync`: these ucc-rs handles are neither, so
 // `Runtime` is neither (#189). That alone does not keep it on one thread:
@@ -234,12 +164,11 @@ impl Runtime {
         level: ThreadLevel,
     ) -> Result<Self> {
         let size = u32::try_from(size).map_err(|_| Error::Usage("job size exceeds UCC limits"))?;
-        let oob = Box::new(OobState {
+        let oob = OobState {
             client,
-            rank,
             size,
             seq: std::sync::atomic::AtomicU64::new(0),
-        });
+        };
         let mut lib_params = UccLibParams::default();
         let mut context_params = UccContextParams::default();
         if level >= ThreadLevel::Serialized {
@@ -251,31 +180,22 @@ impl Runtime {
         }
         let lib = UccLib::with_params(lib_params).map_err(map_ucc)?;
         let context = UccContext::with_params(lib.clone(), context_params).map_err(map_ucc)?;
+        let failed = UccStatus::Known(UccError::ErrInvalidParam);
         let mut params = UccTeamParams::default();
-        params
-            .with_team_size(size as u64)
-            .with_oob(ucc_oob(&oob, rank, size));
-        // UCC 1.9 validates the team's `ep` against the OOB's `oob_ep` (the
-        // local rank): the default of 0 only matches rank 0, and any other
-        // rank fails team creation with an endpoint-mismatch error.
-        params.with_ep(rank as u64);
+        // SAFETY: all `size` PEs create this team, each with its own rank, and
+        // UCC starts the exchanges in the same order on each. `allgather`
+        // returns what every PE published for that round, in rank order.
+        unsafe {
+            params.with_oob(rank, size, move |bytes| {
+                std::future::ready(oob.allgather(bytes).ok_or(failed))
+            })
+        };
         let team = UccTeam::with_params(context.clone(), params).map_err(map_ucc)?;
         Ok(Self {
             team,
             context,
             _lib: lib,
-            _oob: oob,
         })
-    }
-}
-fn ucc_oob(oob: &OobState, rank: u32, size: u32) -> UccOobColl {
-    UccOobColl {
-        allgather: Some(allgather),
-        req_test: Some(req_test),
-        req_free: Some(req_free),
-        coll_info: oob as *const _ as *mut c_void,
-        n_oob_eps: size as usize,
-        oob_ep: rank as usize,
     }
 }
 fn map_ucc(status: ucc::UccStatus) -> Error {

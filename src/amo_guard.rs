@@ -133,7 +133,7 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
     ),
     (
         "src/coll.rs",
-        "state.seq.fetch_add(",
+        "self.seq.fetch_add(",
         "process-private collective sequence counter",
     ),
     (
