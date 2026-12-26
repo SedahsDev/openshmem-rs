@@ -1006,7 +1006,7 @@ mod tests {
             "store sync_all called quiet"
         );
         for peer in (0..n).filter(|&peer| peer != me) {
-            let bytes = crate::rma::getmem(peer, offset, 8).expect("get of peer store");
+            let bytes = crate::rma::fetch::<u8>(peer, offset, 8).expect("get of peer store");
             let got = u64::from_ne_bytes(bytes.as_slice().try_into().unwrap());
             assert_eq!(
                 got,

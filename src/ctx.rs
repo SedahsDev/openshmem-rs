@@ -976,7 +976,7 @@ mod tests {
                 Err(Error::Usage(_))
             ));
             assert!(matches!(
-                crate::rma::ctx_getmem_into(private, me, 0_usize, &mut []),
+                crate::rma::ctx_getmem(private, me, 0_usize, &mut []),
                 Err(Error::Usage(_))
             ));
             // SAFETY: zero bytes: nothing is read or written.
@@ -1007,7 +1007,7 @@ mod tests {
                 crate::rma::ctx_putmem(shareable, pe, &tag(pe).to_ne_bytes(), at).expect("ctx put");
                 crate::rma::ctx_quiet(shareable).expect("ctx quiet");
                 let mut back = [0_u8; 8];
-                crate::rma::ctx_getmem_into(serialized, pe, at, &mut back).expect("ctx get");
+                crate::rma::ctx_getmem(serialized, pe, at, &mut back).expect("ctx get");
                 assert_eq!(
                     u64::from_ne_bytes(back),
                     tag(pe),

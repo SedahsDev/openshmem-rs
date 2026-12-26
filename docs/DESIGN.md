@@ -20,7 +20,7 @@ The mapping mirrors how `osss-ucx/src/shmemc/ucx/*` wires the same three C libra
 | `shmem_init` / `shmem_finalize` | `init::init()` / `init::finalize()` | `pmix::init` / finalize |
 | `shmem_my_pe` / `shmem_n_pes` | `init::my_pe()` / `init::n_pes()` | PMIx rank / universe size |
 | `shmem_malloc` / `shmem_free` | `symheap::malloc` / `symheap::free`, or the typed `symheap::malloc_slice` / `SymSlice` | first-fit free list over the one registered heap (UCX `MemHandle::map` or a libfabric MR) |
-| `shmem_<t>_put` / `shmem_<t>_get` | `rma::put<T>` / `rma::get<T>` | UCX `rma_put` / `rma_get` |
+| `shmem_<t>_put` / `shmem_<t>_get` | `rma::put<T>` / `rma::get<T>` | UCX `ucp_put_nbx` / `ucp_get_nbx` |
 | `shmem_putmem` / `shmem_getmem` | `rma::putmem` / `rma::getmem` | UCX byte RMA |
 | `shmem_atomic_*` / fetch ops | `rma::atomic_*` | UCX `amo_*32` / `amo_*64` (32-bit since PR #88, issue #72; the `_post` forms for `atomic_*_post`) |
 | `shmem_fence` / `shmem_quiet` | `rma::fence()` / `rma::quiet()` | `ucp_ep_fence_nbx` / `ucp_ep_flush_nbx` |
@@ -35,6 +35,22 @@ The mapping mirrors how `osss-ucx/src/shmemc/ucx/*` wires the same three C libra
 - **Path deps** to sibling crates `../pmix-rs`, `../ucx-rs`, `../ucc-rs`.
 - `ucc` is **feature-gated** (no system UCC is installed). `cargo check --lib` must
   stay green without it.
+
+## No buffering
+
+Communication routines do not copy user data through a buffer of this crate. The
+transport gets the caller's pointer. If it needs a bounce buffer, that is its job.
+
+- Blocking put and get wait for the transfer, so the local side may be any memory.
+- `put_nb`, `get_nb` and all `coll` routines take symmetric memory (`SymRef`,
+  `SymMut`). It stays mapped even if a request is leaked, so these can be safe
+  functions. For other memory there are the `unsafe` `putmem_nbi` and
+  `getmem_nbi`.
+- Results go into the caller's memory. No routine returns a new `Vec`.
+
+Still copied: a PE's own block in a native collective, from source to
+destination; and each child's partial result in a native reduction, out of its
+1 KiB slot in the work area.
 
 ## Bootstrap sequence (per PE)
 
@@ -52,11 +68,9 @@ retained in `PeerRkeys`.
 
 ### Non-blocking collectives
 
-The `_nb` APIs expose UCC's existing asynchronous request shape. They retain
-encoded buffers and return `CollectiveRequest`; `test()` polls without waiting
-and `wait()` repeatedly progresses UCC until completion. Typed broadcast and
-reduce copy completed bytes back into their borrowed destinations. `collect_nb`
-returns gathered values through `request.result::<T>()` after completion.
+The `_nb` APIs post a UCC collective and return a `CollectiveRequest`. `test()`
+polls without waiting and `wait()` progresses UCC until completion. The result is
+in the caller's destination.
 
 The APIs are available only with `--features collectives`. A UCX tag-matching
 fallback for default builds is deliberately future work, rather than an

@@ -37,7 +37,7 @@
 //!   themselves are not changed by this module and never consult it.
 //! - **A created context**: the same checks as the no-ctx shim (PE,
 //!   element count, address translation), then the core's context entry
-//!   (`shmem::rma::ctx_putmem`, `ctx_getmem_into`, `ctx_putmem_nbi`,
+//!   (`shmem::rma::ctx_putmem`, `ctx_getmem`, `ctx_putmem_nbi`,
 //!   `ctx_getmem_nbi`). That entry resolves the handle (one `Acquire`
 //!   load of its slot, a generation compare and, for a single-threaded
 //!   context, a creator-thread compare; no lock, so the FUNNELED path
@@ -204,10 +204,7 @@ pub(crate) unsafe fn get_elems_on(
         // otherwise borrowed during the call; `len <= isize::MAX`.
         unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>(), len) }
     };
-    check(
-        routine,
-        shmem::rma::ctx_getmem_into(handle, pe, target, bytes),
-    );
+    check(routine, shmem::rma::ctx_getmem(handle, pe, target, bytes));
 }
 
 /// Non-blocking-implicit put on `ctx` (§shmem_put_nbi); the body of every
@@ -305,10 +302,7 @@ fn get_value_ctx<T: AnyBits>(routine: &str, ctx: ShmemCtx, addr: *const T, pe: c
     // bytes, exclusively borrowed here.
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
-    check(
-        routine,
-        shmem::rma::ctx_getmem_into(handle, pe, target, bytes),
-    );
+    check(routine, shmem::rma::ctx_getmem(handle, pe, target, bytes));
     // SAFETY: fully initialized (zeroed, then overwritten by the get), and
     // every bit pattern is a valid `T` (`AnyBits`).
     unsafe { value.assume_init() }

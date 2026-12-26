@@ -301,9 +301,8 @@ use crate::error::{Error, Result};
 use crate::symheap::AllocMode;
 use crate::transport::state::{Book, Counter, OnceSlot, OneThread, Shareable, StateModel};
 use crate::transport::{
-    AmoOp, AmoPostOp, AmoWidth, CtxThreading, FetchAmoOp, GetOpHandle, HeapSegment,
-    OutstandingRequests, PeerRecord, PeerSegment, PutOpHandle, Transport, TransportCapabilities,
-    WorkerProgress,
+    AmoOp, AmoPostOp, AmoWidth, CtxThreading, FetchAmoOp, HeapSegment, OutstandingRequests,
+    PeerRecord, PeerSegment, RmaOpHandle, Transport, TransportCapabilities, WorkerProgress,
 };
 
 // The `FI_*` capability bits this backend hints `fi_getinfo` with,
@@ -3318,10 +3317,7 @@ impl<M: FiModel, F: Flavor> Lane<M, F> {
     }
 
     /// Blocking get: `fi_read` + per-op correlation wait; the provider
-    /// has filled `buf` when this returns. The fill is read back
-    /// through a volatile copy — the provider wrote it by DMA, an
-    /// FFI-clobber invisible to Rust's abstract machine (the same
-    /// read-volatile discipline libfabric-rs's tests apply).
+    /// has filled `buf` when this returns.
     #[inline]
     fn get_blocking(
         &self,
@@ -3348,17 +3344,7 @@ impl<M: FiModel, F: Flavor> Lane<M, F> {
         let outcome = self.wait_ctx(rounds, ctx);
         // SAFETY: one reclaim, as above.
         unsafe { FiInner::<M, F::Cq>::release(ctx) };
-        outcome?;
-        // The completion is claimed: the provider is done writing
-        // `buf`. Read it back through volatile byte reads (the
-        // provider's DMA writes are FFI clobbers).
-        for slot in buf.iter_mut() {
-            // SAFETY: `slot` is a live, initialized byte of `buf`
-            // (zeroed at post time) that only the provider wrote; the
-            // volatile read observes those writes.
-            *slot = unsafe { std::ptr::read_volatile(slot as *mut u8) };
-        }
-        Ok(())
+        outcome
     }
 
     /// Handle-less put: `fi_write` straight from the caller's buffer with
@@ -3786,8 +3772,7 @@ impl Transport for FiTransport {
     type Heap = FiHeap;
     type Data = FiData;
     type Ep = FiPeerEndpoint;
-    type PutOp = FiPutOp;
-    type GetOp = FiGetOp;
+    type RmaOp = FiRmaOp;
     type Worker = FiWorker;
 
     /// Bring up the endpoint stack with the environment's configuration
@@ -4035,55 +4020,29 @@ impl Transport for FiTransport {
         on_stack!(self, stack => stack.lane.get_blocking(&OwnRounds, peer, buf, target))
     }
 
-    /// Post an ownership-transferring non-blocking put on `peer`.
-    ///
-    /// The returned handle owns the source buffer until completion
-    /// (claimed by pointer identity); an empty `data` is never posted
-    /// and hands back an already-complete handle.
-    fn put_nb(&self, peer: &Self::Ep, data: Vec<u8>, target: SymAddr) -> Result<Self::PutOp> {
-        let shared = self.default_inner();
-        if data.is_empty() {
-            return Ok(FiPutOp {
-                shared,
-                ctx: std::ptr::null_mut(),
-                buffer: Some(data),
-                completed: true,
-            });
-        }
-        // SAFETY: the buffer moves into the returned handle (a stable heap
-        // address), which keeps it until the completion is claimed.
-        let ctx = on_stack!(self, stack => unsafe { stack.lane.post_put_nb(peer, &data, target) })?;
-        Ok(FiPutOp {
-            shared,
+    unsafe fn put_nb(&self, peer: &Self::Ep, data: &[u8], target: SymAddr) -> Result<FiRmaOp> {
+        let ctx = if data.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: forwarded caller contract.
+            on_stack!(self, stack => unsafe { stack.lane.post_put_nb(peer, data, target) })?
+        };
+        Ok(FiRmaOp {
+            shared: self.default_inner(),
             ctx,
-            buffer: Some(data),
-            completed: false,
         })
     }
 
-    /// Post an ownership-transferring non-blocking get on `peer`.
-    /// The handle owns the destination buffer and hands it back
-    /// filled on the completing poll; a zero `len` is never posted and
-    /// hands back an empty buffer.
-    fn get_nb(&self, peer: &Self::Ep, len: usize, target: SymAddr) -> Result<Self::GetOp> {
-        let shared = self.default_inner();
-        if len == 0 {
-            return Ok(FiGetOp {
-                shared,
-                ctx: std::ptr::null_mut(),
-                buffer: Some(Vec::new()),
-                completed: true,
-            });
-        }
-        let mut buffer = vec![0_u8; len];
-        // SAFETY: as `put_nb`: the buffer moves into the returned handle.
-        let ctx =
-            on_stack!(self, stack => unsafe { stack.lane.post_get_nb(peer, &mut buffer, target) })?;
-        Ok(FiGetOp {
-            shared,
+    unsafe fn get_nb(&self, peer: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<FiRmaOp> {
+        let ctx = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: forwarded caller contract.
+            on_stack!(self, stack => unsafe { stack.lane.post_get_nb(peer, buf, target) })?
+        };
+        Ok(FiRmaOp {
+            shared: self.default_inner(),
             ctx,
-            buffer: Some(buffer),
-            completed: false,
         })
     }
 
@@ -4654,150 +4613,35 @@ impl<M: FiModel, F: Flavor> CtxCore<M, F> {
     }
 }
 
-/// A posted non-blocking put handle: the correlation context and the
-/// owned source buffer.
-pub struct FiPutOp {
+/// A posted non-blocking put or get handle.
+pub struct FiRmaOp {
     /// The default lane's progress state (either stack).
     shared: DefaultInner,
-    /// The op's correlation identity. `null` for the never-posted
-    /// short-circuit; leaked (never reclaimed) if abandoned in flight.
+    /// The operation's correlation identity. Null once complete, or if nothing
+    /// was posted. Leaked, never reclaimed, if abandoned in flight.
     ctx: *mut c_void,
-    buffer: Option<Vec<u8>>,
-    completed: bool,
 }
 
-impl PutOpHandle for FiPutOp {
-    /// One progress round, then claim by pointer identity (no round once
-    /// the put is complete).
+impl RmaOpHandle for FiRmaOp {
     fn poll(&mut self) -> Result<bool> {
-        if self.completed {
+        if self.ctx.is_null() {
             return Ok(true);
         }
         self.shared.drive_progress()?;
-        match self.shared.claim(self.ctx) {
-            Some(None) => {
-                self.completed = true;
-                // SAFETY: the ctx is live (never reclaimed or leaked
-                // before this) and this is its single reclaim.
-                unsafe { self.shared.release(self.ctx) };
-                self.ctx = std::ptr::null_mut();
-                self.buffer = None;
-                Ok(true)
-            }
-            Some(Some(error)) => {
-                self.completed = true;
-                // SAFETY: as the success arm.
-                unsafe { self.shared.release(self.ctx) };
-                self.ctx = std::ptr::null_mut();
-                self.buffer = None;
-                Err(error.into())
-            }
-            None => Ok(false),
-        }
+        let Some(outcome) = self.shared.claim(self.ctx) else {
+            return Ok(false);
+        };
+        // SAFETY: the ctx is live (never reclaimed or leaked before this)
+        // and this is its single reclaim.
+        unsafe { self.shared.release(self.ctx) };
+        self.ctx = std::ptr::null_mut();
+        outcome.map_or(Ok(true), |error| Err(error.into()))
     }
 
-    /// Fail-safe for an in-flight put: libfabric cannot cancel a
-    /// queued `fi_write`, so the source buffer and its context are
-    /// LEAKED (the provider may still read the buffer; freeing it
-    /// under the provider is use-after-free, and the context must
-    /// never be reclaimed or it could alias a future op). Bounded by
-    /// the number of in-flight drops — the same class as the UCX
-    /// backend's leak-on-timeout, on the young path.
+    /// libfabric cannot cancel a queued transfer. The context is leaked: if it
+    /// were reclaimed, it could alias a later operation.
     fn abandon(&mut self) {
-        if !self.completed {
-            let buffer = self.buffer.take();
-            if let Some(buffer) = buffer {
-                std::mem::forget(buffer);
-            }
-            // The ctx stays leaked: never reclaimed, never aliased.
-        }
-        self.completed = true;
-    }
-}
-
-impl Drop for FiPutOp {
-    /// Belt-and-braces twin of [`FiPutOp::abandon`]: a handle dropped
-    /// without a completing poll runs the same in-flight fail-safe
-    /// (idempotent — `PutmemRequest`'s Drop calls `abandon` first, and
-    /// a completed handle drops as a no-op).
-    fn drop(&mut self) {
-        self.abandon();
-    }
-}
-
-/// A posted non-blocking get handle: the correlation context and the
-/// owned destination buffer.
-pub struct FiGetOp {
-    shared: DefaultInner,
-    ctx: *mut c_void,
-    buffer: Option<Vec<u8>>,
-    completed: bool,
-}
-
-impl GetOpHandle for FiGetOp {
-    /// One progress round, then claim (no round for a never-posted or
-    /// already-claimed get); the completing poll hands the
-    /// filled buffer back (read through volatile byte reads — the
-    /// provider filled it by DMA).
-    fn poll(&mut self) -> Result<Option<Vec<u8>>> {
-        // A null ctx means "nothing was ever posted" (the zero-length
-        // short-circuit) or "completion already claimed": hand back
-        // whatever buffer is still held (exactly once, via the take —
-        // the never-posted handle yields its empty buffer on the FIRST
-        // poll, the completed one yields nothing). This mirrors the
-        // UCX handle's request-None arm.
-        if self.ctx.is_null() {
-            return Ok(self.buffer.take());
-        }
-        if self.completed {
-            return Ok(None);
-        }
-        self.shared.drive_progress()?;
-        match self.shared.claim(self.ctx) {
-            Some(None) => {
-                self.completed = true;
-                // SAFETY: the single reclaim of the live ctx.
-                unsafe { self.shared.release(self.ctx) };
-                self.ctx = std::ptr::null_mut();
-                let mut buffer = self.buffer.take().expect("buffer lives until completion");
-                // SAFETY: the completion is claimed; the volatile
-                // reads observe the provider's DMA fill.
-                for slot in buffer.iter_mut() {
-                    *slot = unsafe { std::ptr::read_volatile(slot as *mut u8) };
-                }
-                Ok(Some(buffer))
-            }
-            Some(Some(error)) => {
-                self.completed = true;
-                // SAFETY: as the success arm.
-                unsafe { self.shared.release(self.ctx) };
-                self.ctx = std::ptr::null_mut();
-                self.buffer = None;
-                Err(error.into())
-            }
-            None => Ok(None),
-        }
-    }
-
-    /// Fail-safe for an in-flight get: as `FiPutOp::abandon` — the
-    /// destination buffer and context are leaked (the provider may
-    /// still write the buffer).
-    fn abandon(&mut self) {
-        if !self.completed {
-            let buffer = self.buffer.take();
-            if let Some(buffer) = buffer {
-                std::mem::forget(buffer);
-            }
-        }
-        self.completed = true;
-    }
-}
-
-impl Drop for FiGetOp {
-    /// Belt-and-braces twin of [`FiGetOp::abandon`]: as `FiPutOp`'s
-    /// Drop — idempotent with the handle's own abandon path.
-    fn drop(&mut self) {
-        self.abandon();
+        self.ctx = std::ptr::null_mut();
     }
 }
 
@@ -4852,7 +4696,6 @@ impl FiCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::GetOpHandle;
 
     /// A transport with a registered heap and a fully-connected
     /// loopback peer (this PE's own blob mapped into its own AV) —
@@ -5153,9 +4996,8 @@ mod tests {
     fn loopback_nb_windows_complete_by_polling() {
         let lb = loopback(64 * 1024);
         let source: Vec<u8> = (0..128u8).collect();
-        let mut put = lb
-            .transport
-            .put_nb(&lb.peer, source.clone(), SymAddr::heap(512))
+        // SAFETY: `source` outlives the completing poll below.
+        let mut put = unsafe { lb.transport.put_nb(&lb.peer, &source, SymAddr::heap(512)) }
             .expect("post nb put");
         let mut polls = 0;
         while !put.poll().expect("poll nb put") {
@@ -5164,38 +5006,30 @@ mod tests {
         }
         assert!(put.poll().expect("re-poll completed put"));
 
-        let mut get = lb
-            .transport
-            .get_nb(&lb.peer, source.len(), SymAddr::heap(512))
-            .expect("post nb get");
-        let observed = loop {
-            match get.poll().expect("poll nb get") {
-                Some(bytes) => break bytes,
-                None => std::thread::yield_now(),
-            }
-        };
+        let mut observed = vec![0_u8; source.len()];
+        // SAFETY: `observed` outlives the completing poll and is not read
+        // before it.
+        let mut get = unsafe {
+            lb.transport
+                .get_nb(&lb.peer, &mut observed, SymAddr::heap(512))
+        }
+        .expect("post nb get");
+        while !get.poll().expect("poll nb get") {
+            std::thread::yield_now();
+        }
+        assert!(get.poll().expect("re-poll completed get"));
         assert_eq!(observed, source);
-        // After completion, poll keeps returning None (the request
-        // wrapper caches the completion).
 
         // The short-circuits: empty put and zero-length get are
         // already-complete handles.
-        let mut empty_put = lb
-            .transport
-            .put_nb(&lb.peer, Vec::new(), SymAddr::heap(0))
-            .expect("empty nb put");
+        // SAFETY: nothing is posted.
+        let mut empty_put =
+            unsafe { lb.transport.put_nb(&lb.peer, &[], SymAddr::heap(0)) }.expect("empty nb put");
         assert!(empty_put.poll().expect("empty put complete"));
-        let mut empty_get = lb
-            .transport
-            .get_nb(&lb.peer, 0, SymAddr::heap(0))
+        // SAFETY: nothing is posted.
+        let mut empty_get = unsafe { lb.transport.get_nb(&lb.peer, &mut [], SymAddr::heap(0)) }
             .expect("zero-length nb get");
-        let bytes = loop {
-            match empty_get.poll().expect("zero-length get poll") {
-                Some(bytes) => break bytes,
-                None => std::thread::yield_now(),
-            }
-        };
-        assert_eq!(bytes, Vec::<u8>::new());
+        assert!(empty_get.poll().expect("empty get complete"));
         // The teardown ledger is empty: no request is live.
         assert_eq!(lb.transport.outstanding_requests().count(), 0);
     }
@@ -5604,7 +5438,7 @@ mod tests {
     #[test]
     fn multiple_on_a_safe_grant_publishes_the_safe_domain_stack() {
         use crate::thread::ThreadLevel::Multiple;
-        use crate::transport::PutOpHandle;
+        use crate::transport::RmaOpHandle;
         let mut cfg = config(DataProgress::Manual, QuietRequest::Auto);
         cfg.requested = Multiple;
         let lb = loopback_with(cfg, 64 * 1024).expect("MULTIPLE init");
@@ -5669,16 +5503,16 @@ mod tests {
         t.quiet(&[&lb.peer]).expect("quiet");
         assert_eq!(heap_u64(&lb, 64), 9);
         assert_eq!(heap_u64(&lb, 192), word);
-        let mut put = t
-            .put_nb(&lb.peer, vec![0x22; 16], SymAddr::heap(128))
-            .expect("nb put");
+        let bytes = [0x22; 16];
+        // SAFETY: `bytes` outlives the completing poll.
+        let mut put = unsafe { t.put_nb(&lb.peer, &bytes, SymAddr::heap(128)) }.expect("nb put");
         while !put.poll().expect("poll put") {}
-        let mut get = t.get_nb(&lb.peer, 16, SymAddr::heap(128)).expect("nb get");
-        let fetched = loop {
-            if let Some(bytes) = get.poll().expect("poll get") {
-                break bytes;
-            }
-        };
+        let mut fetched = vec![0; 16];
+        // SAFETY: `fetched` outlives the completing poll and is not read
+        // before it.
+        let mut get =
+            unsafe { t.get_nb(&lb.peer, &mut fetched, SymAddr::heap(128)) }.expect("nb get");
+        while !get.poll().expect("poll get") {}
         assert_eq!(fetched, vec![0x22; 16]);
         t.with_worker(|worker| worker.progress());
 

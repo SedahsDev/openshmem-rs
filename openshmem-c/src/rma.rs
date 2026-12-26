@@ -29,7 +29,7 @@
 //! ## Shims onto the byte surface
 //!
 //! Each routine is a thin translation onto the core's `putmem` /
-//! `getmem_into`: `nelems * sizeof(TYPE)` bytes, both pointers through the
+//! `getmem`: `nelems * sizeof(TYPE)` bytes, both pointers through the
 //! shared `symmetric_address` translation (heap first, then the
 //! executable's data segment, §Memory Model), the PE through `pe_index`.
 //! So the typed routines inherit exactly the byte routines' semantics:
@@ -41,9 +41,8 @@
 //!   no address is translated and nothing is transferred.
 //! - **Put completion (§shmem_put):** the routine returns once `source`
 //!   may be reused, because the core's blocking put returns only after
-//!   the transport completes the operation. On UCX the source is copied
-//!   into an owned buffer and the core waits for `ucp_put_nbx` request
-//!   completion, which UCX defines as *local* completion (`ucp.h`,
+//!   the transport completes the operation. On UCX the core posts `ucp_put_nbx`
+//!   from the source and waits for its completion, which UCX defines as *local* completion (`ucp.h`,
 //!   `ucp_put_nbx` note: "the completion of a put operation signals the
 //!   local buffer can be reused"; remote completion needs a flush). On
 //!   libfabric the core posts `fi_write` from the source and waits for its
@@ -257,7 +256,7 @@ pub(crate) unsafe fn get_elems(
     // SAFETY: caller contract — `dest` is valid for `len` writes and not
     // otherwise borrowed during the call; `len <= isize::MAX`.
     let bytes = unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>(), len) };
-    check(routine, shmem::rma::getmem_into(pe, target, bytes));
+    check(routine, shmem::rma::getmem(pe, target, bytes));
 }
 
 /// `shmem_<T>_p`: one blocking put of exactly `size_of::<T>()` bytes
@@ -283,7 +282,7 @@ fn get_value<T: AnyBits>(routine: &str, addr: *const T, pe: c_int) -> T {
     // bytes, exclusively borrowed here.
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
-    check(routine, shmem::rma::getmem_into(pe, target, bytes));
+    check(routine, shmem::rma::getmem(pe, target, bytes));
     // SAFETY: fully initialized (zeroed, then overwritten by the get), and
     // every bit pattern is a valid `T` (`AnyBits`).
     unsafe { value.assume_init() }

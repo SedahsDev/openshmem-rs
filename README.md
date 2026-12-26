@@ -101,7 +101,9 @@ installed and set `UCC_INCLUDE_DIR` and `UCC_LIB_DIR` (or set `UCC_PREFIX`). The
 `ucc` dependency is feature-gated because there is no system `pkg-config` UCC
 entry.
 
-Blocking collectives wait before returning. The feature-gated `coll::*_nb`
+The source and destination of a collective are symmetric memory from
+`symheap::malloc_slice`, and UCC works on it directly. Blocking collectives wait
+before returning. The feature-gated `coll::*_nb`
 variants return a `CollectiveRequest`; call `test()` to poll or `wait()` to
 drive UCC progress to completion. Collective calls must be ordered across
 threads: one that overlaps another thread's returns `Error::Usage`. A program

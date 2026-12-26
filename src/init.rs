@@ -3,9 +3,9 @@
 //! A process must call [`init`] before [`my_pe`] or [`n_pes`], and should call
 //! [`finalize`] exactly once when it is done. The latter is safe to call more
 //! than once. This module explicitly calls `PmixClient::disconnect`: dropping a
-//! `pmix-rs` client does not finalize the PMIx session. Non-blocking RMA
-//! requests ([`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`])
-//! co-own backend transport state and must be dropped or completed before
+//! `pmix-rs` client does not finalize the PMIx session. Non-blocking
+//! requests ([`crate::rma::RmaRequest`] and `coll::CollectiveRequest`) use the
+//! transport and the symmetric heap and must be dropped before
 //! [`finalize`]; see its documentation for the bounded-wait teardown barrier.
 //! Posted AMOs ([`crate::rma::atomic_add_post`] and friends) need no such
 //! care: they carry no request handle, and [`finalize`]'s peer-close
@@ -1842,9 +1842,9 @@ pub fn global_exit(status: i32) -> ! {
 ///   clone of every peer `Arc`, so no refcount ever reaches zero and no
 ///   double-free of the moved-out handles can run.
 ///
-/// ## Teardown ordering (nb-RMA requests)
+/// ## Teardown ordering (non-blocking requests)
 ///
-/// Every [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] co-owns
+/// Every [`crate::rma::RmaRequest`] co-owns
 /// backend transport state (the UCX request holds an `StWorker` `Arc` clone;
 /// the libfabric handle co-owns the transport's progress/queue state), and
 /// the LAST clone to drop can run backend destruction work (UCX:
@@ -1853,7 +1853,7 @@ pub fn global_exit(status: i32) -> ! {
 /// no request clone can outlive it: a worker destroy after `ucp_cleanup`
 /// reads the freed context (the live-found SEGV in `uct_mm_iface_query`).
 ///
-/// The contract is therefore explicit: **all non-blocking RMA requests must
+/// The contract is therefore explicit: **all non-blocking requests must
 /// be dropped before `finalize` is called** (a completed-but-still-held
 /// request still owns its backend clone — `wait()`/`test()` do not release
 /// it). Before tearing
@@ -1861,12 +1861,16 @@ pub fn global_exit(status: i32) -> ! {
 /// `FINALIZE_REQUEST_DRAIN_TIMEOUT`) for the transport's outstanding-request
 /// ledger to drain — under the Single-mode worker this is a same-thread
 /// usage barrier, not a cross-thread race guard: requests are dropped on
-/// the PE's owning thread (see `PutmemRequest`'s contract note), so a
+/// the PE's owning thread (see `RmaRequest`'s contract note), so a
 /// single-threaded caller holding a request can never observe the count
 /// fall while finalize blocks. If requests are still held when the wait
 /// expires, `finalize` returns [`Error::Usage`] without having destroyed
 /// anything, and can be retried once the requests are dropped. Only at a
 /// zero count does teardown proceed.
+///
+/// Collective requests are counted too. One that was dropped before it
+/// completed may still write to the symmetric heap, so in that case the heap
+/// stays mapped until the process exits.
 pub fn finalize() -> Result<()> {
     // 1.3 `shmem_finalize` must complete pending communication. Run the
     // progress-aware barrier FIRST, while every PE's worker is still
@@ -1940,7 +1944,7 @@ pub fn finalize() -> Result<()> {
             }
             *state = Some(shmem_state);
             return Err(Error::Usage(
-                "finalize() called while non-blocking RMA requests are still held; \
+                "finalize() called while non-blocking requests are still held; \
                  drop them first",
             ));
         }
@@ -2111,7 +2115,15 @@ pub fn finalize() -> Result<()> {
     // at the start of the committed teardown.
     drop(user_contexts);
     drop(peers);
-    drop(heap);
+    #[cfg(feature = "collectives")]
+    let heap_in_use = crate::coll::abandoned();
+    #[cfg(not(feature = "collectives"))]
+    let heap_in_use = false;
+    if heap_in_use {
+        std::mem::forget(heap);
+    } else {
+        drop(heap);
+    }
     drop(data);
     drop(transport);
     if let Some(handler) = exit_handler {
@@ -2178,7 +2190,7 @@ mod tests {
             Err(Error::NotInitialized)
         ));
         assert!(matches!(
-            crate::rma::getmem(0, 0, 8),
+            crate::rma::fetch::<u8>(0, 0, 8),
             Err(Error::NotInitialized)
         ));
         assert!(matches!(
@@ -2301,7 +2313,7 @@ mod tests {
             .expect("offset");
         crate::rma::put(peer, &[peer as u64], offset).expect("cross-PE put");
         crate::rma::quiet().expect("quiet");
-        let observed = crate::rma::get::<u64>(peer, offset, 1).expect("cross-PE get");
+        let observed = crate::rma::fetch::<u64>(peer, offset, 1).expect("cross-PE get");
         assert_eq!(observed, vec![peer as u64]);
         crate::init::finalize().expect("PMIx finalize");
     }
@@ -2394,7 +2406,7 @@ mod tests {
             "ctx_destroy's implicit quiet ran after the mutex was released"
         );
         crate::barrier::barrier_all().expect("puts visible");
-        let landed = crate::rma::getmem(me, offset + 16, 8).expect("local get");
+        let landed = crate::rma::fetch::<u8>(me, offset + 16, 8).expect("local get");
         let left = (me + n - 1) % n;
         assert_eq!(landed, vec![left as u8 + 1; 8], "the left PE's context put");
 

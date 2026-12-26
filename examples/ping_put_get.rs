@@ -31,8 +31,9 @@ fn run() -> openshmem::error::Result<()> {
     } else {
         let deadline = Instant::now() + GET_TIMEOUT;
         loop {
-            let received = rma::get::<u64>(rank, offset + VALUE_OFFSET, 1)?;
-            if received.as_slice() == [VALUE] {
+            let mut received = [0];
+            rma::get(rank, offset + VALUE_OFFSET, &mut received)?;
+            if received == [VALUE] {
                 break;
             }
             if Instant::now() >= deadline {

@@ -404,7 +404,7 @@ None of these is declared in `shmem.h`.
 The Rust crate (`openshmem`) is an OpenSHMEM-*style* library for Rust. It has
 one job-wide team. Its public context API is `ctx::ctx_create` /
 `ctx::ctx_destroy` and `rma::ctx_quiet` / `rma::ctx_fence` (#145), the
-context RMA entries `rma::ctx_putmem` / `ctx_getmem_into` / `ctx_putmem_nbi`
+context RMA entries `rma::ctx_putmem` / `ctx_getmem` / `ctx_putmem_nbi`
 / `ctx_getmem_nbi` (#146), and one context AMO entry per operation,
 `rma::ctx_atomic_*` (#147). `init` provides FUNNELED; `init_thread` and
 `query_thread` follow the **Threading** bullet above. It makes no claim of

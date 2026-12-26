@@ -130,10 +130,11 @@
 //! the library's own engines address, through the transport directly.
 use crate::addr::SymAddr;
 use crate::error::{Error, Result};
+use crate::symheap::{SymMut, SymRef};
 use crate::transport::{
-    AmoOp, AmoPostOp, AmoWidth, Backend, FetchAmoOp, GetOpHandle, OutstandingRequests, PutOpHandle,
-    Transport,
+    AmoOp, AmoPostOp, AmoWidth, Backend, FetchAmoOp, OutstandingRequests, RmaOpHandle, Transport,
 };
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -145,7 +146,54 @@ mod tests {
     #[allow(unused_imports)]
     use crate::transport::WorkerProgress;
 
-    /// Run under a PMIx DVM: posts several concurrent putmem_nb/getmem_nb
+    /// When a put or get returns, or its request completes, the transport is
+    /// done with the caller's memory: this PE overwrites the source and reads
+    /// the destination at once. The transfers are large, so that they are still
+    /// running after the first progress round. That needs a network transport,
+    /// for example `UCX_TLS=tcp,self`; shared memory is too fast to show it.
+    #[test]
+    #[ignore = "requires a running PMIx DVM, at least 2 PEs"]
+    fn dvm_large_transfers_are_complete_on_return() {
+        const LEN: usize = 4 << 20;
+        crate::init::init().unwrap();
+        let me = crate::init::my_pe().unwrap() as usize;
+        let peer = (me + 1) % crate::init::n_pes().unwrap() as usize;
+        let mut near = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        let far = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        let ctx = crate::ctx::ctx_create(0).unwrap();
+        for way in 0..3_u8 {
+            let value = |k: usize| (k % 251) as u8 ^ way ^ me as u8;
+            for (k, byte) in near.iter_mut().enumerate() {
+                *byte = value(k);
+            }
+            crate::barrier::barrier_all().unwrap();
+            match way {
+                0 => put(peer, &near, far.sym_addr()).unwrap(),
+                1 => ctx_putmem(ctx, peer, &near, far.sym_addr()).unwrap(),
+                _ => put_nb(peer, &near, far.sym_addr()).unwrap().wait().unwrap(),
+            }
+            near.fill(0xFF);
+            ctx_quiet(ctx).unwrap();
+            quiet().unwrap();
+            match way {
+                0 => get(peer, far.sym_addr(), &mut near).unwrap(),
+                1 => ctx_getmem(ctx, peer, far.sym_addr(), &mut near).unwrap(),
+                _ => get_nb(peer, far.sym_addr(), &mut near)
+                    .unwrap()
+                    .wait()
+                    .unwrap(),
+            }
+            // From the end, which arrives last.
+            let wrong = (0..LEN).rev().find(|&k| near[k] != value(k));
+            assert_eq!(wrong, None, "way {way}");
+        }
+        crate::barrier::barrier_all().unwrap();
+        crate::ctx::ctx_destroy(ctx).unwrap();
+        drop((near, far));
+        crate::init::finalize().unwrap();
+    }
+
+    /// Run under a PMIx DVM: posts several concurrent put_nb/get_nb
     /// windows against a peer's symmetric heap — the concurrency the osu
     /// bandwidth bins measure — and verifies every window completes with the
     /// right bytes.
@@ -163,39 +211,38 @@ mod tests {
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
             .expect("offset");
 
+        let mut source = crate::symheap::malloc_slice::<u8>(WINDOWS * WINDOW_BYTES).unwrap();
+        for (window, bytes) in source.chunks_exact_mut(WINDOW_BYTES).enumerate() {
+            bytes.fill(window as u8 + 1);
+        }
+
         // Post all put windows before completing any of them.
         let mut puts = (0..WINDOWS)
             .map(|window| {
-                let payload = vec![window as u8; WINDOW_BYTES];
-                crate::rma::putmem_nb(peer, &payload, offset + window * WINDOW_BYTES)
+                let at = window * WINDOW_BYTES;
+                put_nb(peer, source.sym(at..at + WINDOW_BYTES), offset + at)
                     .expect("post put window")
             })
             .collect::<Vec<_>>();
-        for (window, request) in puts.iter_mut().enumerate() {
+        for request in &mut puts {
             request.wait().expect("put window completes");
-            assert_eq!(
-                crate::rma::getmem(peer, offset + window * WINDOW_BYTES, WINDOW_BYTES).unwrap(),
-                vec![window as u8; WINDOW_BYTES],
-                "put window {window} must land in the peer's heap"
-            );
         }
+        quiet().expect("quiet");
 
-        // Post all get windows (reading back the blocks this PE put into the
-        // peer's heap; put completion implies remote visibility, so the
-        // content is deterministic) before completing any of them.
-        let mut gets = (0..WINDOWS)
-            .map(|window| {
-                crate::rma::getmem_nb(peer, offset + window * WINDOW_BYTES, WINDOW_BYTES)
-                    .expect("post get window")
-            })
-            .collect::<Vec<_>>();
-        for (window, request) in gets.iter_mut().enumerate() {
-            let observed = request.wait().expect("get window completes");
-            assert_eq!(
-                observed,
-                vec![window as u8; WINDOW_BYTES],
-                "get window {window} must read back this PE's put"
-            );
+        // Post all get windows (reading back what this PE put into the peer's
+        // heap) before completing any of them.
+        let mut landed = crate::symheap::malloc_slice::<u8>(WINDOWS * WINDOW_BYTES).unwrap();
+        landed.fill(0);
+        let mut rest = landed.sym_mut(..);
+        let mut gets = Vec::new();
+        for window in 0..WINDOWS {
+            let (head, tail) = rest.split_at_mut(WINDOW_BYTES);
+            gets.push(get_nb(peer, offset + window * WINDOW_BYTES, head).expect("post get window"));
+            rest = tail;
+        }
+        for request in &mut gets {
+            request.wait().expect("get window completes");
+            assert!(request.test().expect("re-poll completed get"));
         }
         // finalize() requires every nb request to be dropped first: a live
         // request co-owns the UCX worker through its `StWorker` clone, and
@@ -205,6 +252,10 @@ mod tests {
         // (`uct_mm_iface_query`).
         drop(puts);
         drop(gets);
+        assert!(
+            landed[..] == source[..],
+            "every window must land and come back"
+        );
         crate::init::finalize().expect("PMIx finalize");
     }
 
@@ -223,9 +274,11 @@ mod tests {
         let ptr = crate::symheap::malloc(8).expect("symmetric allocation");
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
             .expect("offset");
-        let mut put = crate::rma::putmem_nb(pe, &[0xAB; 8], offset).expect("post nb put");
+        let mut source = crate::symheap::malloc_slice::<u8>(8).expect("symmetric source");
+        source.fill(0xAB);
+        let mut put = put_nb(pe, &source, offset).expect("post nb put");
         put.wait().expect("nb put completes");
-        let observed = crate::rma::getmem(pe, offset, 8).expect("nb-free getmem still works");
+        let observed = crate::rma::fetch::<u8>(pe, offset, 8).expect("nb-free getmem still works");
         assert_eq!(observed, vec![0xAB; 8]);
         // The completed request's worker clone must be gone BEFORE the
         // transport drops — this is the contract finalize enforces.
@@ -237,7 +290,7 @@ mod tests {
     /// every offset-addressed entry point. The library's internal block
     /// (barrier and collective counters, #75/#80) is registered right past
     /// the capacity under the same remote key, so before #94 a Rust caller
-    /// could read it with `getmem(pe, capacity, 1)` and write it with
+    /// could read it with `crate::rma::fetch::<u8>(pe, capacity, 1)` and write it with
     /// `putmem(pe, &[x], capacity)`; only the C path (through
     /// `addr::resolve`) was bounded.
     ///
@@ -263,20 +316,26 @@ mod tests {
             other => panic!("{what}: expected Error::Usage, got {other:?}"),
         };
         // Reads first: harmless on a tree that lacks the bound.
-        usage("getmem one byte past", getmem(peer, cap, 1).map(drop));
-        usage("getmem straddling", getmem(peer, cap - 1, 2).map(drop));
         usage(
-            "getmem_into one byte past",
-            getmem_into(peer, cap, &mut [0_u8; 1]),
+            "getmem one byte past",
+            crate::rma::fetch::<u8>(peer, cap, 1).map(drop),
         );
-        usage("getmem_nb one byte past", getmem_nb(peer, cap, 1).map(drop));
+        usage(
+            "getmem straddling",
+            crate::rma::fetch::<u8>(peer, cap - 1, 2).map(drop),
+        );
+        let mut sym = crate::symheap::malloc_slice::<u8>(1).expect("symmetric byte");
+        usage(
+            "get_nb one byte past",
+            get_nb(peer, cap, &mut sym).map(drop),
+        );
         usage(
             "typed get straddling",
-            get::<u64>(peer, cap - 4, 1).map(drop),
+            crate::rma::fetch::<u64>(peer, cap - 4, 1).map(drop),
         );
         usage(
             "offset overflowing usize",
-            getmem(peer, usize::MAX, 1).map(drop),
+            crate::rma::fetch::<u8>(peer, usize::MAX, 1).map(drop),
         );
         let mut sink = [0_u8; 1];
         // SAFETY: `sink` outlives the quiet below; the call is refused
@@ -291,10 +350,7 @@ mod tests {
         // Writes: each refused before the transport is reached.
         usage("putmem one byte past", putmem(peer, &[0xEE], cap));
         usage("putmem straddling", putmem(peer, &[0xEE; 2], cap - 1));
-        usage(
-            "putmem_nb one byte past",
-            putmem_nb(peer, &[0xEE], cap).map(drop),
-        );
+        usage("put_nb one byte past", put_nb(peer, &sym, cap).map(drop));
         let byte = [0xEE_u8];
         // SAFETY: `byte` outlives the quiet below; refused before posting.
         usage("putmem_nbi one byte past", unsafe {
@@ -311,11 +367,11 @@ mod tests {
         quiet().expect("quiet");
         crate::barrier::barrier_all().expect("barrier after the put");
         assert_eq!(
-            getmem(me, cap - 1, 1).expect("get the last user byte"),
+            crate::rma::fetch::<u8>(me, cap - 1, 1).expect("get the last user byte"),
             vec![0x5A]
         );
         assert!(
-            getmem(peer, cap, 0)
+            crate::rma::fetch::<u8>(peer, cap, 0)
                 .expect("zero-length at the end")
                 .is_empty()
         );
@@ -337,7 +393,9 @@ mod tests {
         let ptr = crate::symheap::malloc(8).expect("symmetric allocation");
         let offset = crate::symheap::SymPtr::offset_from(ptr, crate::symheap::heap_base().unwrap())
             .expect("offset");
-        let mut put = crate::rma::putmem_nb(pe, &[0xCD; 8], offset).expect("post nb put");
+        let mut source = crate::symheap::malloc_slice::<u8>(8).expect("symmetric source");
+        source.fill(0xCD);
+        let mut put = put_nb(pe, &source, offset).expect("post nb put");
         put.wait().expect("nb put completes");
         // finalize with the completed request still held: the bounded drain
         // times out (a single-threaded holder can never drop it while
@@ -349,7 +407,7 @@ mod tests {
             "finalize must name the held-request contract, got {error:?}"
         );
         // Nothing was torn down: the transport still serves RMA.
-        let observed = crate::rma::getmem(pe, offset, 8).expect("state survived the refusal");
+        let observed = crate::rma::fetch::<u8>(pe, offset, 8).expect("state survived the refusal");
         assert_eq!(observed, vec![0xCD; 8]);
         drop(put);
         crate::init::finalize().expect("finalize after dropping the request");
@@ -420,7 +478,7 @@ mod tests {
         crate::rma::quiet().expect("barrier quiet completes the counter add");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            let count = crate::rma::get::<u64>(0, counter_offset, 1).expect("barrier counter")[0];
+            let count = crate::rma::fetch::<u64>(0, counter_offset, 1).expect("barrier counter")[0];
             if count >= n as u64 {
                 break;
             }
@@ -447,7 +505,7 @@ mod tests {
             // still serving peers that are posting marks) and observes
             // the marks in this PE's OWN slot — no peer's service is
             // needed, so the poll cannot strand on a fenced peer.
-            let count = crate::rma::get::<u64>(pe, marks_offset, 1).expect("exit witness")[0];
+            let count = crate::rma::fetch::<u64>(pe, marks_offset, 1).expect("exit witness")[0];
             if count >= expected {
                 return;
             }
@@ -523,7 +581,7 @@ mod tests {
 
         // And my own posts are remotely complete: a get from the successor's
         // slot reads exactly what quiet guaranteed.
-        let observed = crate::rma::get::<u64>(peer, offset, 1).expect("read successor slot");
+        let observed = crate::rma::fetch::<u64>(peer, offset, 1).expect("read successor slot");
         assert_eq!(observed, vec![AMOS as u64]);
         // No PE may finalize while a peer still holds ops for it.
         dvm_all_pes_settled(counter_offset);
@@ -633,17 +691,17 @@ mod tests {
 
         let total = (2 * n * ROUNDS) as u64;
         assert_eq!(
-            get::<u64>(0, c64, 1).expect("read 64")[0],
+            crate::rma::fetch::<u64>(0, c64, 1).expect("read 64")[0],
             total,
             "PE {pe}: 64-bit total"
         );
         assert_eq!(
-            get::<u32>(0, c32, 1).expect("read 32")[0] as u64,
+            crate::rma::fetch::<u32>(0, c32, 1).expect("read 32")[0] as u64,
             total,
             "PE {pe}: 32-bit total"
         );
         assert_eq!(
-            get::<u32>(0, guard32, 1).expect("read guard")[0],
+            crate::rma::fetch::<u32>(0, guard32, 1).expect("read guard")[0],
             0,
             "32-bit add carried"
         );
@@ -799,7 +857,7 @@ mod tests {
             eprintln!("quiet_pe(2) returned in {:?}", started.elapsed());
             // Remote completion of the single post: quiet_pe(2)'s flush
             // guarantees it, so a get through the library must see it.
-            let observed = crate::rma::get::<u64>(2, offset, 1).expect("read PE2 slot");
+            let observed = crate::rma::fetch::<u64>(2, offset, 1).expect("read PE2 slot");
             assert_eq!(observed[0], 1, "PE2's posted add landed remotely");
         }
 
@@ -983,10 +1041,8 @@ mod private {
 /// **Sealed** — implementations are closed to the crate (the ten scalar types
 /// `u8/i8/u16/i16/u32/i32/u64/i64/f32/f64`). This is what lets `put` view
 /// `&[T]` as native-endian wire bytes soundly.
-pub trait Pod: Copy + Sized + private::Sealed {
+pub trait Pod: Copy + Sized + private::Sealed + 'static {
     const SIZE: usize;
-    fn encode(self, dst: &mut Vec<u8>);
-    fn decode(src: &[u8]) -> Result<Self>;
     #[cfg(feature = "collectives")]
     fn ucc_datatype() -> ucc::collective::DataType;
     #[cfg(feature = "collectives")]
@@ -998,11 +1054,6 @@ macro_rules! pod_types {
         impl private::Sealed for $ty {}
         impl Pod for $ty {
             const SIZE: usize = $size;
-            fn encode(self, dst: &mut Vec<u8>) { dst.extend_from_slice(&self.to_ne_bytes()); }
-            fn decode(src: &[u8]) -> Result<Self> {
-                let bytes: [u8; $size] = src.try_into().map_err(|_| Error::Internal("invalid typed RMA byte count"))?;
-                Ok(<$ty>::from_ne_bytes(bytes))
-            }
             #[cfg(feature = "collectives")]
             fn ucc_datatype() -> ucc::collective::DataType { $ucc }
             #[cfg(feature = "collectives")]
@@ -1100,11 +1151,8 @@ fn in_region(hot: &crate::init::HotContext, target: SymAddr, len: usize) -> bool
 /// Put raw bytes at the symmetric address `dst` (heap or data segment;
 /// see the module's *Addressing*) on PE `dst_pe`.
 ///
-/// The backend completes the transfer before returning (its blocking
-/// window: the source borrow ends at return — the UCX owned-RMA API
-/// takes the source by value, so the borrowed slice is copied for the
-/// duration; libfabric posts `fi_write` and waits the per-op
-/// completion).
+/// The transport reads straight from `bytes` and is done with it when this
+/// returns.
 ///
 /// Lock cost: zero on the path `shmem_init` publishes. This function
 /// does not load the thread level, does not take a lock, and does not
@@ -1128,31 +1176,12 @@ pub fn putmem(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<()
     })
 }
 
-/// Get raw bytes from the symmetric address `src` on PE `src_pe`.
+/// Get `dst.len()` raw bytes from the symmetric address `src` on PE `src_pe`
+/// into `dst`.
 ///
-/// The bytes are in the returned buffer when this returns (the
-/// backend's blocking window completes the transfer first).
-pub fn getmem(src_pe: usize, src: impl Into<SymAddr>, len: usize) -> Result<Vec<u8>> {
-    crate::init::with_hot(|hot| {
-        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
-        let mut bytes = vec![0_u8; len];
-        if bytes.is_empty() {
-            return Ok(bytes);
-        }
-        hot.transport.get_blocking(&peer.ep, &mut bytes, target)?;
-        Ok(bytes)
-    })
-}
-
-/// Get raw bytes from the symmetric address `src` on PE `src_pe` into a
-/// caller buffer.
-///
-/// The allocation-free form of [`getmem`] (the C `shmem_getmem` surface
-/// writes into caller memory, so a returned `Vec` would cost a copy and an
-/// allocation per call). `dst.len()` bytes are read starting at
-/// `src`; the bytes are in `dst` when this returns (the backend's
-/// blocking window completes the transfer first).
-pub fn getmem_into(src_pe: usize, src: impl Into<SymAddr>, dst: &mut [u8]) -> Result<()> {
+/// The transport writes straight into `dst`, and the bytes are there when this
+/// returns.
+pub fn getmem(src_pe: usize, src: impl Into<SymAddr>, dst: &mut [u8]) -> Result<()> {
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), dst.len())?;
         if dst.is_empty() {
@@ -1175,7 +1204,15 @@ pub fn getmem_into(src_pe: usize, src: impl Into<SymAddr>, dst: &mut [u8]) -> Re
 /// tear the context down and the field drop would then run
 /// `ucp_worker_destroy` on freed memory.)
 #[derive(Debug)]
-struct LedgerSlot(Arc<OutstandingRequests>);
+pub(crate) struct LedgerSlot(Arc<OutstandingRequests>);
+
+impl LedgerSlot {
+    /// Count one request until the slot is dropped.
+    pub(crate) fn new(outstanding: Arc<OutstandingRequests>) -> Self {
+        outstanding.register();
+        Self(outstanding)
+    }
+}
 
 impl Drop for LedgerSlot {
     fn drop(&mut self) {
@@ -1183,229 +1220,133 @@ impl Drop for LedgerSlot {
     }
 }
 
-/// A posted non-blocking `putmem`, owning its in-flight source buffer.
+/// A put posted by [`put_nb`] or a get posted by [`get_nb`].
 ///
-/// Posted by [`putmem_nb`]. The request holds two things:
+/// The transport works on the caller's symmetric memory without a copy, so the
+/// request keeps that memory borrowed. The data is in place once [`Self::test`]
+/// returns `true` or [`Self::wait`] returns.
 ///
-/// * the backend's posted-put handle
-///   ([`Transport::PutOp`](crate::transport::Transport) — the raw UCX
-///   request plus the owned source buffer and worker clone, or
-///   libfabric's context-correlated `fi_write`), and
-/// * a clone of the transport's `OutstandingRequests` teardown ledger,
-///   released in `Drop` so [`crate::init::finalize`] can prove no
-///   request outlives the backend resources it was posted on.
+/// ## Single-thread contract
 ///
-/// ## Single-thread contract on the FUNNELED worker
-///
-/// On the FUNNELED / SINGLE path the handle is only ever touched **on
-/// the PE's init thread**: that worker is UCX `ThreadMode::Single` with
-/// no mutex, so testing or dropping this request from another thread is
-/// **undefined behavior**. The pre-Single review invariant that a held
-/// request could be tested or dropped from any thread no longer holds
-/// on that path. At SERIALIZED the worker mutex would cover a worker
-/// touch, but this handle stays `!Send` and must still be polled on the
-/// thread that holds it. This slice does not revive cross-thread
-/// request testing. Poll with [`Self::test`] or drive to completion
-/// with [`Self::wait`].
+/// On the FUNNELED / SINGLE path the request may only be used on the PE's
+/// init thread: that worker is UCX `ThreadMode::Single` with no mutex. At
+/// every level the request is `!Send` and stays on the thread that posted
+/// it.
 ///
 /// ## Progress guarantee
 ///
-/// [`Self::test`] drives one round of backend progress before polling,
-/// so a plain `while !request.test()? {}` loop can never starve the
-/// transport (the SOS `complete_op` model; see the crate-level docs).
+/// [`Self::test`] drives one round of backend progress before polling a
+/// request that is in flight, so a `while !request.test()? {}` loop can never
+/// starve the transport.
 ///
-/// ## Dropping in flight
+/// ## Dropping or leaking in flight
 ///
-/// Dropping an incomplete request runs the backend handle's own
-/// fail-safe on the owning thread: UCX cancels the request and
-/// bounded-progresses the worker, leaking both on timeout; libfabric
-/// leaks the source buffer (the provider may still read it). Completing
-/// requests with [`Self::wait`] is the supported pattern.
-pub struct PutmemRequest {
-    /// The backend's posted put, owning the source buffer while the
-    /// operation may be in flight.
-    op: <Backend as Transport>::PutOp,
-    /// Teardown ledger slot; its `Drop` runs AFTER the `op` field drop
-    /// (declaration order), so a zero count means every request handle
-    /// is gone (see [`LedgerSlot`]). Never read directly — the field
-    /// exists for its drop side effect.
-    #[allow(dead_code)]
-    outstanding: LedgerSlot,
+/// Complete requests with [`Self::wait`]. Dropping one in flight, or leaking it
+/// with `mem::forget`, ends the borrow while the transfer may still run. That
+/// is the same as a remote PE accessing this memory without synchronization: the
+/// memory stays mapped, but a get can still change it and a put can still send
+/// what is written to it. [`quiet`] completes such a transfer. A leaked request
+/// makes [`crate::init::finalize`] fail.
+#[must_use = "complete the request with `wait`"]
+pub struct RmaRequest<'a> {
+    op: <Backend as Transport>::RmaOp,
+    /// Teardown ledger slot. Declared after `op`, so that a zero count means
+    /// every request handle is gone (see [`LedgerSlot`]).
+    _outstanding: LedgerSlot,
+    _buffer: PhantomData<&'a mut [u8]>,
 }
 
-impl PutmemRequest {
-    /// Assemble a request and register it with the transport's teardown
-    /// ledger — every construction path (posted, inline-complete, and
-    /// the empty short-circuit alike) holds backend state and must be
-    /// counted for [`crate::init::finalize`]'s drain.
-    pub(crate) fn new(
-        op: <Backend as Transport>::PutOp,
-        outstanding: Arc<OutstandingRequests>,
-    ) -> Self {
-        outstanding.register();
+impl RmaRequest<'_> {
+    fn new(op: <Backend as Transport>::RmaOp, outstanding: Arc<OutstandingRequests>) -> Self {
         Self {
             op,
-            outstanding: LedgerSlot(outstanding),
+            _outstanding: LedgerSlot::new(outstanding),
+            _buffer: PhantomData,
         }
     }
 
     /// Poll once. A request still in flight drives one round of backend
-    /// progress first; a request that is already complete (at post time
-    /// or on an earlier poll) returns at once, without a round.
-    ///
-    /// Returns `true` when the put has completed. Polling is safe to call
-    /// after completion — from the owning thread (see the type-level
-    /// single-thread contract).
+    /// progress first; a request that is already complete returns at once,
+    /// without a round. An error completes the request and is returned once.
     pub fn test(&mut self) -> Result<bool> {
         self.op.poll()
     }
 
-    /// Drive progress until the put completes.
+    /// Drive progress until the transfer completes.
     pub fn wait(&mut self) -> Result<()> {
         while !self.test()? {}
         Ok(())
     }
 }
 
-impl Drop for PutmemRequest {
-    /// Fail-safe for an in-flight put: the backend handle's own
-    /// `abandon` discipline runs on the owning thread (see the type
-    /// docs). This is the path a panic during [`Self::wait`] unwinds
-    /// into.
+impl Drop for RmaRequest<'_> {
     fn drop(&mut self) {
-        // The ledger slot is NOT released here: it lives in the
-        // `outstanding` field, whose own Drop runs after the `op` field
-        // drop (declaration order). Releasing here would publish
-        // count == 0 while this request's backend handle is still
-        // alive, and a finalize on the owning thread could tear the
-        // backend down before the handle dies.
+        // The ledger slot is released by its own field drop, after `op`.
         self.op.abandon();
     }
 }
 
-/// A posted non-blocking `getmem`, owning its in-flight destination buffer.
+/// Put `source` at the symmetric address `dst` on PE `dst_pe` without waiting.
 ///
-/// Posted by [`getmem_nb`]. The request owns the destination buffer
-/// until the backend has filled it; [`Self::wait`] hands the bytes
-/// back. Poll-only consumers can use [`Self::test`] and retrieve the
-/// data with [`Self::wait`] (which returns immediately once complete).
+/// The transport reads straight from `source`, which must be symmetric memory
+/// ([`SymRef`]). For other memory use [`put`], or [`putmem_nbi`], which is
+/// `unsafe`. As for [`put`], completion is local: [`quiet`] completes the put
+/// at the target. An empty `source` gives a completed request.
 ///
-/// Same FUNNELED-worker contract, progress-guarantee, and drop-in-flight
-/// fail-safe as [`PutmemRequest`] (which this type shares): the handle
-/// is only ever touched on the PE's one owning thread — cross-thread
-/// `test`/`wait`/drop is undefined behavior.
-pub struct GetmemRequest {
-    /// The backend's posted get, owning the destination buffer while the
-    /// operation may be in flight.
-    op: <Backend as Transport>::GetOp,
-    /// The received bytes, present once the request completes.
-    data: Option<Vec<u8>>,
-    /// Whether the operation has completed (success or error) — an
-    /// error poll completes the request, and later polls must keep
-    /// reporting completion instead of re-issuing in-flight semantics.
-    completed: bool,
-    /// Teardown ledger slot; its `Drop` runs AFTER the `op` field drop
-    /// (declaration order); see [`LedgerSlot`].
-    #[allow(dead_code)]
-    outstanding: LedgerSlot,
-}
-
-impl GetmemRequest {
-    /// Assemble a request and register it with the transport's teardown
-    /// ledger — as [`PutmemRequest::new`].
-    pub(crate) fn new(
-        op: <Backend as Transport>::GetOp,
-        outstanding: Arc<OutstandingRequests>,
-    ) -> Self {
-        outstanding.register();
-        Self {
-            op,
-            data: None,
-            completed: false,
-            outstanding: LedgerSlot(outstanding),
-        }
-    }
-
-    /// Poll once. A request still in flight drives one round of backend
-    /// progress first; a request that is already complete (at post time
-    /// or on an earlier poll) returns at once, without a round.
-    ///
-    /// Returns `true` when the get has completed and [`Self::wait`] can
-    /// hand back the bytes. Polling is safe to call after completion —
-    /// from the owning thread (the single-thread contract shared with
-    /// [`PutmemRequest`]).
-    pub fn test(&mut self) -> Result<bool> {
-        if self.completed {
-            return Ok(true);
-        }
-        match self.op.poll() {
-            Ok(Some(bytes)) => {
-                self.completed = true;
-                self.data = Some(bytes);
-                Ok(true)
-            }
-            // Still in flight.
-            Ok(None) => Ok(false),
-            // An error completes the operation; the buffer is dropped
-            // by the backend, not kept (the handle contract). The
-            // error surfaces exactly once, and later polls report the
-            // completed state.
-            Err(error) => {
-                self.completed = true;
-                Err(error)
-            }
-        }
-    }
-
-    /// Drive progress until the get completes, then return the bytes.
-    pub fn wait(&mut self) -> Result<Vec<u8>> {
-        while !self.test()? {}
-        self.data
-            .take()
-            .ok_or(Error::Internal("completed getmem request lost its buffer"))
-    }
-}
-
-impl Drop for GetmemRequest {
-    /// Fail-safe for an in-flight get: the backend handle's own
-    /// `abandon` on the owning thread; the ledger slot releases via its
-    /// own field Drop, after the handle dies — as `PutmemRequest::drop`
-    /// (see [`LedgerSlot`]).
-    fn drop(&mut self) {
-        self.op.abandon();
-    }
-}
-
-/// Put raw bytes at the symmetric address `dst` on PE `dst_pe` without blocking.
+/// ```no_run
+/// use openshmem::{rma, symheap::malloc_slice};
+/// # fn main() -> openshmem::error::Result<()> {
+/// let source = malloc_slice::<u64>(1024)?;
+/// let target = malloc_slice::<u64>(1024)?;
+/// let mut first = rma::put_nb(1, source.sym(..512), target.sym_addr())?;
+/// let mut second = rma::put_nb(1, source.sym(512..), target.sym_addr_at(512))?;
+/// first.wait()?;
+/// second.wait()?;
+/// # Ok(())
+/// # }
+/// ```
 ///
-/// This is the [`putmem`] window entry point: like the blocking form it
-/// copies the borrowed slice into an owned buffer, but it posts the UCX
-/// operation and returns immediately with a [`PutmemRequest`]. Posting
-/// several requests before completing them is what lets bandwidth-style
-/// callers keep concurrent transfers in flight (the blocking form measures
-/// latency-in-a-loop instead of bandwidth).
+/// Private memory does not compile, because nothing keeps it alive if the
+/// request is leaked:
 ///
-/// An empty `bytes` yields an already-complete request, mirroring `putmem`'s
-/// empty no-op.
-pub fn putmem_nb(dst_pe: usize, bytes: &[u8], dst: impl Into<SymAddr>) -> Result<PutmemRequest> {
+/// ```compile_fail,E0277
+/// let private = vec![0u64; 8];
+/// let _ = openshmem::rma::put_nb(1, &private[..], 0);
+/// ```
+pub fn put_nb<'a, T: Pod>(
+    dst_pe: usize,
+    source: impl Into<SymRef<'a, T>>,
+    dst: impl Into<SymAddr>,
+) -> Result<RmaRequest<'a>> {
+    let bytes = pod_as_bytes(source.into().0);
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
-        let op = hot.transport.put_nb(&peer.ep, bytes.to_vec(), target)?;
-        Ok(PutmemRequest::new(op, hot.transport.outstanding_requests()))
+        // SAFETY: `bytes` is symmetric memory. `finalize` unmaps it only after
+        // it has completed all transfers, and refuses to while a request
+        // exists. The request keeps it borrowed; what happens if the request is
+        // given up in flight is documented on `RmaRequest`.
+        let op = unsafe { hot.transport.put_nb(&peer.ep, bytes, target) }?;
+        Ok(RmaRequest::new(op, hot.transport.outstanding_requests()))
     })
 }
 
-/// Get raw bytes from the symmetric address `src` on PE `src_pe` without blocking.
+/// Get `dst.len()` elements from the symmetric address `src` on PE `src_pe`
+/// without waiting.
 ///
-/// This is the [`getmem`] window entry point: the request owns the
-/// destination buffer and [`GetmemRequest::wait`] hands the bytes back once
-/// the transfer completes. A zero `len` yields an already-complete request
-/// holding an empty buffer, mirroring `getmem`.
-pub fn getmem_nb(src_pe: usize, src: impl Into<SymAddr>, len: usize) -> Result<GetmemRequest> {
+/// The transport writes straight into `dst`, which must be symmetric memory
+/// ([`SymMut`]). For other memory use [`get`], or [`getmem_nbi`], which is
+/// `unsafe`. An empty `dst` gives a completed request.
+pub fn get_nb<'a, T: Pod>(
+    src_pe: usize,
+    src: impl Into<SymAddr>,
+    dst: impl Into<SymMut<'a, T>>,
+) -> Result<RmaRequest<'a>> {
+    let bytes = pod_as_bytes_mut(dst.into().0);
     crate::init::with_hot(|hot| {
-        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), len)?;
-        let op = hot.transport.get_nb(&peer.ep, len, target)?;
-        Ok(GetmemRequest::new(op, hot.transport.outstanding_requests()))
+        let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), bytes.len())?;
+        // SAFETY: as `put_nb`.
+        let op = unsafe { hot.transport.get_nb(&peer.ep, bytes, target) }?;
+        Ok(RmaRequest::new(op, hot.transport.outstanding_requests()))
     })
 }
 
@@ -1507,46 +1448,40 @@ pub unsafe fn getmem_nbi(
     })
 }
 
-/// View a `Pod` slice as the native-endian bytes `putmem` already transfers.
-///
-/// Every `Pod` impl is a scalar whose `encode` is `to_ne_bytes`, so the
-/// in-memory representation is the wire format. No padding: `SIZE` equals
-/// `size_of::<T>()` for the ten impls.
-fn pod_as_bytes<T: Pod>(src: &[T]) -> Result<&[u8]> {
-    if T::SIZE != std::mem::size_of::<T>() {
-        return Err(Error::Internal("Pod SIZE does not match size_of"));
-    }
-    let len = src
-        .len()
-        .checked_mul(T::SIZE)
-        .ok_or(Error::Usage("typed RMA length overflow"))?;
-    // SAFETY: `Pod` is sealed (see `private::Sealed`), so `T` is one of the ten
-    // scalar types below. They are `Copy`, have no padding (`SIZE == size_of`),
-    // and `encode` writes `to_ne_bytes()`, which is exactly the object
-    // representation. The returned slice borrows `src` for the duration of the
-    // blocking `putmem` (which waits for the UCX request), so the origin remains
-    // valid for the transfer.
-    Ok(unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), len) })
+/// The bytes of a `Pod` slice.
+fn pod_as_bytes<T: Pod>(values: &[T]) -> &[u8] {
+    // SAFETY: `Pod` is sealed to ten primitive number types, which have no
+    // padding, so every byte is initialized.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
-/// Put typed POD values in native-endian representation.
-///
-/// The source slice is passed through to UCX without an intermediate
-/// encode buffer. Completion still waits inside `putmem` so the borrow
-/// remains valid for the transfer.
+/// The bytes of a `Pod` slice, for writing.
+fn pod_as_bytes_mut<T: Pod>(values: &mut [T]) -> &mut [u8] {
+    // SAFETY: as `pod_as_bytes`; and any bytes are a valid `T`.
+    unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), size_of_val(values)) }
+}
+
+/// Put `src` at the symmetric address `dst` on PE `dst_pe`, as [`putmem`].
 pub fn put<T: Pod>(dst_pe: usize, src: &[T], dst: impl Into<SymAddr>) -> Result<()> {
-    putmem(dst_pe, pod_as_bytes(src)?, dst)
+    putmem(dst_pe, pod_as_bytes(src), dst)
 }
 
-/// Get typed POD values after the underlying UCX request has completed.
-pub fn get<T: Pod>(src_pe: usize, src: impl Into<SymAddr>, len_elems: usize) -> Result<Vec<T>> {
-    let len = len_elems
-        .checked_mul(T::SIZE)
-        .ok_or(Error::Usage("typed RMA length overflow"))?;
-    getmem(src_pe, src, len)?
-        .chunks_exact(T::SIZE)
-        .map(T::decode)
-        .collect()
+/// Get `dst.len()` elements from the symmetric address `src` on PE `src_pe`
+/// into `dst`, as [`getmem`].
+pub fn get<T: Pod>(src_pe: usize, src: impl Into<SymAddr>, dst: &mut [T]) -> Result<()> {
+    getmem(src_pe, src, pod_as_bytes_mut(dst))
+}
+
+/// [`get`] of `len` elements into a new `Vec`, for tests.
+#[cfg(test)]
+pub(crate) fn fetch<T: Pod + Default>(
+    src_pe: usize,
+    src: impl Into<SymAddr>,
+    len: usize,
+) -> Result<Vec<T>> {
+    let mut values = vec![T::default(); len];
+    get(src_pe, src, &mut values)?;
+    Ok(values)
 }
 
 /// The AMO width a typed atomic runs at, from the operand's size.
@@ -2066,11 +2001,11 @@ pub fn ctx_putmem(
     })
 }
 
-/// [`getmem_into`] on the context `ctx` (§shmem_get with its `ctx`
+/// [`getmem`] on the context `ctx` (§shmem_get with its `ctx`
 /// argument): `dst` holds the bytes when this returns.
 ///
 /// [`CtxHandle::DEFAULT`](crate::ctx::CtxHandle::DEFAULT) is
-/// [`getmem_into`]; any other handle is resolved as in [`ctx_putmem`] and
+/// [`getmem`]; any other handle is resolved as in [`ctx_putmem`] and
 /// the get runs on that context's connection to `src_pe`. An empty `dst`
 /// transfers nothing, but the PE, the address and the context are still
 /// checked.
@@ -2078,14 +2013,14 @@ pub fn ctx_putmem(
 /// # Errors
 ///
 /// As [`ctx_putmem`].
-pub fn ctx_getmem_into(
+pub fn ctx_getmem(
     ctx: crate::ctx::CtxHandle,
     src_pe: usize,
     src: impl Into<SymAddr>,
     dst: &mut [u8],
 ) -> Result<()> {
     if ctx.is_default() {
-        return getmem_into(src_pe, src, dst);
+        return getmem(src_pe, src, dst);
     }
     crate::init::with_hot(|hot| {
         let (_, target) = hot_peer_and_target(hot, src_pe, src.into(), dst.len())?;
@@ -2446,12 +2381,12 @@ pub fn ctx_fence(ctx: crate::ctx::CtxHandle) -> Result<()> {
 mod pod_tests {
     use super::*;
 
-    fn roundtrip<T: Pod + PartialEq + std::fmt::Debug>(value: T) {
-        let mut bytes = Vec::new();
-        value.encode(&mut bytes);
-        assert_eq!(T::decode(&bytes).unwrap(), value);
-        assert_eq!(bytes.len(), T::SIZE);
-        assert_eq!(pod_as_bytes(std::slice::from_ref(&value)).unwrap(), bytes);
+    fn roundtrip<T: Pod + PartialEq + std::fmt::Debug + Default>(value: T) {
+        let mut copy = T::default();
+        pod_as_bytes_mut(std::slice::from_mut(&mut copy))
+            .copy_from_slice(pod_as_bytes(std::slice::from_ref(&value)));
+        assert_eq!(copy, value);
+        assert_eq!(size_of::<T>(), T::SIZE);
     }
 
     #[test]
@@ -2466,11 +2401,6 @@ mod pod_tests {
         roundtrip(-4_i64);
         roundtrip(1.5_f32);
         roundtrip(-2.5_f64);
-    }
-
-    #[test]
-    fn typed_length_overflow_is_rejected_before_state_lookup() {
-        assert!(matches!(get::<u64>(0, 0, usize::MAX), Err(Error::Usage(_))));
     }
 
     #[test]
@@ -2516,7 +2446,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         let old = crate::rma::atomic_fand::<u64>(peer, off64, opnd).expect("fetch and");
         assert_eq!(old, pre, "fetch-and pre-op");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read and")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read and")[0];
         assert_eq!(post, pre & opnd, "fetch-and post-op");
         assert_ne!(post, pre ^ opnd, "fetch-and must not be a xor");
         assert_ne!(post, pre | opnd, "fetch-and must not be an or");
@@ -2524,14 +2454,14 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         let old = crate::rma::atomic_for::<u64>(peer, off64, opnd).expect("fetch or");
         assert_eq!(old, pre, "fetch-or pre-op");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read or")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read or")[0];
         assert_eq!(post, pre | opnd, "fetch-or post-op");
         assert_ne!(post, pre ^ opnd, "fetch-or must not be a xor");
 
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         let old = crate::rma::atomic_fxor::<u64>(peer, off64, opnd).expect("fetch xor");
         assert_eq!(old, pre, "fetch-xor pre-op");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read xor")[0];
         assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
 
         // 32-bit alternating pattern, bit 31 set. These asserts check
@@ -2543,7 +2473,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
         let old = crate::rma::atomic_fand::<u32>(peer, off32, opnd32).expect("fetch and32");
         assert_eq!(old, pre32, "fetch-and32 pre-op");
-        let post32 = crate::rma::get::<u32>(peer, off32, 1).expect("read and32")[0];
+        let post32 = crate::rma::fetch::<u32>(peer, off32, 1).expect("read and32")[0];
         assert_eq!(post32, pre32 & opnd32, "fetch-and32 post-op");
         assert_ne!(post32, pre32 ^ opnd32, "fetch-and32 must not be a xor");
 
@@ -2551,7 +2481,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         crate::rma::atomic_or_post::<u64>(peer, off64, opnd).expect("post or");
         crate::rma::quiet().expect("quiet");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read posted or")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read posted or")[0];
         assert_eq!(post, pre | opnd, "non-fetch or visible at quiet");
 
         crate::barrier::barrier_all().expect("drain before finalize");
@@ -2596,7 +2526,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         let old = crate::rma::atomic_fand::<u64>(peer, off64, opnd).expect("fetch and");
         assert_eq!(old, pre, "fetch-and pre-op");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read and")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read and")[0];
         assert_eq!(post, pre & opnd, "fetch-and post-op");
         assert_ne!(post, pre ^ opnd, "fetch-and must not be a xor");
         assert_ne!(post, pre | opnd, "fetch-and must not be an or");
@@ -2604,7 +2534,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         let old = crate::rma::atomic_for::<u64>(peer, off64, opnd).expect("fetch or");
         assert_eq!(old, pre, "fetch-or pre-op");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read or")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read or")[0];
         assert_eq!(post, pre | opnd, "fetch-or post-op");
         assert_ne!(post, pre ^ opnd, "fetch-or must not be a xor");
         assert_ne!(post, pre & opnd, "fetch-or must not be an and");
@@ -2612,7 +2542,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         let old = crate::rma::atomic_fxor::<u64>(peer, off64, opnd).expect("fetch xor");
         assert_eq!(old, pre, "fetch-xor pre-op");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read xor")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read xor")[0];
         assert_eq!(post, pre ^ opnd, "fetch-xor post-op");
 
         // 32-bit alternating pattern, bit 31 set. These asserts check
@@ -2624,14 +2554,14 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
         let old = crate::rma::atomic_fand::<u32>(peer, off32, opnd32).expect("fetch and32");
         assert_eq!(old, pre32, "fetch-and32 pre-op");
-        let post32 = crate::rma::get::<u32>(peer, off32, 1).expect("read and32")[0];
+        let post32 = crate::rma::fetch::<u32>(peer, off32, 1).expect("read and32")[0];
         assert_eq!(post32, pre32 & opnd32, "fetch-and32 post-op");
         assert_ne!(post32, pre32 ^ opnd32, "fetch-and32 must not be a xor");
 
         crate::rma::atomic_fswap::<u32>(peer, off32, pre32).expect("plant32");
         let old = crate::rma::atomic_for::<u32>(peer, off32, opnd32).expect("fetch or32");
         assert_eq!(old, pre32, "fetch-or32 pre-op");
-        let post32 = crate::rma::get::<u32>(peer, off32, 1).expect("read or32")[0];
+        let post32 = crate::rma::fetch::<u32>(peer, off32, 1).expect("read or32")[0];
         assert_eq!(post32, pre32 | opnd32, "fetch-or32 post-op");
         assert_ne!(post32, pre32 ^ opnd32, "fetch-or32 must not be a xor");
 
@@ -2641,7 +2571,7 @@ mod pod_tests {
         crate::rma::atomic_fswap::<u64>(peer, off64, pre).expect("plant");
         crate::rma::atomic_or_post::<u64>(peer, off64, opnd).expect("post or");
         crate::rma::quiet().expect("quiet");
-        let post = crate::rma::get::<u64>(peer, off64, 1).expect("read posted or")[0];
+        let post = crate::rma::fetch::<u64>(peer, off64, 1).expect("read posted or")[0];
         assert_eq!(post, pre | opnd, "non-fetch or visible at quiet");
 
         crate::barrier::barrier_all().expect("drain before finalize");

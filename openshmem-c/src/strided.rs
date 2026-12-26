@@ -50,7 +50,7 @@
 //!   visibility is guaranteed at `shmem_quiet` / `shmem_barrier_all`.
 //! - **iget completion (§shmem_iget):** "return when the data has been
 //!   copied into the local dest array": each element is one core blocking
-//!   `getmem_into`, complete before the next is issued.
+//!   `getmem`, complete before the next is issued.
 //! - **Ordering:** none beyond the contiguous routines'. Element deliveries
 //!   of one `iput` are unordered with respect to each other without
 //!   `shmem_fence` (§shmem_fence), like any two puts to different
@@ -274,7 +274,7 @@ unsafe fn iget_elems(
         // wrap).
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>().add(dest_off), elem_size) };
-        check(routine, shmem::rma::getmem_into(pe_num, target, bytes));
+        check(routine, shmem::rma::getmem(pe_num, target, bytes));
     }
 }
 
@@ -384,7 +384,7 @@ pub(crate) unsafe fn ctx_iget_elems(
             unsafe { std::slice::from_raw_parts_mut(dest.cast::<u8>().add(dest_off), elem_size) };
         check(
             routine,
-            shmem::rma::ctx_getmem_into(handle, pe_num, target, bytes),
+            shmem::rma::ctx_getmem(handle, pe_num, target, bytes),
         );
     }
 }

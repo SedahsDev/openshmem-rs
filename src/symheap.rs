@@ -49,6 +49,7 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::slice::SliceIndex;
 
 use crate::{
     addr::SymAddr,
@@ -1199,7 +1200,7 @@ impl<T: UnsafeValidSliceElem> SymSlice<T> {
         self.ptr.as_addr() as *mut T
     }
 
-    /// The allocation as bytes, for `rma::putmem`/`getmem_into`.
+    /// The allocation as bytes, for `rma::putmem`/`getmem`.
     ///
     /// The bytes are whatever the block last held — zero on a fresh private
     /// page, stale after a `free`/reuse — so treat them as raw data, not as
@@ -1220,7 +1221,7 @@ impl<T: UnsafeValidSliceElem> SymSlice<T> {
         }
     }
 
-    /// The allocation as mutable bytes, for `rma::getmem_into`.
+    /// The allocation as mutable bytes, for `rma::getmem`.
     ///
     /// Same byte semantics as [`Self::as_bytes`]; the mutable borrow keeps
     /// the allocation exclusively owned for its duration.
@@ -1255,6 +1256,86 @@ impl<T: UnsafeValidSliceElem> DerefMut for SymSlice<T> {
         // SAFETY: as in [`Deref::deref`], with a unique mutable borrow for
         // the duration of the returned slice.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_addr() as *mut T, self.len) }
+    }
+}
+
+impl<T: UnsafeValidSliceElem> SymSlice<T> {
+    /// Borrow the elements in `range` as symmetric memory. Panics if the range
+    /// is out of bounds, like slice indexing.
+    pub fn sym(&self, range: impl SliceIndex<[T], Output = [T]>) -> SymRef<'_, T> {
+        SymRef(&self[range])
+    }
+
+    /// Mutably borrow the elements in `range` as symmetric memory. Panics if
+    /// the range is out of bounds, like slice indexing.
+    pub fn sym_mut(&mut self, range: impl SliceIndex<[T], Output = [T]>) -> SymMut<'_, T> {
+        SymMut(&mut self[range])
+    }
+}
+
+/// A borrowed part of a [`SymSlice`].
+///
+/// Operations that may outlive a call take this instead of `&[T]`. The
+/// symmetric heap stays mapped while an operation can still use it, even if the
+/// request is leaked, so the transport can work on this memory without a copy.
+/// Get one with [`SymSlice::sym`], or pass `&SymSlice` for all of it.
+#[derive(Debug)]
+pub struct SymRef<'a, T>(pub(crate) &'a [T]);
+
+/// A mutably borrowed part of a [`SymSlice`], see [`SymRef`].
+///
+/// Get one with [`SymSlice::sym_mut`], or pass `&mut SymSlice` for all of it.
+#[derive(Debug)]
+pub struct SymMut<'a, T>(pub(crate) &'a mut [T]);
+
+impl<T> Clone for SymRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SymRef<'_, T> {}
+
+impl<'a, T> SymMut<'a, T> {
+    /// Split into the elements before `mid` and the rest, for example to post
+    /// several gets into one allocation. Panics if `mid` is out of bounds.
+    pub fn split_at_mut(self, mid: usize) -> (SymMut<'a, T>, SymMut<'a, T>) {
+        let (head, tail) = self.0.split_at_mut(mid);
+        (SymMut(head), SymMut(tail))
+    }
+}
+
+impl<T> Deref for SymRef<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0
+    }
+}
+
+impl<T> Deref for SymMut<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0
+    }
+}
+
+impl<T> DerefMut for SymMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.0
+    }
+}
+
+impl<'a, T: UnsafeValidSliceElem> From<&'a SymSlice<T>> for SymRef<'a, T> {
+    fn from(slice: &'a SymSlice<T>) -> Self {
+        SymRef(slice)
+    }
+}
+
+impl<'a, T: UnsafeValidSliceElem> From<&'a mut SymSlice<T>> for SymMut<'a, T> {
+    fn from(slice: &'a mut SymSlice<T>) -> Self {
+        SymMut(slice)
     }
 }
 
@@ -2274,7 +2355,7 @@ mod tests {
         let table_offset = table.offset_from(base).unwrap();
         for peer in (0..n).filter(|&peer| peer != me) {
             let mut bytes = vec![0u8; SLOTS * 8];
-            crate::rma::getmem_into(peer, table_offset, &mut bytes).expect("getmem");
+            crate::rma::getmem(peer, table_offset, &mut bytes).expect("getmem");
             let theirs: Vec<u64> = bytes
                 .chunks_exact(8)
                 .map(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()))
@@ -2363,7 +2444,7 @@ mod tests {
         crate::init::barrier_all_oob().expect("barrier");
         for peer in (0..n).filter(|&peer| peer != me) {
             let mut bytes = vec![0u8; record.len() * 8];
-            crate::rma::getmem_into(peer, 0, &mut bytes).expect("getmem");
+            crate::rma::getmem(peer, 0, &mut bytes).expect("getmem");
             let theirs: Vec<u64> = bytes
                 .chunks_exact(8)
                 .map(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()))

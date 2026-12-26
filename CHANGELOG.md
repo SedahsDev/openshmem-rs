@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **Communication routines no longer copy user data through a buffer of this
+  crate.** The transport works on the caller's memory.
+  - `rma::getmem` and `rma::get` write into a slice from the caller instead of
+    returning a `Vec`. `getmem_into` and `ctx_getmem_into` are now `getmem` and
+    `ctx_getmem`.
+  - `rma::putmem_nb` and `getmem_nb` are replaced by the typed `put_nb` and
+    `get_nb`, which take symmetric memory (`symheap::SymRef`, `SymMut`) and
+    return one request type, `RmaRequest`.
+  - The `coll` routines take a symmetric source and destination.
+    `CollectiveRequest::result` is gone, because the result is in the
+    destination. `scatter` no longer sends the whole source to every PE. The
+    aliases `reduce_scatter_block` and `reduce_scatter_block_nb` are removed.
+    `reduce` refuses an empty buffer, as `reduce_nb` did.
+  - `finalize` fails while a `CollectiveRequest` is held.
+  - `reduction::reduce` accumulates in `dest`, which must be aligned for its
+    type.
+- On UCX, blocking put and get, and with them the C put and get routines and the
+  native collectives, used to copy through a heap buffer. On libfabric, a
+  blocking get used to rewrite every byte of the destination after the transfer.
+- `alltoalls` with a strided source and a contiguous destination sends one put
+  per element instead of packing the block first.
+
+### Added
+
+- `symheap::SymSlice::sym` and `sym_mut` borrow a part of a symmetric
+  allocation.
+
 ### Added
 
 - **The OpenSHMEM 1.4 conformance claim (#149, slice 22).**
