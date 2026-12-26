@@ -27,6 +27,13 @@ use openshmem::init::{finalize, init, my_pe, n_pes};
 use openshmem::rma::{atomic_add, atomic_add_post, get, quiet};
 use openshmem::symheap::{SymPtr, heap_base, malloc, malloc_slice};
 
+/// The `u64` at heap offset `offset` on PE `pe`.
+fn read(pe: usize, offset: usize) -> u64 {
+    let mut value = [0];
+    get(pe, offset, &mut value).expect("get");
+    value[0]
+}
+
 /// A settle barrier over the public surface, in two phases. No PE
 /// proceeds to its assertions or to `finalize` while a peer still owes
 /// traffic — including traffic addressed TO it: on a backend whose
@@ -49,7 +56,7 @@ fn settle(counter_offset: usize) {
     quiet().expect("settle quiet");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let count = get::<u64>(0, counter_offset, 1).expect("settle counter read")[0];
+        let count = read(0, counter_offset);
         if count >= n as u64 {
             break;
         }
@@ -71,7 +78,7 @@ fn settle(counter_offset: usize) {
     let expected = n as u64 - 1;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let count = get::<u64>(pe, marks_offset, 1).expect("exit witness")[0];
+        let count = read(pe, marks_offset);
         if count >= expected {
             return;
         }

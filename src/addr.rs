@@ -522,11 +522,11 @@ mod dvm_tests {
             "heap block"
         );
         assert_eq!(
-            crate::rma::get::<u64>(right, data_addr, LEN).expect("get .data"),
+            crate::rma::fetch::<u64>(right, data_addr, LEN).expect("get .data"),
             pattern
         );
         assert_eq!(
-            crate::rma::get::<u64>(right, bss_addr, LEN).expect("get .bss"),
+            crate::rma::fetch::<u64>(right, bss_addr, LEN).expect("get .bss"),
             pattern
         );
         if pe == 0 {

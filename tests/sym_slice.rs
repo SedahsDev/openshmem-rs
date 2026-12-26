@@ -9,13 +9,13 @@
 //! The test allocates two [`symheap::SymSlice`](openshmem::symheap::SymSlice)s
 //! (identical offsets on every PE by symmetry), fills them locally, puts one
 //! into the peer's memory, gets the peer's table back, writes a remote table
-//! straight into a slice with `getmem_into`, atomically xors an element of
+//! straight into a slice with `get_nb` and back with `put_nb`, atomically xors an element of
 //! the peer's slice, and verifies every value. Dropping the slices frees
 //! both blocks.
 
 use openshmem::barrier::barrier_all;
 use openshmem::init::{finalize, init, my_pe, n_pes};
-use openshmem::rma::{atomic_xor, get, getmem_into, put, quiet_pe};
+use openshmem::rma::{atomic_xor, get, get_nb, put, put_nb, quiet_pe};
 use openshmem::symheap::{SymSlice, malloc_slice};
 
 const WORDS: usize = 64;
@@ -82,22 +82,30 @@ fn sym_slice_put_get_and_remote_atomic() {
     );
 
     // Remote read: the peer's table still holds its own pattern.
-    let remote = get::<u64>(peer, table.sym_addr(), WORDS).expect("get the peer's table");
+    let mut remote = vec![0; WORDS];
+    get(peer, table.sym_addr(), &mut remote).expect("get the peer's table");
     assert_eq!(
         remote,
         pattern(peer_pe),
         "the remote get read the peer's table"
     );
 
-    // `getmem_into` writes a remote table straight into a typed slice
-    // through its mutable byte view.
-    let destination = table.sym_addr();
-    getmem_into(peer, destination, scratch.as_mut_bytes()).expect("getmem_into the scratch");
-    assert_eq!(
-        scratch.to_vec(),
-        pattern(peer_pe),
-        "getmem_into filled the slice"
-    );
+    // Non-blocking: read the peer's table into this PE's scratch in two parts,
+    // then write it back into the peer's table.
+    scratch.fill(0);
+    let (low, high) = scratch.sym_mut(..).split_at_mut(WORDS / 4);
+    let mut gets = [
+        get_nb(peer, table.sym_addr(), low).expect("post the first get"),
+        get_nb(peer, table.sym_addr_at(WORDS / 4), high).expect("post the second get"),
+    ];
+    for request in &mut gets {
+        request.wait().expect("get completes");
+    }
+    drop(gets);
+    assert_eq!(scratch.to_vec(), pattern(peer_pe), "both gets landed");
+    let mut request = put_nb(peer, &scratch, table.sym_addr()).expect("post the put");
+    request.wait().expect("put completes");
+    drop(request);
 
     // Remote atomic xor on one element of the peer's table. Both PEs xor the
     // peer's slot 0, so each table's slot 0 ends up masked.
@@ -105,10 +113,11 @@ fn sym_slice_put_get_and_remote_atomic() {
     quiet_pe(peer).expect("quiet the atomic xor");
     barrier_all().expect("barrier after the atomic xor");
 
-    let observed = get::<u64>(peer, table.sym_addr_at(0), 1).expect("get slot 0");
+    let mut observed = [0];
+    get(peer, table.sym_addr_at(0), &mut observed).expect("get slot 0");
     assert_eq!(
         observed,
-        vec![(peer_pe << 32) ^ MASK],
+        [(peer_pe << 32) ^ MASK],
         "the remote xor landed on the peer's slice"
     );
 

@@ -18,16 +18,17 @@
 //! [`crate::collective::REDUCE_SLOT_BYTES`] bytes. For each chunk, over
 //! the members of the active set (member index `i`, root = member 0):
 //!
-//! 1. **Up.** Member `i` starts from its own `source` chunk, then waits
-//!    for each tree child in ascending member order and combines the
-//!    child's partial into its accumulator (`acc = acc op child`), then
-//!    puts the accumulator into its parent's reduction slot for `i` and
-//!    signals the parent.
-//! 2. **Down.** The root writes its accumulator — the chunk's result —
-//!    into its own `dest`; every other member waits for its parent's
-//!    signal, which follows the parent's put of the result into this
-//!    member's `dest`. Each member then puts the result from its `dest`
-//!    to its children (largest subtree first) and signals them.
+//! 1. **Up.** Member `i` accumulates in its own `dest` chunk, which starts
+//!    as its `source` chunk. It waits for each tree child in ascending
+//!    member order and combines the child's partial into the accumulator
+//!    (`acc = acc op child`), then puts the accumulator into its parent's
+//!    reduction slot for `i` and signals the parent. A member without
+//!    children puts its `source` chunk directly.
+//! 2. **Down.** The root's accumulator is the chunk's result, already in its
+//!    `dest`; every other member waits for its parent's signal, which
+//!    follows the parent's put of the result into this member's `dest`.
+//!    Each member then puts the result from its `dest` to its children
+//!    (largest subtree first) and signals them.
 //!
 //! The tree is the binomial tree whose subtrees are contiguous member
 //! ranges ([`tree_parent`] / [`tree_children`]): member `i`'s subtree is
@@ -80,10 +81,11 @@
 //!   one, back-to-back calls need no synchronization in between, and
 //!   overlapping active sets cannot collide (the slot is indexed by the
 //!   sender's global PE, not its member index).
+//! * **`dest` as the accumulator.** A member's parent writes the member's
+//!   `dest` chunk only after it received the member's partial, which the
+//!   member sends when it is done accumulating.
 //! * **In place** (§Reductions: "source and dest may be the same array"):
-//!   a member reads its `source` chunk before it sends its partial, and
-//!   its `dest` chunk is written (by its parent, or by itself at the
-//!   root) only after that. Partially overlapping arrays (not allowed by
+//!   `dest` then already holds the first operand. Partially overlapping arrays (not allowed by
 //!   §Reductions) are refused before anything is posted.
 //!
 //! `pWrk` and `pSync` are accepted by the C API and never touched: the
@@ -282,7 +284,8 @@ unsafe fn load<T: ReduceElement>(from: usize, out: &mut [T]) {
 /// [support](ReduceElement::supports) (e.g. a bitwise `op` on a real
 /// type), a `source` whose length is not `nreduce`, a set that does not fit, a
 /// caller outside the set, a `dest` range outside its symmetric region,
-/// or an overlapping `source` — all [`Error::Usage`]. A transport `Err`
+/// a `dest` that is not aligned for `T`, or an overlapping `source` — all
+/// [`Error::Usage`]. A transport `Err`
 /// mid-call leaves the framework's pair state undefined; the C API treats
 /// every error as fatal to the job.
 pub fn reduce<T: ReduceElement>(
@@ -310,6 +313,9 @@ pub fn reduce<T: ReduceElement>(
             .checked_mul(width)
             .ok_or(Error::Usage("nreduce is too large"))?;
         let dest_local = team.local(dest, bytes)?;
+        if bytes > 0 && dest_local % align_of::<T>() != 0 {
+            return Err(Error::Usage("reduction dest is not aligned for its type"));
+        }
         if let Some(source) = source {
             let start = source.as_ptr() as usize;
             if bytes > 0 && start < dest_local + bytes && dest_local < start + bytes {
@@ -323,24 +329,33 @@ pub fn reduce<T: ReduceElement>(
         let children: Vec<usize> = tree_children(index, team.size()).collect();
         let mine = team.reduce_block(team.pe(index)).addr;
         let per_chunk = REDUCE_SLOT_BYTES / width;
-        let mut acc = vec![T::default(); per_chunk.min(nreduce)];
-        let mut incoming = acc.clone();
+        // Each child's partial, copied out of its slot for the alignment.
+        let most = if children.is_empty() {
+            0
+        } else {
+            per_chunk.min(nreduce)
+        };
+        let mut incoming = vec![T::default(); most];
         for first in (0..nreduce).step_by(per_chunk) {
             let count = per_chunk.min(nreduce - first);
-            let (acc, incoming) = (&mut acc[..count], &mut incoming[..count]);
             let at = advance(dest, first * width);
-            let at_local = dest_local + first * width;
-            match source {
-                Some(source) => acc.copy_from_slice(&source[first..first + count]),
-                // SAFETY: `[at_local, + count * width)` is inside the
-                // `dest` range `Team::local` checked; this PE's `dest`
-                // chunk is written only after this read (by the parent's
-                // put this PE waits for below, or by itself at the root),
-                // and the user keeps it untouched during the call.
-                None => unsafe { load(at_local, acc) },
+            // SAFETY: `[dest_local, + bytes)` is the `dest` range that
+            // `Team::local` checked, and it is aligned. Any bytes are a valid
+            // `T`. `source` does not overlap it. The parent writes this chunk
+            // only between its receipt of this PE's partial and its signal, and
+            // this slice is not used in between: `acc` is made again below. The
+            // user keeps `dest` untouched during the call.
+            let acc = || unsafe {
+                let start = (dest_local as *mut T).add(first);
+                std::slice::from_raw_parts_mut(start, count)
+            };
+            let own = source.map(|source| &source[first..first + count]);
+            if let (Some(own), true) = (own, parent.is_none() || !children.is_empty()) {
+                acc().copy_from_slice(own);
             }
             for &child in &children {
                 team.wait(child)?;
+                let incoming = &mut incoming[..count];
                 // SAFETY: the child's reduction slot lies in the reserved
                 // block (`count * width <= REDUCE_SLOT_BYTES`); the
                 // child's put of its partial was delivered before the
@@ -348,37 +363,19 @@ pub fn reduce<T: ReduceElement>(
                 // again only after this PE sends it this chunk's result
                 // (module docs, slot reuse).
                 unsafe { load(team.reduce_block(team.pe(child)).local, incoming) };
-                T::combine(op, acc, incoming);
+                T::combine(op, acc(), incoming);
             }
-            let result: &[u8] = match parent {
-                Some(parent) => {
-                    team.put(parent, as_bytes(acc), mine)?;
-                    team.signal(parent)?;
-                    team.wait(parent)?;
-                    // SAFETY: inside the checked `dest` range; the
-                    // parent's put of this chunk's result was delivered
-                    // before the signal `wait` observed, and nothing else
-                    // writes this chunk during the call.
-                    unsafe { std::slice::from_raw_parts(at_local as *const u8, count * width) }
-                }
-                None => {
-                    let result = as_bytes(acc);
-                    // SAFETY: inside the checked `dest` range, which
-                    // does not overlap `acc` (a private buffer) or a
-                    // `source` slice (checked above); no peer writes the
-                    // root's `dest` (it has no parent).
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            result.as_ptr(),
-                            at_local as *mut u8,
-                            result.len(),
-                        );
-                    }
-                    result
-                }
-            };
+            if let Some(parent) = parent {
+                let partial = match own {
+                    Some(own) if children.is_empty() => own,
+                    _ => &*acc(),
+                };
+                team.put(parent, as_bytes(partial), mine)?;
+                team.signal(parent)?;
+                team.wait(parent)?;
+            }
             for &child in children.iter().rev() {
-                team.put(child, result, at)?;
+                team.put(child, as_bytes(acc()), at)?;
                 team.signal(child)?;
             }
         }
@@ -716,6 +713,10 @@ mod tests {
         let overlapping = unsafe { std::slice::from_raw_parts(dests_local.cast::<i64>(), 2) };
         assert!(matches!(
             reduce(ReduceOp::Sum, dests + 8, Some(overlapping), 2, me, 0, 1),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            reduce::<i64>(ReduceOp::Sum, dests + 4, None, 1, me, 0, 1),
             Err(Error::Usage(_))
         ));
         eprintln!("PE {me}/{n}: {checked} checked reductions");

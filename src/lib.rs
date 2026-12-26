@@ -66,7 +66,7 @@
 //!   on [`sync::progress_until`].
 //!
 //! Application-level polling therefore can never deadlock on a quiet worker.
-//! Not covered: [`rma::putmem_nb`]/[`rma::getmem_nb`] when the operation
+//! Not covered: [`rma::put_nb`]/[`rma::get_nb`] when the operation
 //! is already complete. Their post step runs no progress round, and a
 //! request that completed at post time (UCX inline completion) or on an
 //! earlier poll returns from `test`/`wait` at once, without one. A loop
@@ -161,7 +161,7 @@
 //! library interaction — posts, gets, quiet, held non-blocking request
 //! `test`/`wait`/drop, finalize, collectives — must happen on the init
 //! thread**. There is no worker mutex on that path to make cross-thread
-//! access safe. Held `PutmemRequest`/`GetmemRequest` stay `!Send` on both
+//! access safe. Held `RmaRequest`s stay `!Send` on both
 //! paths; this crate does not revive cross-thread request testing. Hot-path
 //! snapshot reads are safe because publication happens-before `init`
 //! returns and the snapshot is never freed (deliberately leaked at

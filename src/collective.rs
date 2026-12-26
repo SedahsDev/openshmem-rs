@@ -895,10 +895,8 @@ impl AlltoallLayout {
 /// `(bytes, dest byte offset)` pieces, `dest` offsets relative to the
 /// start of `dest` (see [`AlltoallLayout`]).
 ///
-/// A contiguous `dest` block (`dst == 1`) is one piece: a sub-slice of
-/// `source` when `sst == 1`, otherwise the strided elements packed into
-/// `packed` (reused across calls). A strided `dest` block is one piece
-/// per element. Nothing is handed over when `nelems == 0`. `source` must
+/// The block is one piece if it is contiguous on both sides, otherwise one piece
+/// per element: strided elements are not packed. Nothing is handed over when `nelems == 0`. `source` must
 /// cover [`AlltoallLayout::extent`] at `sst` for the active-set size, and
 /// `from`/`to` must be member indices of it (slicing panics otherwise).
 fn send_block(
@@ -906,7 +904,6 @@ fn send_block(
     source: &[u8],
     from: usize,
     to: usize,
-    packed: &mut Vec<u8>,
     mut put: impl FnMut(&[u8], usize) -> Result<()>,
 ) -> Result<()> {
     let (width, nelems) = (layout.elem_bytes, layout.nelems);
@@ -917,18 +914,9 @@ fn send_block(
         let at = layout.offset(layout.sst, to, e);
         &source[at..at + width]
     };
-    if layout.dst == 1 {
-        let bytes: &[u8] = if layout.sst == 1 {
-            let at = layout.offset(1, to, 0);
-            &source[at..at + nelems * width]
-        } else {
-            packed.clear();
-            for e in 0..nelems {
-                packed.extend_from_slice(element(e));
-            }
-            packed
-        };
-        put(bytes, layout.offset(1, from, 0))
+    if layout.dst == 1 && layout.sst == 1 {
+        let at = layout.offset(1, to, 0);
+        put(&source[at..at + nelems * width], layout.offset(1, from, 0))
     } else {
         for e in 0..nelems {
             put(element(e), layout.offset(layout.dst, from, e))?;
@@ -996,8 +984,7 @@ fn exchange(team: &Team<'_>, dest: SymAddr, source: &[u8], layout: AlltoallLayou
     let dest_len = layout.dest_extent(size)?;
     let dest_local = team.local(dest, dest_len)?;
     check_source(&layout, size, source, dest_local, dest_len)?;
-    let mut packed = Vec::new();
-    send_block(&layout, source, index, index, &mut packed, |bytes, at| {
+    send_block(&layout, source, index, index, |bytes, at| {
         // SAFETY: `[dest_local + at, + bytes.len())` lies inside this PE's
         // `dest` range, which `Team::local` bounds-checked against its
         // mapped symmetric region (`send_block` offsets stay below the
@@ -1006,7 +993,7 @@ fn exchange(team: &Team<'_>, dest: SymAddr, source: &[u8], layout: AlltoallLayou
         // strided extent read from it), so neither this copy nor a peer's
         // put into another block of this PE's `dest` writes memory that
         // `source` (a shared borrow) covers, and `bytes` (a piece of
-        // `source`, or of the private `packed`) cannot alias the target.
+        // `source`) cannot alias the target.
         // Peers write only their own blocks of this PE's `dest`, which are
         // disjoint from this one, and the user may not touch `dest` during
         // the call.
@@ -1017,7 +1004,7 @@ fn exchange(team: &Team<'_>, dest: SymAddr, source: &[u8], layout: AlltoallLayou
     })?;
     for distance in 1..size {
         let to = (index + distance) % size;
-        send_block(&layout, source, index, to, &mut packed, |bytes, at| {
+        send_block(&layout, source, index, to, |bytes, at| {
             team.put(to, bytes, advance(dest, at))
         })?;
         team.signal(to)?;
@@ -1548,8 +1535,8 @@ mod tests {
     /// `(i * nelems + e) * dst` of member `j`'s `dest`; that every other
     /// `dest` byte inside the extent keeps the sentinel (strided gaps are
     /// not written); that the extent is exactly what is needed (the last
-    /// written byte is its last byte); and that a contiguous `dest` block
-    /// costs one put per pair.
+    /// written byte is its last byte); and that a block that is contiguous on
+    /// both sides costs one put per pair.
     #[test]
     fn alltoall_model_places_every_element_once() {
         const SENTINEL: u8 = 0xEE;
@@ -1572,31 +1559,20 @@ mod tests {
                                 .map(|i| (0..source_len).map(|b| byte(i, b)).collect())
                                 .collect();
                             let mut dests = vec![vec![SENTINEL; dest_len]; size];
-                            let mut packed = Vec::new();
                             for (from, source) in sources.iter().enumerate() {
                                 for (to, dest) in dests.iter_mut().enumerate() {
                                     let mut puts = 0usize;
-                                    send_block(
-                                        &layout,
-                                        source,
-                                        from,
-                                        to,
-                                        &mut packed,
-                                        |bytes, at| {
-                                            puts += 1;
-                                            let piece = &mut dest[at..at + bytes.len()];
-                                            assert!(
-                                                piece.iter().all(|&b| b == SENTINEL),
-                                                "rewrite"
-                                            );
-                                            piece.copy_from_slice(bytes);
-                                            Ok(())
-                                        },
-                                    )
+                                    send_block(&layout, source, from, to, |bytes, at| {
+                                        puts += 1;
+                                        let piece = &mut dest[at..at + bytes.len()];
+                                        assert!(piece.iter().all(|&b| b == SENTINEL), "rewrite");
+                                        piece.copy_from_slice(bytes);
+                                        Ok(())
+                                    })
                                     .unwrap();
-                                    let expected_puts = match (nelems, dst) {
-                                        (0, _) => 0,
-                                        (_, 1) => 1,
+                                    let expected_puts = match (nelems, dst, sst) {
+                                        (0, ..) => 0,
+                                        (_, 1, 1) => 1,
                                         _ => nelems,
                                     };
                                     assert_eq!(puts, expected_puts);
@@ -1943,11 +1919,7 @@ mod tests {
     /// after its call returned, or landed late, shows up there. Also
     /// checks the usage errors raised before anything is posted.
     ///
-    /// What it does NOT prove: UCX's `put_blocking` copies `source` into
-    /// an owned buffer before posting, so on UCX the source-reuse check
-    /// cannot fail even with a non-blocking put (it has teeth only on
-    /// backends that read the caller's buffer, i.e. libfabric); on
-    /// Beast's UCX sm every put is complete at the target inside the
+    /// What it does NOT prove: on Beast's UCX sm every put is complete at the target inside the
     /// call, so a missing fence before a signal is not observable here;
     /// nothing beyond np4.
     #[test]

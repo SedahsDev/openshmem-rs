@@ -9,7 +9,7 @@
 //! `longdouble_g_impl(addr, pe, &mut out)`, and the context bodies
 //! `ctx_longdouble_p_impl(ctx, dest, pe, &value)` /
 //! `ctx_longdouble_g_impl(ctx, addr, pe, &mut out)` from `rma/ctx.rs`),
-//! which go through the same `putmem` / `getmem_into` path (or its
+//! which go through the same `putmem` / `getmem` path (or its
 //! context form) as every other typed routine. The assembly touches only
 //! the shim's own stack frame and argument registers: no symmetric
 //! memory, no atomic instruction (`amo_guard::ASM_ALLOWLIST` audits these

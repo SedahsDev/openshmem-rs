@@ -850,8 +850,8 @@ mod tests {
             let which = (round as usize + me) % 2;
             let lock = [lock_a, lock_b][which];
             set_lock(lock).unwrap();
-            let value: u64 = crate::rma::get::<u64>(0, counter(which), 1).unwrap()[0];
-            let landed: u64 = crate::rma::get::<u64>(last, posted(which), 1).unwrap()[0];
+            let value: u64 = crate::rma::fetch::<u64>(0, counter(which), 1).unwrap()[0];
+            let landed: u64 = crate::rma::fetch::<u64>(last, posted(which), 1).unwrap()[0];
             unlanded += u64::from(landed != value);
             if round % 16 == 0 {
                 std::thread::sleep(Duration::from_micros(50));

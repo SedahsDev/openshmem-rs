@@ -305,17 +305,19 @@ pub(crate) enum CtxThreading {
     Multi,
 }
 
-/// A posted, ownership-transferring non-blocking put (the handle behind
-/// `crate::rma::PutmemRequest`).
+/// A posted non-blocking put or get (the handle behind
+/// [`crate::rma::RmaRequest`]).
 ///
-/// The handle OWNS the source buffer while the operation may be in
-/// flight (the backend may read it lazily until completion).
-pub(crate) trait PutOpHandle {
+/// The handle does not own the buffer: [`Transport::put_nb`] and
+/// [`Transport::get_nb`] state how long it must stay valid. Dropping a handle
+/// neither cancels nor completes the operation.
+pub(crate) trait RmaOpHandle {
     /// Poll once, driving one round of backend progress first while the
-    /// put is in flight (the crate's progress guarantee: a poll loop can
-    /// never starve the transport); an already-complete handle returns
-    /// without a round. `Ok(true)` once the put has completed; polling after
-    /// completion keeps returning `Ok(true)`.
+    /// operation is in flight (the crate's progress guarantee: a poll loop
+    /// can never starve the transport); an already-complete handle returns
+    /// without a round. `Ok(true)` once the operation has completed; polling
+    /// after completion keeps returning `Ok(true)`. An error completes the
+    /// operation and is returned once.
     ///
     /// The handle is `!Send`: it is polled on the thread that posted it.
     /// On the FUNNELED path that is the init thread and the backends
@@ -324,34 +326,17 @@ pub(crate) trait PutOpHandle {
     /// worker mutex; on libfabric SERIALIZED the program's
     /// non-concurrent calls serialize it (`FI_THREAD_DOMAIN`/`SAFE`).
     fn poll(&mut self) -> Result<bool>;
-    /// Drop-time fail-safe for a possibly in-flight put, consuming the
-    /// live handle per the backend's discipline (UCX cancels and
-    /// bounded-progresses, leaking on timeout; libfabric leaks the
-    /// buffer — the provider may still read it). A completed handle is
-    /// a no-op. The source buffer dies with the handle either way; it
-    /// is never freed under the backend.
-    fn abandon(&mut self);
 }
 
-/// A posted, ownership-transferring non-blocking get (the handle behind
-/// `crate::rma::GetmemRequest`).
-///
-/// The handle OWNS the destination buffer while the operation may be
-/// in flight (the backend writes it lazily).
-pub(crate) trait GetOpHandle {
-    /// Poll once, driving one round of backend progress first while the
-    /// get is in flight (an already-complete handle runs none). Returns
-    /// `Ok(Some(bytes))` exactly once — on the poll that observes
-    /// completion, handing back the filled destination buffer;
-    /// `Ok(None)` while still in flight, and after completion (the
-    /// request wrapper caches the completion). An error completes the
-    /// operation and is returned; the buffer is dropped, not kept.
-    fn poll(&mut self) -> Result<Option<Vec<u8>>>;
-    /// Drop-time fail-safe for a possibly in-flight get, consuming the
-    /// live handle per the backend's discipline (UCX as `PutOpHandle`;
-    /// libfabric leaks the destination buffer — the provider may still
-    /// write it). A completed handle is a no-op.
-    fn abandon(&mut self);
+/// Aborts the process if dropped. Held while a transfer uses memory that is only
+/// borrowed until the call returns, so that a panic cannot end the borrow with
+/// the transfer still running. `mem::forget` it when the transfer is complete.
+pub(crate) struct AbortOnDrop;
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        std::process::abort();
+    }
 }
 
 /// The transport surface required by the crate's bootstrap, lifecycle, RMA,
@@ -369,10 +354,8 @@ pub(crate) trait Transport: private::Sealed {
     /// One fully-addressed peer connection: the endpoint/peer handle plus
     /// everything the backend needs to reach that peer's heap.
     type Ep;
-    /// A posted non-blocking put.
-    type PutOp: PutOpHandle;
-    /// A posted non-blocking get.
-    type GetOp: GetOpHandle;
+    /// A posted non-blocking put or get.
+    type RmaOp: RmaOpHandle;
     /// The progress handle `with_worker` closures receive.
     type Worker: WorkerProgress;
 
@@ -503,20 +486,24 @@ pub(crate) trait Transport: private::Sealed {
     /// region at `target`; the bytes are in `buf` when this returns.
     fn get_blocking(&self, ep: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<()>;
 
-    /// Post an ownership-transferring non-blocking put on `ep`.
+    /// Post a non-blocking put of `data` on `ep`, straight from `data`. An
+    /// empty `data` gives a completed handle and posts nothing.
     ///
-    /// The returned handle owns the source buffer until completion; the
-    /// backend completes it asynchronously. An empty `data` must not be
-    /// posted (the caller short-circuits, mirroring `putmem`'s empty
-    /// no-op).
-    fn put_nb(&self, ep: &Self::Ep, data: Vec<u8>, target: SymAddr) -> Result<Self::PutOp>;
+    /// # Safety
+    ///
+    /// The memory behind `data` must stay mapped until the operation completes,
+    /// also if the handle is dropped or leaked, and must not be modified until
+    /// then.
+    unsafe fn put_nb(&self, ep: &Self::Ep, data: &[u8], target: SymAddr) -> Result<Self::RmaOp>;
 
-    /// Post an ownership-transferring non-blocking get on `ep`.
+    /// Post a non-blocking get into `buf` on `ep`, as [`Self::put_nb`].
     ///
-    /// The returned handle owns the destination buffer and hands it
-    /// back filled on the completing poll. A zero `len` must not be
-    /// posted (the caller short-circuits, mirroring `getmem`).
-    fn get_nb(&self, ep: &Self::Ep, len: usize, target: SymAddr) -> Result<Self::GetOp>;
+    /// # Safety
+    ///
+    /// The memory behind `buf` must stay mapped until the operation completes,
+    /// also if the handle is dropped or leaked, and must not be accessed until
+    /// then.
+    unsafe fn get_nb(&self, ep: &Self::Ep, buf: &mut [u8], target: SymAddr) -> Result<Self::RmaOp>;
 
     /// Post a handle-less non-blocking-implicit put (§shmem_put_nbi) of
     /// the `len` bytes at `source` into the peer's region at `target`.
@@ -839,9 +826,9 @@ pub struct TransportCapabilities {
 }
 
 /// Outstanding-nb-request ledger, shared between a transport and every
-/// [`crate::rma::PutmemRequest`]/[`crate::rma::GetmemRequest`] it posted.
+/// [`crate::rma::RmaRequest`] it posted. Collective requests are counted too.
 ///
-/// Every request co-owns backend resources the transport owns (UCX: an
+/// Every RMA request co-owns backend resources the transport owns (UCX: an
 /// `StWorker` `Arc` clone; libfabric: the transport's progress/queue
 /// state), and teardown must never run against resources a live request
 /// still refers to. Requests register on construction and release on
@@ -853,7 +840,7 @@ pub struct TransportCapabilities {
 /// change, Single mode): the atomics are a teardown-ordering mechanism,
 /// NOT a license for cross-thread request access — a request is `!Send`,
 /// so it is posted, tested and dropped on the thread that holds it (see
-/// [`crate::rma::PutmemRequest`]'s single-thread contract).
+/// [`crate::rma::RmaRequest`]'s single-thread contract).
 #[derive(Debug, Default)]
 pub(crate) struct OutstandingRequests {
     count: std::sync::atomic::AtomicUsize,
