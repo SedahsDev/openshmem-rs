@@ -50,6 +50,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
+use std::sync::Arc;
 
 use crate::{
     addr::SymAddr,
@@ -1153,6 +1154,9 @@ pub struct SymSlice<T: UnsafeValidSliceElem> {
     len: usize,
     /// The allocation itself; `Drop` returns it to the heap.
     ptr: SymPtr,
+    /// Every request that uses this memory holds a clone. They borrow the
+    /// slice, so if `Drop` finds one, its request was leaked.
+    users: Users,
     /// Tracks `T` for drop check and variance. `PhantomData<T>` is
     /// covariant, which is what an owned buffer wants (same as `Vec<T>`);
     /// the slice is invariant only through the `T` in its API, not through
@@ -1263,15 +1267,29 @@ impl<T: UnsafeValidSliceElem> SymSlice<T> {
     /// Borrow the elements in `range` as symmetric memory. Panics if the range
     /// is out of bounds, like slice indexing.
     pub fn sym(&self, range: impl SliceIndex<[T], Output = [T]>) -> SymRef<'_, T> {
-        SymRef(&self[range])
+        SymRef {
+            values: &self[range],
+            users: &self.users,
+        }
     }
 
     /// Mutably borrow the elements in `range` as symmetric memory. Panics if
     /// the range is out of bounds, like slice indexing.
     pub fn sym_mut(&mut self, range: impl SliceIndex<[T], Output = [T]>) -> SymMut<'_, T> {
-        SymMut(&mut self[range])
+        let Self {
+            ptr, len, users, ..
+        } = self;
+        // SAFETY: as `deref_mut`, whose borrow would also cover `users`.
+        let values = unsafe { std::slice::from_raw_parts_mut(ptr.as_addr() as *mut T, *len) };
+        SymMut {
+            values: &mut values[range],
+            users,
+        }
     }
 }
+
+/// Counts the requests that use a [`SymSlice`], as clones of one `Arc`.
+pub(crate) type Users = Arc<()>;
 
 /// A borrowed part of a [`SymSlice`].
 ///
@@ -1279,15 +1297,22 @@ impl<T: UnsafeValidSliceElem> SymSlice<T> {
 /// operation can still use symmetric memory, that memory stays mapped and is not
 /// allocated again, even if the request is leaked. So the transport can work on
 /// it without a copy.
+///
 /// Get one with [`SymSlice::sym`], or pass `&SymSlice` for all of it.
 #[derive(Debug)]
-pub struct SymRef<'a, T>(pub(crate) &'a [T]);
+pub struct SymRef<'a, T> {
+    pub(crate) values: &'a [T],
+    pub(crate) users: &'a Users,
+}
 
 /// A mutably borrowed part of a [`SymSlice`], see [`SymRef`].
 ///
 /// Get one with [`SymSlice::sym_mut`], or pass `&mut SymSlice` for all of it.
 #[derive(Debug)]
-pub struct SymMut<'a, T>(pub(crate) &'a mut [T]);
+pub struct SymMut<'a, T> {
+    pub(crate) values: &'a mut [T],
+    pub(crate) users: &'a Users,
+}
 
 impl<T> Clone for SymRef<'_, T> {
     fn clone(&self) -> Self {
@@ -1301,8 +1326,10 @@ impl<'a, T> SymMut<'a, T> {
     /// Split into the elements before `mid` and the rest, for example to post
     /// several gets into one allocation. Panics if `mid` is out of bounds.
     pub fn split_at_mut(self, mid: usize) -> (SymMut<'a, T>, SymMut<'a, T>) {
-        let (head, tail) = self.0.split_at_mut(mid);
-        (SymMut(head), SymMut(tail))
+        let users = self.users;
+        let (head, tail) = self.values.split_at_mut(mid);
+        let part = |values| SymMut { values, users };
+        (part(head), part(tail))
     }
 }
 
@@ -1310,7 +1337,7 @@ impl<T> Deref for SymRef<'_, T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        self.0
+        self.values
     }
 }
 
@@ -1318,38 +1345,32 @@ impl<T> Deref for SymMut<'_, T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        self.0
+        self.values
     }
 }
 
 impl<T> DerefMut for SymMut<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        self.0
+        self.values
     }
 }
 
 impl<'a, T: UnsafeValidSliceElem> From<&'a SymSlice<T>> for SymRef<'a, T> {
     fn from(slice: &'a SymSlice<T>) -> Self {
-        SymRef(slice)
+        slice.sym(..)
     }
 }
 
 impl<'a, T: UnsafeValidSliceElem> From<&'a mut SymSlice<T>> for SymMut<'a, T> {
     fn from(slice: &'a mut SymSlice<T>) -> Self {
-        SymMut(slice)
+        slice.sym_mut(..)
     }
 }
 
 impl<T: UnsafeValidSliceElem> Drop for SymSlice<T> {
     fn drop(&mut self) {
-        // A leaked request may still use this memory: its borrow has ended, or
-        // this could not run. Complete a leaked put or get first. A collective
-        // cannot be completed here, so its memory is never reused.
-        if crate::rma::complete_leaked().is_err() {
-            return;
-        }
-        #[cfg(feature = "collectives")]
-        if crate::coll::may_use(&self.as_ptr_range()) {
+        // A leaked request may still use this memory, so do not reuse it.
+        if Arc::get_mut(&mut self.users).is_none() {
             return;
         }
         // Best-effort: after `finalize` the library state is gone and the
@@ -1399,6 +1420,7 @@ impl SymHeap {
             offset,
             len,
             ptr,
+            users: Users::default(),
             _element: PhantomData,
         })
     }

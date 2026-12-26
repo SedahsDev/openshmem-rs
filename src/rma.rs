@@ -130,7 +130,7 @@
 //! the library's own engines address, through the transport directly.
 use crate::addr::SymAddr;
 use crate::error::{Error, Result};
-use crate::symheap::{SymMut, SymRef};
+use crate::symheap::{SymMut, SymRef, Users};
 use crate::transport::{
     AmoOp, AmoPostOp, AmoWidth, Backend, FetchAmoOp, OutstandingRequests, RmaOpHandle, Transport,
 };
@@ -195,37 +195,39 @@ mod tests {
         crate::init::finalize().unwrap();
     }
 
-    /// Memory freed while a leaked request still transfers into it is not given
-    /// to another allocation before the transfer is done. Needs a network
-    /// transport to be a real test, like
-    /// `dvm_large_transfers_are_complete_on_return`.
+    /// Memory freed while a leaked request may still use it is not given to
+    /// another allocation. Memory whose requests are gone is.
     #[test]
-    #[ignore = "requires a running PMIx DVM, at least 2 PEs"]
+    #[ignore = "requires a running PMIx DVM"]
     fn dvm_freed_memory_is_not_reused_under_a_leaked_request() {
-        const LEN: usize = 4 << 20;
+        const LEN: usize = 1 << 20;
         crate::init::init().unwrap();
         let me = crate::init::my_pe().unwrap() as usize;
         let peer = (me + 1) % crate::init::n_pes().unwrap() as usize;
-        let mut far = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
-        far.fill(1);
+        let far = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
         let mut near = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
-        crate::barrier::barrier_all().unwrap();
-
         let address = near.as_ptr();
-        let request = get_nb(peer, far.sym_addr(), &mut near).unwrap();
+        drop(get_nb(peer, far.sym_addr(), &mut near).unwrap());
+        put_nb(peer, near.sym(1..), far.sym_addr())
+            .unwrap()
+            .wait()
+            .unwrap();
+        drop(near);
+        let mut near = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        assert_eq!(near.as_ptr(), address, "no request is left");
+
+        let (_, part) = near.sym_mut(..).split_at_mut(LEN / 2);
+        let request = get_nb(peer, far.sym_addr(), part).unwrap();
         // Leaked, but kept reachable so that `finalize` can succeed below.
         let leaked = Box::into_raw(Box::new(request)).cast::<RmaRequest<'static>>();
         drop(near);
-        let mut reused = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
-        assert_eq!(reused.as_ptr(), address, "the test needs the same block");
-        reused.fill(2);
-        quiet().unwrap();
-        assert!(reused.iter().all(|&byte| byte == 2), "a leaked get wrote");
+        let other = crate::symheap::malloc_slice::<u8>(LEN).unwrap();
+        assert_ne!(other.as_ptr(), address, "a leaked get can still write");
 
         assert!(matches!(crate::init::finalize(), Err(Error::Usage(_))));
         // SAFETY: `leaked` came from `Box::into_raw`, and is used once.
         drop(unsafe { Box::from_raw(leaked) });
-        drop((far, reused));
+        drop((far, other));
         crate::init::finalize().unwrap();
     }
 
@@ -1250,18 +1252,6 @@ impl Drop for LedgerSlot {
     }
 }
 
-/// Complete every transfer whose request was leaked, before symmetric memory is
-/// freed. Does nothing if no request exists. Requests that are merely held look
-/// the same, and their transfers are completed too.
-pub(crate) fn complete_leaked() -> Result<()> {
-    let any = crate::init::with_hot(|hot| Ok(hot.transport.outstanding_requests().count() != 0));
-    match any {
-        Ok(true) => quiet(),
-        // Without library state there is no transfer.
-        Ok(false) | Err(_) => Ok(()),
-    }
-}
-
 /// A put posted by [`put_nb`] or a get posted by [`get_nb`].
 ///
 /// The transport works on the caller's symmetric memory without a copy, so the
@@ -1287,24 +1277,31 @@ pub(crate) fn complete_leaked() -> Result<()> {
 /// request can only end its borrow early if it is leaked, for example with
 /// `mem::forget`. That is the same as a remote PE accessing this memory without
 /// synchronization: until [`quiet`], a get can still change it, and a put can
-/// still send what is written to it. The memory is not given to another
-/// allocation before that, because freeing a
-/// [`SymSlice`](crate::symheap::SymSlice) completes leaked transfers first. A
-/// leaked request makes [`crate::init::finalize`] fail.
+/// still send what is written to it. The memory is never used for another
+/// allocation, not even after it is freed, so later symmetric allocations can
+/// then differ between PEs. A leaked request makes [`crate::init::finalize`]
+/// fail.
 #[must_use = "complete the request with `wait`"]
 pub struct RmaRequest<'a> {
     op: <Backend as Transport>::RmaOp,
     /// Teardown ledger slot. Declared after `op`, so that a zero count means
     /// every request handle is gone (see [`LedgerSlot`]).
     _outstanding: LedgerSlot,
+    /// Keeps the memory from being reused if the request is leaked.
+    _users: Users,
     _buffer: PhantomData<&'a mut [u8]>,
 }
 
 impl RmaRequest<'_> {
-    fn new(op: <Backend as Transport>::RmaOp, outstanding: Arc<OutstandingRequests>) -> Self {
+    fn new(
+        op: <Backend as Transport>::RmaOp,
+        outstanding: Arc<OutstandingRequests>,
+        users: &Users,
+    ) -> Self {
         Self {
             op,
             _outstanding: LedgerSlot::new(outstanding),
+            _users: users.clone(),
             _buffer: PhantomData,
         }
     }
@@ -1363,15 +1360,20 @@ pub fn put_nb<'a, T: Pod>(
     source: impl Into<SymRef<'a, T>>,
     dst: impl Into<SymAddr>,
 ) -> Result<RmaRequest<'a>> {
-    let bytes = pod_as_bytes(source.into().0);
+    let SymRef { values, users } = source.into();
+    let bytes = pod_as_bytes(values);
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, dst_pe, dst.into(), bytes.len())?;
         // SAFETY: `bytes` is symmetric memory, and the request keeps it
         // borrowed until the put has completed. If the request is leaked,
-        // `finalize` refuses to unmap the memory, and `SymSlice::drop` completes
-        // the put before the memory can be allocated again.
+        // `finalize` refuses to unmap the memory, and `SymSlice::drop` does not
+        // free it.
         let op = unsafe { hot.transport.put_nb(&peer.ep, bytes, target) }?;
-        Ok(RmaRequest::new(op, hot.transport.outstanding_requests()))
+        Ok(RmaRequest::new(
+            op,
+            hot.transport.outstanding_requests(),
+            users,
+        ))
     })
 }
 
@@ -1386,12 +1388,17 @@ pub fn get_nb<'a, T: Pod>(
     src: impl Into<SymAddr>,
     dst: impl Into<SymMut<'a, T>>,
 ) -> Result<RmaRequest<'a>> {
-    let bytes = pod_as_bytes_mut(dst.into().0);
+    let SymMut { values, users } = dst.into();
+    let bytes = pod_as_bytes_mut(values);
     crate::init::with_hot(|hot| {
         let (peer, target) = hot_peer_and_target(hot, src_pe, src.into(), bytes.len())?;
         // SAFETY: as `put_nb`.
         let op = unsafe { hot.transport.get_nb(&peer.ep, bytes, target) }?;
-        Ok(RmaRequest::new(op, hot.transport.outstanding_requests()))
+        Ok(RmaRequest::new(
+            op,
+            hot.transport.outstanding_requests(),
+            users,
+        ))
     })
 }
 

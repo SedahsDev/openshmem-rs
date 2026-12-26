@@ -29,15 +29,13 @@
 use crate::{
     error::{Error, Result},
     rma::{LedgerSlot, Pod},
-    symheap::{SymMut, SymRef},
+    symheap::{SymMut, SymRef, Users},
     thread::ThreadLevel,
     transport::{Transport, WorkerProgress},
 };
 use pmix::{PmixScope, get_value_refresh_cache, put_value};
 use std::marker::PhantomData;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use ucc::{
     UccError, UccStatus,
     collective::{CollectiveBuilder, UccCollective, UccCollectiveType, UccReductionOp},
@@ -226,58 +224,26 @@ fn runtime(hot: &crate::init::HotContext) -> Result<EnteredRuntime<'_>> {
     })
 }
 
-/// The memory of every collective that UCC may still use. An entry goes when its
-/// collective completes, so it stays for good if the request is leaked or
-/// dropped before that.
-static IN_USE: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
+/// Set when a collective is given up before it completed. UCC may then still use
+/// the symmetric heap.
+static ABANDONED: AtomicBool = AtomicBool::new(false);
 
-fn in_use() -> MutexGuard<'static, Vec<Range<usize>>> {
-    IN_USE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Whether UCC may still use part of `memory`, which must then not be reused.
-pub(crate) fn may_use<T>(memory: &Range<*const T>) -> bool {
-    in_use()
-        .iter()
-        .any(|used| used.start < memory.end.addr() && memory.start.addr() < used.end)
-}
-
-/// Whether UCC may still use any symmetric memory, so that
-/// [`crate::init::finalize`] must leave the heap mapped. Finalize runs only when
-/// no request is held, so this finds the collectives that were given up.
+/// Whether an abandoned collective may still use the symmetric heap, so that
+/// [`crate::init::finalize`] must leave it mapped.
 pub(crate) fn abandoned() -> bool {
-    !in_use().is_empty()
+    ABANDONED.load(Ordering::Acquire)
 }
 
 /// A posted collective.
 struct Posted {
     /// `None` once it has completed or was given up.
     op: Option<UccCollective>,
-    /// Its entries in [`IN_USE`].
-    memory: [Range<usize>; 2],
+    /// Keeps the source and the destination from being reused if this is leaked
+    /// or given up.
+    users: [Option<Users>; 2],
 }
 
 impl Posted {
-    /// Track a collective that was just posted on `memory`.
-    fn new(op: UccCollective, memory: [Range<usize>; 2]) -> Self {
-        in_use().extend(memory.iter().filter(|range| !range.is_empty()).cloned());
-        Self {
-            op: Some(op),
-            memory,
-        }
-    }
-
-    /// UCC is done with the memory.
-    fn release_memory(&self) {
-        let mut in_use = in_use();
-        for range in &self.memory {
-            // Equal entries are interchangeable. An empty range has none.
-            if let Some(at) = in_use.iter().position(|used| used == range) {
-                in_use.swap_remove(at);
-            }
-        }
-    }
-
     /// Poll once, and drive progress if the collective is still running.
     ///
     /// The status policy is ucc-rs's: only `UCC_OK` means complete, and every
@@ -300,7 +266,6 @@ impl Posted {
             transport.with_worker(|worker| worker.progress());
             return Ok(false);
         }
-        self.release_memory();
         let op = self.op.take().expect("checked above");
         op.finalize().map_err(map_ucc)?;
         Ok(true)
@@ -310,11 +275,17 @@ impl Posted {
     /// running one, because UCC cannot cancel it.
     fn give_up(&mut self, _entered: &Entered<'_>) {
         if let Some(op) = self.op.take() {
-            if op.test() == Ok(true) {
-                self.release_memory();
+            if op.test() != Ok(true) {
+                self.abandon_memory();
             }
             drop(op);
         }
+    }
+
+    /// Leave the memory to UCC for good.
+    fn abandon_memory(&mut self) {
+        ABANDONED.store(true, Ordering::Release);
+        std::mem::forget(std::mem::take(&mut self.users));
     }
 }
 
@@ -328,7 +299,10 @@ impl Drop for Posted {
         }
         match COLLECTIVES.enter() {
             Ok(entered) => self.give_up(&entered),
-            Err(_) => std::mem::forget(self.op.take()),
+            Err(_) => {
+                self.abandon_memory();
+                std::mem::forget(self.op.take());
+            }
         }
     }
 }
@@ -473,24 +447,20 @@ impl Runtime {
     /// Post `builder` on `data`. The lengths of the buffers are the counts.
     fn post<T: Pod>(&self, builder: CollectiveBuilder, data: Data<'_, T>) -> Result<Posted> {
         let mut builder = builder.with_dtype(T::ucc_datatype());
-        let range = |memory: &[T]| {
-            let ends = memory.as_ptr_range();
-            ends.start.addr()..ends.end.addr()
-        };
-        let memory = match &data {
+        let users = match &data {
             Data::Separate(source, dest) => [
-                source.as_ref().map_or(0..0, |source| range(source)),
-                dest.as_ref().map_or(0..0, |dest| range(dest)),
+                source.as_ref().map(|source| source.users.clone()),
+                dest.as_ref().map(|dest| dest.users.clone()),
             ],
-            Data::InPlace(values) => [range(values), 0..0],
+            Data::InPlace(values) => [Some(values.users.clone()), None],
         };
         // SAFETY: `SymRef` and `SymMut` point to the symmetric heap, which is
         // host memory. The lengths are the counts, and ucc-rs checks that the
         // counts agree. The caller waits for the collective or keeps the
         // buffers borrowed. If the request is dropped or leaked before that,
-        // `IN_USE` keeps the memory mapped and out of new allocations. UCC
-        // writes to a source only in a broadcast, which `broadcast_op` passes
-        // as the destination.
+        // `finalize` does not unmap the memory, and `users` keeps it out of new
+        // allocations. UCC writes to a source only in a broadcast, which
+        // `broadcast_op` passes as the destination.
         unsafe {
             match data {
                 Data::Separate(source, dest) => {
@@ -514,7 +484,10 @@ impl Runtime {
             }
         }
         let op = builder.init_and_post(&self.team).map_err(map_ucc)?;
-        Ok(Posted::new(op, memory))
+        Ok(Posted {
+            op: Some(op),
+            users,
+        })
     }
 }
 
@@ -525,7 +498,10 @@ fn barrier_op(runtime: &Runtime) -> Result<Posted> {
     let op = CollectiveBuilder::new(UccCollectiveType::Barrier)
         .init_and_post(&runtime.team)
         .map_err(map_ucc)?;
-    Ok(Posted::new(op, [0..0, 0..0]))
+    Ok(Posted {
+        op: Some(op),
+        users: [None, None],
+    })
 }
 
 fn broadcast_op<'a, T: Pod>(
@@ -631,7 +607,8 @@ fn reduce_rooted_op<'a, T: Pod>(
         let data = if runtime.is_root(root)? {
             Data::InPlace(values)
         } else {
-            Data::Separate(Some(SymRef(values.0)), None)
+            let SymMut { values, users } = values;
+            Data::Separate(Some(SymRef { values, users }), None)
         };
         runtime.post(builder, data)
     })
@@ -902,23 +879,36 @@ mod tests {
             assert!(matches!(result, Err(Error::Usage(_))));
         }
         use UccReductionOp::{Band, Sum};
+        static USERS: std::sync::LazyLock<Users> = std::sync::LazyLock::new(Users::default);
+        fn from<T>(values: &[T]) -> SymRef<'_, T> {
+            SymRef {
+                values,
+                users: &USERS,
+            }
+        }
+        fn to<T>(values: &mut [T]) -> SymMut<'_, T> {
+            SymMut {
+                values,
+                users: &USERS,
+            }
+        }
         // No symmetric heap exists here, and nothing uses the memory.
         let (one, two) = (&[1.5f64], &mut [0.0; 2]);
-        refused(broadcast(0, SymMut::<u8>(&mut [])));
-        refused(collect(SymRef(&[]), SymMut(two)));
-        refused(reduce(Sum, SymMut::<u8>(&mut [])));
-        refused(reduce(Band, SymMut(two)));
-        refused(gather(0, SymRef(&[]), SymMut(two)));
-        refused(scatter(0, SymRef(one), SymMut(&mut [])));
-        refused(reduce_rooted(Sum, 0, SymMut::<u8>(&mut [])));
-        refused(reduce_rooted(Band, 0, SymMut(two)));
-        refused(alltoall(SymRef::<u8>(&[]), SymMut(&mut [])));
-        refused(alltoall(SymRef(one), SymMut(two)));
-        refused(reduce_scatter(Sum, SymRef(&[]), SymMut(two)));
-        refused(reduce_scatter(Band, SymRef(one), SymMut(two)));
-        refused(alltoall_nb(SymRef(one), SymMut(two)));
+        refused(broadcast(0, to::<u8>(&mut [])));
+        refused(collect(from(&[]), to(two)));
+        refused(reduce(Sum, to::<u8>(&mut [])));
+        refused(reduce(Band, to(two)));
+        refused(gather(0, from(&[]), to(two)));
+        refused(scatter(0, from(one), to(&mut [])));
+        refused(reduce_rooted(Sum, 0, to::<u8>(&mut [])));
+        refused(reduce_rooted(Band, 0, to(two)));
+        refused(alltoall(from::<u8>(&[]), to(&mut [])));
+        refused(alltoall(from(one), to(two)));
+        refused(reduce_scatter(Sum, from(&[]), to(two)));
+        refused(reduce_scatter(Band, from(one), to(two)));
+        refused(alltoall_nb(from(one), to(two)));
         assert!(matches!(
-            collect(SymRef(one), SymMut(two)),
+            collect(from(one), to(two)),
             Err(Error::NotInitialized)
         ));
     }
@@ -1314,7 +1304,13 @@ mod tests {
             refused(alltoall(source.sym(..n + 1), dest.sym_mut(..n + 1)));
         }
         barrier().unwrap();
-        assert!(!abandoned(), "a completed collective still holds memory");
+        // Completed collectives do not keep their memory.
+        assert!(!abandoned());
+        let address = dest.as_ptr();
+        drop(dest);
+        let again = malloc_slice::<u64>(n * LONGEST + 1).unwrap();
+        assert_eq!(again.as_ptr(), address);
+        drop((source, again));
         crate::init::finalize().unwrap();
     }
 }
